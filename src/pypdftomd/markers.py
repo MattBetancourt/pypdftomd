@@ -1,0 +1,352 @@
+"""Extraction markers, warning templates, and verdict formatters.
+
+This module is a zero-dependency leaf holding stable warning comment literals,
+format templates, and string-matching predicates for extraction reliability.
+No other `pypdftomd` modules may be imported here.
+"""
+
+from __future__ import annotations
+
+import re
+
+# Static warning and reliability marker constants
+TYPE3_FONT_WARNING = "<!-- extraction-warning: Type3 font lacks ToUnicode mapping; local OCR required -->"
+
+UNMAPPED_GLYPH_WARNING = (
+    "<!-- extraction-warning: page contains {count} block(s) with unmapped glyphs "
+    "(font lacks ToUnicode mapping; renderer shows \ufffd); equations/tables on this "
+    "page may be corrupt — visually verify against the rendered page image -->"
+)
+
+OCR_TIMEOUT_WARNING = (
+    "<!-- extraction-warning: OCR timed out or failed on page {page_number}; "
+    "embedded text retained (none if the page has no text layer) — retry with "
+    "--workers 1 or re-run when the machine is idle -->"
+)
+
+OCR_PAGE_RENDER_FAILED_WARNING = (
+    "<!-- extraction-warning: OCR could not load or render page {page_number}; "
+    "page content is incomplete; check the PDF and file access before retrying -->"
+)
+
+OCR_BACKEND_UNAVAILABLE_WARNING = (
+    "<!-- extraction-warning: OCR backend '{engine}' unavailable; "
+    "page {page_number} not OCRed, embedded text retained; "
+    "install the OCR backend to recover scanned/image content -->"
+)
+
+EMBEDDED_EXTRACTION_FAILED_WARNING = (
+    "<!-- extraction-warning: embedded text extraction failed on page {page_number}; "
+    "page content is incomplete; retry extraction or enable OCR fallback -->"
+)
+
+TABLE_DETECTION_FAILED_WARNING = (
+    "<!-- extraction-warning: table detection failed on page {page_number}; "
+    "prose-only output may omit table structure; retry extraction -->"
+)
+
+EMPTY_OCR_MARKER = (
+    "<!-- extraction: local-ocr — empty OCR result; page image-only or unreadable; "
+    "visually verify render -->"
+)
+
+CHART_GRID_TABLE_WARNING = (
+    "<!-- extraction-warning: table reconstructed from chart-grid region; "
+    "cell associations unreliable -->"
+)
+
+LOW_CONFIDENCE_MARKER_PREFIX = "<!-- extraction-confidence: low"
+
+LOW_CONFIDENCE_MARKER_WITH_IMAGE_TEMPLATE = (
+    "<!-- extraction-confidence: low ({conf_val}%) — scanned/low-quality page; "
+    "visually verify against {fallback_filename} -->"
+)
+
+LOW_CONFIDENCE_MARKER_WITHOUT_IMAGE_TEMPLATE = (
+    "<!-- extraction-confidence: low ({conf_val}%) — scanned/low-quality page; "
+    "visually verify render -->"
+)
+
+
+# Generated markers are whole lines that start in column 0. Page text that
+# looks like them is neutralised at its source, so a marker is only ever read
+# from the start of a line, never from the middle of prose.
+_LINE_START = r"(?:\A|(?<=[\r\n]))"
+_MARKER_COMMENT_RE = re.compile(_LINE_START + r"<!--[^\r\n]*?-->")
+_LINE_END = r"(?![^\r\n])"
+_LOOKALIKE = (
+    r"(?=<!--[ \t]*(?:Page\b|extraction)"
+    + rf"|(?:-[ \t]*){{3,}}{_LINE_END}"
+    + rf"|(?:\*[ \t]*){{3,}}{_LINE_END}"
+    + rf"|(?:_[ \t]*){{3,}}{_LINE_END})"
+)
+# GFM container prefixes that can hold a thematic break or an HTML comment:
+# block quote ``>``, bullet ``-``/``+``/``*`` and ordered ``1.``/``1)`` markers
+# followed by whitespace, in any nesting.
+_CONTAINER_PREFIX = r"(?:[ \t]*(?:>|[-+*](?=[ \t])|\d{1,9}[.)](?=[ \t])))+"
+_LOOKALIKE_RE = re.compile(
+    _LINE_START
+    + r"(?P<indent>[ \t]*"
+    + _LOOKALIKE
+    + rf"|{_CONTAINER_PREFIX}[ \t]*{_LOOKALIKE})"
+    + r"(?P<first>.)"
+)
+
+
+def neutralise_marker_lookalikes(text: str) -> str:
+    """Escape page-text lines that would read as generated page markup.
+
+    A line that is a thematic break (``---``, ``***``, ``___``, spaced or not)
+    or starts a ``<!-- Page``/``<!-- extraction`` comment gets a backslash
+    before its first character, which renders as the same visible text. The
+    same text after block quote, bullet or ordered-list prefixes gets the
+    backslash after the prefix. Marker-shaped text inside a line is left alone.
+
+    Args:
+        text: Page text assembled from source characters, before any generated
+            marker is added.
+
+    Returns:
+        str: ``text`` with a leading backslash on each lookalike line.
+    """
+    return _LOOKALIKE_RE.sub(
+        lambda match: match.group("indent") + "\\" + match.group("first"), text
+    )
+
+
+def has_marker_line(text: str, prefix: str) -> bool:
+    """Return whether a generated marker line starts with ``prefix``.
+
+    Args:
+        text: Extracted page text or Markdown content to inspect.
+        prefix: Leading characters of the marker comment.
+
+    Returns:
+        bool: True if some line starts, in column 0, with ``prefix``.
+    """
+    return re.search(_LINE_START + re.escape(prefix), text) is not None
+
+
+def has_type3_font_warning(text: str) -> bool:
+    """Return whether embedded text was marked unsafe for a missing Type3 map.
+
+    Args:
+        text: Extracted page text or Markdown content to inspect.
+
+    Returns:
+        bool: True if the Type 3 font warning marker is present, False otherwise.
+    """
+    return has_marker_line(text, TYPE3_FONT_WARNING)
+
+
+def has_unmapped_glyph_warning(text: str) -> bool:
+    """Return whether page text carries the unmapped-glyph warning marker.
+
+    Matches a generated extraction-warning comment line rather than loose
+    substrings to avoid false positives on body text discussing unmapped glyphs.
+
+    Args:
+        text: Extracted page text or Markdown content to inspect.
+
+    Returns:
+        bool: True if the unmapped-glyph warning marker is present, False otherwise.
+    """
+    return any(
+        comment.startswith("<!-- extraction-warning: ")
+        and "block(s) with unmapped glyphs" in comment
+        for comment in _MARKER_COMMENT_RE.findall(text)
+    )
+
+
+# Machine-readable extraction verdict (agent-friendliness): stable marker
+# substring → warning-type-key mapping. Keys mirror the warning detectors
+# and stable marker prefixes. warning_counts counts PAGES carrying each
+# key (not marker occurrences), so agents can branch on presence without
+# parsing prose.
+_WARNING_TYPE_MARKERS: tuple[tuple[str, str], ...] = (
+    ("type3", TYPE3_FONT_WARNING),
+    ("unmapped_glyphs", "block(s) with unmapped glyphs"),
+    ("ocr_timeout", "extraction-warning: OCR timed out or failed on page "),
+    (
+        "ocr_page_render_failed",
+        "extraction-warning: OCR could not load or render page ",
+    ),
+    ("ocr_backend_unavailable", "extraction-warning: OCR backend"),
+    ("low_confidence", LOW_CONFIDENCE_MARKER_PREFIX),
+    ("empty_ocr", EMPTY_OCR_MARKER),
+    ("chart_grid_table", CHART_GRID_TABLE_WARNING),
+    (
+        "embedded_extraction_failed",
+        "extraction-warning: embedded text extraction failed on page ",
+    ),
+    ("table_detection_failed", "extraction-warning: table detection failed on page "),
+)
+
+
+def summarize_page_warnings(
+    pages: list[tuple[int, str]],
+) -> tuple[list[int], dict[str, int]]:
+    """Map per-page extraction markers to warned pages and per-type counts.
+
+    A marker counts only when its prefix appears inside a complete
+    ``<!-- ... -->`` comment that starts its own line, never as a loose
+    substring of body prose. Page text that spells such a line is escaped
+    when the page is assembled, so only generated markers start one. This
+    keeps a page that merely quotes warning text (for example a
+    document discussing extraction warnings) from inflating the summary.
+
+    Args:
+        pages: List of (page_number, page_text) tuples for the extraction.
+
+    Returns:
+        Tuple of (pages_with_warnings, warning_counts): the sorted
+        1-indexed pages whose text carries at least one marker from
+        ``_WARNING_TYPE_MARKERS`` inside a complete comment, and a mapping
+        of warning-type key to the number of pages carrying it.
+    """
+    warned: list[int] = []
+    counts: dict[str, int] = {}
+    for page_number, text in pages:
+        comments = _MARKER_COMMENT_RE.findall(text)
+        hits = sorted(
+            {
+                key
+                for key, marker in _WARNING_TYPE_MARKERS
+                if any(marker in comment for comment in comments)
+            }
+        )
+        if hits:
+            warned.append(page_number)
+            for key in hits:
+                counts[key] = counts.get(key, 0) + 1
+    return warned, counts
+
+
+def _extraction_summary_body(
+    pages_with_warnings: list[int], warning_counts: dict[str, int]
+) -> str:
+    """Return the machine-readable verdict body shared by both emissions.
+
+    Args:
+        pages_with_warnings: Sorted 1-indexed pages carrying warnings.
+        warning_counts: Mapping of warning-type key to warned-page count.
+
+    Returns:
+        str: The ``pages_with_warnings=[...] warning_counts={...}`` body.
+    """
+    pages_part = "[" + ", ".join(str(p) for p in pages_with_warnings) + "]"
+    counts_part = (
+        "{"
+        + ", ".join(f"{k}:{warning_counts[k]}" for k in sorted(warning_counts))
+        + "}"
+    )
+    return f"pages_with_warnings={pages_part} warning_counts={counts_part}"
+
+
+def format_extraction_summary(
+    pages_with_warnings: list[int], warning_counts: dict[str, int]
+) -> str:
+    """Format the machine-readable extraction verdict as an HTML comment.
+
+    Always formats the line; the caller decides whether to emit it (the
+    extractor places it as line 1 of the Markdown only when ``include_summary``
+    is set). The empty case is
+    ``<!-- extraction-summary: pages_with_warnings=[] warning_counts={} -->``
+    so opted-in agents branch on presence, not absence.
+
+    Args:
+        pages_with_warnings: Sorted 1-indexed pages carrying warnings.
+        warning_counts: Mapping of warning-type key to warned-page count.
+
+    Returns:
+        str: The ``<!-- extraction-summary: ... -->`` comment line.
+    """
+    return f"<!-- extraction-summary: {_extraction_summary_body(pages_with_warnings, warning_counts)} -->"
+
+
+_SUMMARY_LINE_PREFIX = "<!-- extraction-summary: "
+_SUMMARY_MIRROR_PREFIX = "extraction-summary: "
+_SUMMARY_BODY_RE = re.compile(
+    r"pages_with_warnings=\[(?P<pages>[0-9]+(?:, [0-9]+)*)?\] "
+    r"warning_counts=\{(?P<counts>[^\s:,\[\]{}]+:[0-9]+"
+    r"(?:, [^\s:,\[\]{}]+:[0-9]+)*)?\}"
+)
+
+
+def parse_extraction_summary(line: str) -> tuple[list[int], dict[str, int]]:
+    """Parse the machine-readable verdict written by ``format_extraction_summary``.
+
+    Accepts the full ``<!-- extraction-summary: ... -->`` comment line, or the
+    same line without its comment delimiters (the stderr mirror,
+    ``extraction-summary: ...``). A trailing newline is ignored.
+
+    Args:
+        line: The summary line to parse.
+
+    Returns:
+        Tuple of (pages_with_warnings, warning_counts), equal to the arguments
+        the line was formatted from.
+
+    Raises:
+        ValueError: If ``line`` is not exactly one well-formed summary line.
+    """
+    text = line.rstrip("\r\n")
+    if text.startswith(_SUMMARY_LINE_PREFIX):
+        if not text.endswith(" -->"):
+            raise ValueError(f"Malformed extraction summary: {line!r}")
+        body = text[len(_SUMMARY_LINE_PREFIX) : -len(" -->")]
+    elif text.startswith(_SUMMARY_MIRROR_PREFIX):
+        body = text[len(_SUMMARY_MIRROR_PREFIX) :]
+    else:
+        raise ValueError(f"Not an extraction summary line: {line!r}")
+    match = _SUMMARY_BODY_RE.fullmatch(body)
+    if match is None:
+        raise ValueError(f"Malformed extraction summary: {line!r}")
+    pages = [int(part) for part in (match["pages"] or "").split(", ") if part]
+    counts: dict[str, int] = {}
+    for part in (match["counts"] or "").split(", "):
+        if part:
+            key, _, value = part.partition(":")
+            counts[key] = int(value)
+    return pages, counts
+
+
+def strip_extraction_summary(text: str) -> str:
+    """Remove the leading summary comment line and its blank separator.
+
+    Args:
+        text: Markdown whose first line may be the summary comment.
+
+    Returns:
+        str: ``text`` without that line and the blank line after it; unchanged
+        when it does not start with the summary comment.
+    """
+    if not text.startswith(_SUMMARY_LINE_PREFIX):
+        return text
+    return text.partition("\n\n")[2]
+
+
+__all__ = [
+    "CHART_GRID_TABLE_WARNING",
+    "EMPTY_OCR_MARKER",
+    "EMBEDDED_EXTRACTION_FAILED_WARNING",
+    "LOW_CONFIDENCE_MARKER_PREFIX",
+    "LOW_CONFIDENCE_MARKER_WITH_IMAGE_TEMPLATE",
+    "LOW_CONFIDENCE_MARKER_WITHOUT_IMAGE_TEMPLATE",
+    "OCR_BACKEND_UNAVAILABLE_WARNING",
+    "OCR_TIMEOUT_WARNING",
+    "OCR_PAGE_RENDER_FAILED_WARNING",
+    "TYPE3_FONT_WARNING",
+    "TABLE_DETECTION_FAILED_WARNING",
+    "UNMAPPED_GLYPH_WARNING",
+    "_WARNING_TYPE_MARKERS",
+    "_extraction_summary_body",
+    "strip_extraction_summary",
+    "format_extraction_summary",
+    "has_marker_line",
+    "has_type3_font_warning",
+    "has_unmapped_glyph_warning",
+    "neutralise_marker_lookalikes",
+    "parse_extraction_summary",
+    "summarize_page_warnings",
+]

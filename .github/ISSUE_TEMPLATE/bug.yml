@@ -1,0 +1,45 @@
+name: Bug report
+description: Report a problem with pypdftomd.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search existing issues first. Report suspected security vulnerabilities
+        privately using the [security policy](https://github.com/MattBetancourt/pypdftomd/security/policy).
+        Do not upload credentials, sensitive documents, or third-party PDFs.
+  - type: textarea
+    id: behavior
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command or code and steps to reproduce
+      description: Include relevant options and remove sensitive paths or data.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: pypdftomd version
+      description: Use `uv tool list` for a uv tool install or `python -m pip show pypdftomd` for a pip install. Run `pypdftomd --version` to print the installed version.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: Include operating system, version, and Python version.
+    validations:
+      required: true
+  - type: textarea
+    id: reproducer
+    attributes:
+      label: Shareable reproducer
+      description: Provide a small synthetic PDF or instructions to create one, if possible. If you cannot share a reproducer, describe the relevant layout and say why.
+    validations:
+      required: true

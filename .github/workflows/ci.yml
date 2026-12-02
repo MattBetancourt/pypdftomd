@@ -1,0 +1,40 @@
+name: CI
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  installed-wheel:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          version: '0.13.1'
+          python-version: '3.12'
+      - name: Build sdist and wheel from sdist
+        shell: bash
+        run: |
+          uv build --sdist --out-dir dist .
+          uv build --wheel --out-dir wheelhouse dist/pypdftomd-*.tar.gz
+      - name: Install wheel with only base dependencies
+        shell: bash
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/pypdftomd-smoke"
+          if [ "$RUNNER_OS" = Windows ]; then runtime="$RUNNER_TEMP/pypdftomd-smoke/Scripts/python.exe"; else runtime="$RUNNER_TEMP/pypdftomd-smoke/bin/python"; fi
+          uv pip install --python "$runtime" wheelhouse/pypdftomd-*-py3-none-any.whl
+          cp scripts/smoke_installed.py "$RUNNER_TEMP/pypdftomd-smoke-check.py"
+          cd "$RUNNER_TEMP"
+          uv run --no-project --python "$runtime" python pypdftomd-smoke-check.py
+
+  skill-validation:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate Agent Skill
+        shell: bash
+        run: |
+          gh --version
+          gh skill publish --dry-run

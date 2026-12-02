@@ -1,0 +1,172 @@
+name: Release draft
+# Build the approved version and smoke-test the wheel before preparing a draft.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Approved release tag (vX.Y.Z)
+        required: true
+        type: string
+      commit:
+        description: Approved full commit SHA on main
+        required: true
+        type: string
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+env:
+  RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+jobs:
+  build:
+    name: Verify tag and build distributions
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          version: '0.13.1'
+          python-version: '3.12'
+          enable-cache: false
+      - name: Verify tag, package version, and changelog
+        env:
+          APPROVED_COMMIT: ${{ inputs.commit }}
+        shell: bash
+        run: |
+          commit=$(git rev-parse HEAD)
+          git merge-base --is-ancestor "$commit" origin/main
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            if [[ "$GITHUB_REF" != refs/heads/main || "$APPROVED_COMMIT" != "$commit" ]]; then
+              echo 'Run from main and enter its approved full commit SHA.' >&2
+              exit 1
+            fi
+          fi
+          mkdir -p dist
+          uv run --no-project --python 3.12 python scripts/release_notes.py "$RELEASE_TAG" > dist/release-notes.md
+          tag_ref="refs/tags/$RELEASE_TAG"
+          if [[ "$GITHUB_EVENT_NAME" == push ]] || git show-ref --verify --quiet "$tag_ref"; then
+            test "$(git rev-parse "$tag_ref^{commit}")" = "$commit"
+          fi
+          printf '\nCommit: `%s`\n\n[Initial draft build and installed-wheel checks](%s/%s/actions/runs/%s)\n' \
+            "$commit" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" >> dist/release-notes.md
+      - name: Build sdist and wheel from sdist
+        shell: bash
+        run: |
+          uv build --sdist --out-dir dist .
+          uv build --wheel --out-dir dist dist/pypdftomd-*.tar.gz
+          ls -l dist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
+
+  installed-wheel:
+    name: Installed wheel smoke (${{ matrix.os }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d
+        with:
+          version: '0.13.1'
+          python-version: '3.12'
+          enable-cache: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-dist
+          path: dist
+      - name: Install the built wheel with only base dependencies and smoke it
+        shell: bash
+        run: |
+          uv venv --python 3.12 "$RUNNER_TEMP/pypdftomd-smoke"
+          if [ "$RUNNER_OS" = Windows ]; then runtime="$RUNNER_TEMP/pypdftomd-smoke/Scripts/python.exe"; else runtime="$RUNNER_TEMP/pypdftomd-smoke/bin/python"; fi
+          uv pip install --python "$runtime" dist/pypdftomd-*-py3-none-any.whl
+          cp scripts/smoke_installed.py "$RUNNER_TEMP/pypdftomd-smoke-check.py"
+          cd "$RUNNER_TEMP"
+          uv run --no-project --python "$runtime" python pypdftomd-smoke-check.py
+
+  draft-release:
+    name: Attach tested distributions to a draft GitHub Release
+    needs: [build, installed-wheel]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: release-${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+      cancel-in-progress: false
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-dist
+          path: dist
+      - name: Write SHA256SUMS
+        shell: bash
+        run: |
+          cd dist
+          sha256sum -- *.whl *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create or refresh the draft (never publish)
+        shell: bash
+        run: |
+          # Listing must succeed: authentication/API failures are not missing releases.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases" \
+            --jq '.[] | [.tag_name, .draft] | @tsv' > "$RUNNER_TEMP/releases.tsv"
+          release_state=$(awk -F '\t' -v tag="$RELEASE_TAG" '$1 == tag { print $2 }' "$RUNNER_TEMP/releases.tsv")
+          if [[ "$release_state" == false ]]; then
+            echo "Release $RELEASE_TAG is already published; leaving it unchanged."
+            exit 0
+          fi
+          if [[ -n "$release_state" && "$release_state" != true ]]; then
+            echo "Unexpected release state: $release_state" >&2
+            exit 1
+          fi
+
+          commit=$(git rev-parse HEAD)
+          tag_ref="refs/tags/$RELEASE_TAG"
+          refs=$(git ls-remote --tags origin "$tag_ref" "$tag_ref^{}")
+          tag_commit=$(awk -v ref="$tag_ref" '
+            $2 == ref { direct = $1 }
+            $2 == ref "^{}" { peeled = $1 }
+            END { print (peeled ? peeled : direct) }
+          ' <<< "$refs")
+          if [[ -z "$tag_commit" && "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            tag_object=$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/tags" \
+              -f tag="$RELEASE_TAG" -f message="Release $RELEASE_TAG" -f object="$commit" -f type=commit \
+              -f 'tagger[name]=github-actions[bot]' -f 'tagger[email]=41898282+github-actions[bot]@users.noreply.github.com' \
+              --jq .sha)
+            gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="$tag_ref" -f sha="$tag_object" --jq .ref
+          elif [[ "$tag_commit" != "$commit" ]]; then
+            echo "Expected $tag_ref to point to $commit, found ${tag_commit:-no tag}." >&2
+            exit 1
+          fi
+
+          case "$release_state" in
+            true)
+              gh release upload "$RELEASE_TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS --clobber
+              ;;
+            '')
+              gh release create "$RELEASE_TAG" dist/*.whl dist/*.tar.gz dist/SHA256SUMS \
+                --verify-tag --draft --title "pypdftomd $RELEASE_TAG" \
+                --notes-file dist/release-notes.md
+              ;;
+          esac
