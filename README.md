@@ -5,7 +5,7 @@ Local-first Python library and CLI for converting PDFs into layout-aware Markdow
 [![PyPI](https://img.shields.io/pypi/v/pypdftomd?style=flat-square&color=334155)](https://pypi.org/project/pypdftomd/)
 [![GitHub Release](https://img.shields.io/github/v/release/MattBetancourt/pypdftomd?style=flat-square&color=334155)](https://github.com/MattBetancourt/pypdftomd/releases)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-1e293b?style=flat-square&logo=python&logoColor=cbd5e1)](https://www.python.org/downloads/)
-[![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-475569?style=flat-square)](LICENSE)
+[![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-475569?style=flat-square)](https://github.com/MattBetancourt/pypdftomd/blob/main/LICENSE)
 [![Packaging CI](https://img.shields.io/github/actions/workflow/status/MattBetancourt/pypdftomd/ci.yml?style=flat-square&label=ci)](https://github.com/MattBetancourt/pypdftomd/actions/workflows/ci.yml)
 
 [Benchmarks](#benchmarks-and-trade-offs) · [Architecture](#architecture) · [Output](#what-the-output-looks-like) · [Install](#install) · [Agent skill](#coding-agent-skill) · [Usage](#usage) · [Limitations](#limitations) · [License](#license)
@@ -165,7 +165,7 @@ pip install "pypdftomd[ocr-rapid]"
 
 ### Coding agent skill
 
-Install the [pypdftomd skill](skills/pypdftomd/SKILL.md) in a coding agent that supports
+Install the [pypdftomd skill](https://github.com/MattBetancourt/pypdftomd/blob/main/skills/pypdftomd/SKILL.md) in a coding agent that supports
 the [Agent Skills format](https://agentskills.io/specification):
 
 ```sh
@@ -288,4 +288,4 @@ export PYPDFTOMD_CACHE_DIR=./.cache/pypdftomd
 
 ## License
 
-`AGPL-3.0-or-later`. See [LICENSE](LICENSE) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). `PyMuPDF` is used under its GNU AGPL-3.0 license rather than an Artifex commercial license, so `pypdftomd` retains `AGPL-3.0-or-later` copyleft obligations for distribution and network-service use (Section 13). [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) documents adapted upstream mechanisms (`liteparse`, `pdf-inspector`, and `Docling`) and the licenses of the runtime dependency closure. Both license files are installed in the wheel metadata's `licenses` directory. The agent skill files in [skills/pypdftomd/](skills/pypdftomd/SKILL.md) are separately licensed under the [MIT License](skills/pypdftomd/LICENSE).
+`AGPL-3.0-or-later`. See [LICENSE](https://github.com/MattBetancourt/pypdftomd/blob/main/LICENSE) and [THIRD_PARTY_NOTICES.md](https://github.com/MattBetancourt/pypdftomd/blob/main/THIRD_PARTY_NOTICES.md). `PyMuPDF` is used under its GNU AGPL-3.0 license rather than an Artifex commercial license, so `pypdftomd` retains `AGPL-3.0-or-later` copyleft obligations for distribution and network-service use (Section 13). [THIRD_PARTY_NOTICES.md](https://github.com/MattBetancourt/pypdftomd/blob/main/THIRD_PARTY_NOTICES.md) documents adapted upstream mechanisms (`liteparse`, `pdf-inspector`, and `Docling`) and the licenses of the runtime dependency closure. Both license files are installed in the wheel metadata's `licenses` directory. The agent skill files in [skills/pypdftomd/](https://github.com/MattBetancourt/pypdftomd/blob/main/skills/pypdftomd/SKILL.md) are separately licensed under the [MIT License](https://github.com/MattBetancourt/pypdftomd/blob/main/skills/pypdftomd/LICENSE).
