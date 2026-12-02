@@ -68,63 +68,23 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
     parser = argparse.ArgumentParser(
         prog="pypdftomd",
-        description="Convert PDFs to Markdown locally: text, headings, and tables, with "
-        "inline warnings that mark unreliable content.",
+        usage="%(prog)s [options] [pdf ...]",
+        description="Convert PDFs to Markdown locally: text, headings, tables, and inline warnings.",
         epilog="""\
 Examples:
-  # Extract text to stdout:
-  pypdftomd document.pdf
+  pypdftomd doc.pdf -o output.md --plain       # write Markdown to file
+  pypdftomd doc.pdf --pages 1-3 -o -           # page slice to stdout
+  pypdftomd doc.pdf --force-ocr --json         # OCR all pages as JSON
+  pypdftomd ./docs -r --output-dir ./reports   # batch folder export
 
-  # Save text to file without page markers:
-  pypdftomd document.pdf -o output.md --plain
-
-  # Extract a directory tree into one Markdown file per PDF:
-  pypdftomd ./documents --recursive --output-dir ./reports
-
-  # Process specific page range (embedded text only by default):
-  pypdftomd document.pdf --pages 1-3,5
-
-  # Enable automatic OCR fallback for missing or corrupted text:
-  pypdftomd document.pdf --ocr-fallback
-
-  # Force OCR on selected pages:
-  pypdftomd document.pdf --pages 1-3 --force-ocr
-
-  # Render full PDF pages as PNG images directly (first-class visual verification mode):
-  pypdftomd document.pdf --render-pages ./rendered_pages --pages 1-2
-
-  # Extract interleaved Markdown text and images to a directory:
-  pypdftomd document.pdf --images-output ./images -o output.md
-
-  # Generate image contact sheets from extracted images:
-  pypdftomd document.pdf --images-output ./images --contact-sheet sheet.png
-
-  # Inspect PDF metadata as JSON:
-  pypdftomd document.pdf --metadata
-
-  # Extract detected tables to CSV files in a directory:
-  pypdftomd document.pdf --tables-output ./tables
-
-  # Extract detected tables to CSV files and stream Markdown to stdout:
-  pypdftomd document.pdf --tables-output ./tables -o -
-
-  # Emit one structured JSON document (Markdown, warning summary, per-page text):
-  pypdftomd document.pdf --json
-
-  # Fail the run (exit status 3) after publishing outputs when pages carry warnings:
-  pypdftomd document.pdf -o output.md --fail-on-warning
-
-  # Check OCR backend readiness without a PDF (exit 0 when --ocr-engine is usable):
-  pypdftomd --check-ocr
-""",
+Exit codes: 0 ok | 1 error | 2 CLI usage error | 3 warnings (--fail-on-warning)""",
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
         "pdf",
         type=Path,
         nargs="*",
-        help="PDF files or directories. A directory selects its direct PDF children "
-        "(omit inputs only with --check-ocr).",
+        help="PDF files or dirs (direct PDF children unless -r; omit only with --check-ocr)",
     )
     parser.add_argument(
         "-V",
@@ -139,62 +99,45 @@ Examples:
         "--output",
         "-o",
         type=Path,
-        help="Optional output path. Use '-' to write explicitly to stdout "
-        "(useful with --tables-output). Writes to stdout when omitted.",
+        metavar="PATH",
+        help="Output file path; '-' writes stdout (default: stdout)",
     )
     output_destination.add_argument(
         "--output-dir",
         type=Path,
-        metavar="DIRECTORY",
-        help="Write one source-qualified .md or .json report per PDF. Required for "
-        "multi-PDF Markdown output. Mutually exclusive with -o.",
+        metavar="DIR",
+        help="Write one .md/.json per PDF; required for batch MD",
     )
     output_group.add_argument(
         "-q",
         "--quiet",
         action="store_true",
-        help="Suppress incidental status and progress lines (such as 'Wrote ...', "
-        "'No tables found.', and extraction/--analyze stderr progress). Primary "
-        "stdout output and stderr diagnostics/warnings are preserved.",
+        help="Suppress progress/status lines; keep payload/warnings",
     )
     output_group.add_argument(
         "--plain",
         action="store_true",
-        help="Do not add page markers and separators.",
+        help="Omit <!-- Page N --> markers and --- separators",
     )
     output_group.add_argument(
         "--fast",
         action="store_true",
-        help="Bypass heading-tier clustering and paragraph reflow for faster embedded "
-        "extraction. Produces reading-order text without heading Markdown tokens or "
-        "paragraph merging. Warnings, tables, image assets, and "
-        "page order are preserved. OCR fallback routing is computed on the "
-        "fast-formatted text and may differ from default-mode routing. "
-        "Default off: use when formatting fidelity is not needed.",
+        help="Skip heading clustering & reflow (faster raw text)",
     )
     output_group.add_argument(
         "--json",
         action="store_true",
-        help="Emit one UTF-8 JSON document (schema_version 1: version, source, markdown, "
-        "has_warnings, pages_with_warnings, warning_counts, failed_pages, pages, artifacts) instead of "
-        "Markdown. For multiple PDFs, stdout contains one JSON object with a documents "
-        "list, or --output-dir writes individual reports. Combines with --tables-output (lists the CSV "
-        "paths under artifacts.tables); incompatible with --render-pages, --metadata, "
-        "--analyze, --list-images and --check-ocr.",
+        help="Emit JSON (schema_version 1) to stdout/-o/--output-dir; allows --tables-output",
     )
     output_group.add_argument(
         "--fail-on-warning",
         action="store_true",
-        help="Publish every requested output and the stderr extraction-summary normally, "
-        "then exit with status 3 when any selected page carries an extraction warning. "
-        "Off by default: warned runs exit 0. Hard errors still exit 1.",
+        help="Publish outputs normally; exit 3 if warnings occur",
     )
     output_group.add_argument(
         "--include-summary",
         action="store_true",
-        help="Add the <!-- extraction-summary: ... --> comment as line 1 of the "
-        "Markdown. Off by default. The stderr 'extraction-summary: ...' line "
-        "when pages carry warnings is emitted either way.",
+        help="Prepend <!-- extraction-summary: ... --> to Markdown (stderr unchanged)",
     )
 
     selection_group = parser.add_argument_group("Page Selection & Caching")
@@ -202,11 +145,11 @@ Examples:
         "-r",
         "--recursive",
         action="store_true",
-        help="Include PDFs in nested directories.",
+        help="Recurse into subdirectories for directory inputs",
     )
     selection_group.add_argument(
         "--pages",
-        help="1-indexed pages to process, for example '1-3,7'. Defaults to all pages.",
+        help="1-indexed page selection, e.g. '1-3,7' (default: all)",
     )
     selection_group.add_argument(
         "--workers",
@@ -214,23 +157,20 @@ Examples:
         type=int,
         default=None,
         metavar="N",
-        help="Worker processes (default: auto min(cpu_count, pages, 8) capped by available RAM "
-        "at ~500 MiB/worker. Explicit values are honored as-is. Pass --workers 1 if OCR times out under load.",
+        help="Worker processes (default: auto <=8 by RAM; try 1 if OCR times out)",
     )
     cache_group = selection_group.add_mutually_exclusive_group()
     cache_group.add_argument(
         "--cache-dir",
         type=Path,
         default=None,
-        metavar="DIRECTORY",
-        help="Directory for cached extraction results (overrides PYPDFTOMD_CACHE_DIR). "
-        "Mutually exclusive with --no-cache.",
+        metavar="DIR",
+        help="Cache dir (overrides PYPDFTOMD_CACHE_DIR)",
     )
     cache_group.add_argument(
         "--no-cache",
         action="store_true",
-        help="Disable result caching even when PYPDFTOMD_CACHE_DIR is set. "
-        "Mutually exclusive with --cache-dir.",
+        help="Disable result caching even if cache env var is set",
     )
 
     ocr_options = parser.add_argument_group("OCR Options")
@@ -239,14 +179,12 @@ Examples:
         "--force-ocr",
         "--ocr",
         action="store_true",
-        help="Force OCR on all selected pages, ignoring embedded text. Mutually exclusive with --ocr-fallback. "
-        "Note: bypasses embedded-path warnings (Type3/unmapped-glyph never fire) -- prefer default extraction when font trust is in question.",
+        help="OCR all selected pages; skips embedded-font warnings (conflicts: --ocr-fallback)",
     )
     ocr_group.add_argument(
         "--ocr-fallback",
         action="store_true",
-        help="Enable automatic OCR fallback for missing or corrupted text. Opt-in by default. "
-        "Mutually exclusive with --force-ocr.",
+        help="Run OCR only on pages with missing/corrupted embedded text (default: off)",
     )
     ocr_group.add_argument(
         "--no-ocr-fallback",
@@ -256,118 +194,97 @@ Examples:
     ocr_options.add_argument(
         "--no-heuristics",
         action="store_true",
-        help="Disable heuristic routing only (corruption ratio, wordless-page OCR). "
-        "Deterministic warnings (Type3, unmapped-glyph) still fire. Use when valid "
-        "symbol-dense text is falsely flagged as corrupted (e.g. math-heavy PDFs).",
+        help="Disable heuristic corruption/wordless routing; keep font warnings",
     )
     ocr_options.add_argument(
         "--ocr-engine",
         choices=("tesseract", "rapid"),
         default="tesseract",
-        help="OCR backend: tesseract (default; requires the [ocr-tesseract] extra and "
-        "system tesseract binary) or rapid (detection-first PP-OCRv6 via RapidOCR+OpenCV; "
-        "requires the [ocr-rapid] extra; better on photo pages/sparse captions, "
-        "worse on dense equations).",
+        help="OCR backend: tesseract (default, requires [ocr-tesseract]) or rapid (requires [ocr-rapid])",
     )
     ocr_options.add_argument(
         "--ocr-dpi",
         type=int,
         default=OCR_DPI,
         metavar="N",
-        help="Resolution in dots per inch for OCR page rasterization (default: 300). Must be a positive integer.",
+        help="OCR rasterization DPI, positive int (default: 300)",
     )
     ocr_options.add_argument(
         "--check-ocr",
         action="store_true",
-        help="Preflight: print a JSON report of the tesseract and rapid OCR backends "
-        "(selected_engine, available, backends) and exit 0 when --ocr-engine is usable, "
-        "else 1. Takes no PDF and no other mode.",
+        help="Print OCR backend readiness JSON and exit 0 if usable else 1 (no PDF)",
     )
     ocr_options.add_argument(
         "--ocr-timeout",
         type=int,
         default=DEFAULT_OCR_TIMEOUT,
-        metavar="SECONDS",
-        help="Per-invocation timeout in seconds for Tesseract OCR recognition and orientation detection "
-        "(default: 60). Must be a positive integer.",
+        metavar="SEC",
+        help="Tesseract timeout in seconds, positive int (default: 60)",
     )
 
     export_group = parser.add_argument_group("Asset & Table Export")
     export_group.add_argument(
         "--images-output",
         type=Path,
-        metavar="DIRECTORY",
-        help="Extract embedded images to DIRECTORY and link as block-level or inline Markdown references "
-        "(images smaller than 30 units are discarded); combine with -o (or -o -), --output-dir, or --json to also write extracted text. "
-        "Files are named <pdf-stem>_<source-id>_img_p<page>_b<block>.<ext>, "
-        "so different PDFs can share DIRECTORY. REQUIRED for unmapped-glyph fallback renders "
-        "(*_unmapped_fallback.png); OCR fallback renders (*_ocr_fallback.png) are written "
-        "here when set, else beside the -o output file. With neither destination, no fallback image is written.",
+        metavar="DIR",
+        help="Export images (>=30u) & fallback renders to DIR; artifact-only unless -o/--output-dir/--json",
     )
     export_group.add_argument(
         "--tables-output",
         type=Path,
-        metavar="DIRECTORY",
-        help="Extract detected tables to DIRECTORY as collision-safe CSV files; combine with -o to also write extracted text.",
+        metavar="DIR",
+        help="Export detected tables to DIR as CSV; artifact-only unless -o/--output-dir/--json",
     )
     export_group.add_argument(
         "--contact-sheet",
         type=Path,
         metavar="PATH",
-        help="Path to output image contact sheet PNG. Requires --images-output; skipped with a stderr warning without it.",
+        help="Write image contact sheet PNG to PATH (requires --images-output)",
     )
     export_group.add_argument(
         "--contact-sheet-cols",
         type=int,
         default=6,
         metavar="N",
-        help="Columns per contact sheet (default 6).",
+        help="Columns per contact sheet (default: 6)",
     )
     export_group.add_argument(
         "--contact-sheet-max",
         type=int,
         default=48,
         metavar="N",
-        help="Max images per contact sheet (default 48).",
+        help="Max images per contact sheet (default: 48)",
     )
 
     inspection_group = parser.add_argument_group("Inspection & Rendering Modes")
     inspection_group.add_argument(
         "--metadata",
         action="store_true",
-        help="Print local file, PDF metadata, and font-risk assessment as JSON and exit. "
-        "The assessment already includes the routing verdict under extraction_assessment.routing.",
+        help="Print PDF metadata and font-risk assessment as JSON and exit",
     )
     inspection_group.add_argument(
         "--analyze",
         action="store_true",
-        help="Print only the routing verdict (text_based / needs_ocr / mixed) "
-        "with pages_needing_ocr, confidence, reasons, page_count, assessed_pages, "
-        "and dense artwork page lists "
-        "as JSON and exit. Honors --pages to assess only the requested pages and "
-        "prints bounded progress to stderr unless --quiet is set. "
-        "Combining --metadata --analyze still prints only the verdict.",
+        help="Print routing verdict JSON (text_based/needs_ocr/mixed) and exit; honors --pages",
     )
     inspection_group.add_argument(
         "--list-images",
         action="store_true",
-        help="Preview embedded image blocks as JSON (page_number, block_no, bbox, width, height, "
-        "kept, predicted_stem) and exit; honors --pages. kept:false blocks are <30-unit icons "
-        "discarded at extraction -- nothing to fetch. Use before --images-output to pick pages.",
+        help="Preview image blocks as JSON and exit; honors --pages",
     )
     inspection_group.add_argument(
         "--render-pages",
         "--render-page-images",
         type=Path,
-        metavar="DIRECTORY",
-        help="Render PDF pages as PNG images to DIRECTORY (files named <pdf-stem>_<source-id>_page_NNN.png, page 1-indexed).",
+        metavar="DIR",
+        help="Render PDF pages as PNGs to DIR (1-indexed)",
     )
     inspection_group.add_argument(
         "--dpi",
         type=int,
         default=150,
         metavar="N",
-        help="Render resolution in dots per inch for --render-pages output (default: 150). Raise to 300 for dense tables or small text. Must be a positive integer.",
+        help="Render DPI for --render-pages, >0 int (default: 150)",
     )
     args = parser.parse_intermixed_args(normalized_argv)
     if not args.pdf and not args.check_ocr:

@@ -4,29 +4,30 @@ User-facing changes and release history for pypdftomd.
 
 ## 0.4.4 - 2026-12-02
 
-- Salvage surviving pages when a parallel worker process dies mid-run: keep
+- Salvage surviving pages when a parallel worker process dies mid-run. Keep
   completed chunks, retry each unconfirmed page once in an isolated single-page
   worker, and mark pages that still crash with `embedded_extraction_failed` or
-  `ocr_page_render_failed` warnings. Report lost pages under `failed_pages` in
-  `--json` output and stderr summaries, skip caching degraded runs, and exit
+  `ocr_page_render_failed` warnings. Lost pages appear under `failed_pages` in
+  `--json` output and stderr summaries; degraded runs skip the cache and exit
   `3` when `--fail-on-warning` is set.
-- Bypass embedded-image materialization during text reads on pages with dense
-  tiled raster artwork (`> 500` image ops), and strip image materialization
-  from font pre-pass reads to prevent multi-minute hangs on complex visual PDFs.
+- Skip materializing embedded images during font pre-pass reads and during
+  text reads on pages with dense tiled raster artwork (`> 500` image ops),
+  preventing multi-minute hangs on complex visual PDFs.
 - Report sorted 1-indexed `dense_vector_pages` (`> 5000` vector ops) and
   `dense_image_pages` (`> 500` image ops) in `--analyze` output and
   `get_pdf_metadata(...)["extraction_assessment"]` without changing OCR routing.
-- Emit bounded-cadence progress lines on stderr during cold CLI runs (across
-  font scanning, page extraction, and OCR) unless `--quiet` is passed, while
-  keeping stdout clean Markdown or JSON.
+- Print throttled progress lines to stderr during cold CLI runs (font
+  scanning, page extraction, and OCR) unless `--quiet` is passed, leaving
+  stdout as Markdown or JSON.
 - Speed up `--analyze` by sharing a single page read, capping glyph replay on
-  large streams, assessing only the pages selected by `--pages`, and including
-  `page_count` in the JSON output.
-- Fix CLI and Python API option parity, reduce unnecessary Markdown escaping,
-  strip stray zero-width spaces, refine rule-band table header detection, and
-  tighten error reporting (per-page warning counts on total failure, exception
-  class name fallbacks when an error message is empty, and consistent
-  locked-PDF error prefixes).
+  large streams, and assessing only the pages selected by `--pages`. Also
+  include `page_count` in `--analyze` JSON output.
+- Fix CLI and Python API option parity, shorten `--help` output, reduce
+  unnecessary Markdown escaping, strip stray zero-width spaces, and refine
+  rule-band table header detection.
+- Improve error reporting: include per-page warning counts on total failure,
+  fall back to the exception class name when an error message is empty, and
+  use consistent prefixes for locked-PDF errors.
 - Add a [troubleshooting guide for slow, hung, or crashing PDFs](https://github.com/MattBetancourt/pypdftomd/blob/main/docs/troubleshooting-hung-pdfs.md)
   and update `skills/pypdftomd/SKILL.md` with dense-artwork inspection and
   `failed_pages` recovery steps.
