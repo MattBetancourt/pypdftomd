@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Literal
@@ -14,6 +15,7 @@ WarningKind = Literal[
     "type3",
     "unmapped_glyphs",
     "ocr_timeout",
+    "ocr_page_render_failed",
     "ocr_backend_unavailable",
     "low_confidence",
     "empty_ocr",
@@ -21,6 +23,9 @@ WarningKind = Literal[
     "embedded_extraction_failed",
     "table_detection_failed",
 ]
+
+ProgressPhase = Literal["fonts", "fonts_pass2", "extract", "ocr"]
+ProgressCallback = Callable[[ProgressPhase, int, int], None]
 
 
 class BlockType(IntEnum):
@@ -134,5 +139,7 @@ __all__ = [
     "BlockType",
     "ExtractionOptions",
     "PageResult",
+    "ProgressCallback",
+    "ProgressPhase",
     "WarningKind",
 ]

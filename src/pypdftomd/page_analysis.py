@@ -225,6 +225,7 @@ def analyze_page(
     document: pymupdf.Document,
     *,
     collect_vector_figures: bool = False,
+    collect_images: bool = False,
 ) -> PageAnalysis:
     """Analyze one page without formatting or writes.
 
@@ -232,7 +233,10 @@ def analyze_page(
     interpretation failures discard every page table and retain source words.
     """
     geometry = read_page_geometry(
-        page, document, collect_vector_figures=collect_vector_figures
+        page,
+        document,
+        collect_vector_figures=collect_vector_figures,
+        collect_images=collect_images,
     )
     text = build_text(geometry)
     try:

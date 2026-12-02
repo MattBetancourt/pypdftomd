@@ -1999,6 +1999,23 @@ def _absorb_header_frames(
     box overlaps no other region. Both steps also keep clear of ``figures``,
     which the first join (S4a) does not check.
 
+    Then unframed prose directly above a divider-free rule band joins that
+    body (``ruled_frame`` kind with ``rule_band`` evidence). liteparse has
+    no rule-band typing for three or more columns: its borderless detector
+    ignores rules, so the labels and the body are one run and the same
+    header walk absorbs them. Here the band claims only the words inside
+    its rules, leaving the labels in a separate prose region. The prose
+    joins when the body cuts to at least ``_TABLE_MIN_COLUMNS`` columns
+    and the walk from the body's first row absorbs every prose row
+    against the body's column extents. Only ``prose`` joins: a caption,
+    list, equation, chart, figure or framed region above is never a
+    header, and an ``aligned_block`` above bounds the walk at the previous
+    run's end, as in the peer. A body takes at most one header, the grown
+    box overlaps no other region or figure, and a region joins whole or
+    not at all (the interstitial single-line skip stays unported: a region
+    holds all its words or none). The joined region keeps the body's id,
+    kind and evidence; the prose region is dropped.
+
     Returns:
         The kept drawn regions and the text regions, joined ones replaced.
     """
@@ -2071,8 +2088,36 @@ def _absorb_header_frames(
             continue
         current[table.id] = table.with_bbox(box)
         del current[above.id]
+    for body in sorted(
+        (
+            region
+            for region in current.values()
+            if region.kind == "ruled_frame" and "rule_band" in region.evidence
+        ),
+        key=lambda region: (region.bbox[1], region.id),
+    ):
+        above = _region_above(body, list(current.values()))
+        if above is None or above.kind != "prose" or above.id not in members:
+            continue
+        found = frame_words.get(body.id, [])
+        header_words = members[above.id]
+        if not found or not header_words:
+            continue
+        cut = _columns(page, [_Item(word.bbox, word, (1, word.id)) for word in found])
+        header = _rows(page, header_words)
+        first, *after = _rows(page, found)
+        tracks = _extents(cut)
+        if len(cut) < _TABLE_MIN_COLUMNS or not header_absorbed(
+            header, first, tracks, after
+        ):
+            continue
+        box = bbox_union((above.bbox, body.bbox))
+        if not _clear(box, list(current.values()), (above.id, body.id), figures):
+            continue
+        current[body.id] = body.with_bbox(box)
+        del current[above.id]
     return (
-        [region for region, _words in drawn if region.id in current],
+        [current[region.id] for region, _words in drawn if region.id in current],
         [current[region.id] for region, _words in text if region.id in current],
     )
 
@@ -2107,7 +2152,9 @@ def type_regions(text: PageText, geometry: PageGeometry) -> tuple[Region, ...]:
       directly below joins that block (``_absorb_header_frames``), which
       keeps its id and records the frame's box in ``Region.frames``; the
       block then merges with an aligned block directly above the frame, and
-      the walk continues to the text region directly above it.
+      the walk continues to the text region directly above it. Unframed
+      prose directly above a divider-free rule band joins that body when
+      the same walk absorbs every prose row.
 
     Every word lies inside at least one returned region's box.
     """

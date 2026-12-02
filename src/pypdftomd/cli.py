@@ -15,15 +15,16 @@ from pypdftomd.artefacts import (
     publish_output,
     use_artefact_journal,
 )
-from pypdftomd.core import extract_text_from_pdf
+from pypdftomd.core import extract_with_tables
 from pypdftomd.markers import (
     EMPTY_OCR_MARKER,
     LOW_CONFIDENCE_MARKER_PREFIX,
+    failed_page_numbers,
     has_marker_line,
     parse_extraction_summary,
     strip_extraction_summary,
 )
-from pypdftomd.metadata import get_pdf_metadata
+from pypdftomd.metadata import get_pdf_metadata, selected_page_numbers
 from pypdftomd.ocr import DEFAULT_OCR_TIMEOUT, OCR_DPI
 from pypdftomd.rendering import (
     list_page_images,
@@ -44,10 +45,13 @@ from pypdftomd.tesseract import (
 from pypdftomd.types import (
     DEFAULT_CACHE_SENTINEL,
     ExtractionOptions,
+    ProgressCallback,
+    ProgressPhase,
     require_positive_int,
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import TextIO
 
 
@@ -149,9 +153,9 @@ Examples:
         "-q",
         "--quiet",
         action="store_true",
-        help="Suppress incidental status lines (such as 'Wrote ...' and "
-        "'No tables found.'). Primary stdout output and stderr "
-        "diagnostics/warnings are preserved.",
+        help="Suppress incidental status and progress lines (such as 'Wrote ...', "
+        "'No tables found.', and extraction/--analyze stderr progress). Primary "
+        "stdout output and stderr diagnostics/warnings are preserved.",
     )
     output_group.add_argument(
         "--plain",
@@ -172,7 +176,7 @@ Examples:
         "--json",
         action="store_true",
         help="Emit one UTF-8 JSON document (schema_version 1: version, source, markdown, "
-        "has_warnings, pages_with_warnings, warning_counts, pages, artifacts) instead of "
+        "has_warnings, pages_with_warnings, warning_counts, failed_pages, pages, artifacts) instead of "
         "Markdown. For multiple PDFs, stdout contains one JSON object with a documents "
         "list, or --output-dir writes individual reports. Combines with --tables-output (lists the CSV "
         "paths under artifacts.tables); incompatible with --render-pages, --metadata, "
@@ -294,7 +298,8 @@ Examples:
         type=Path,
         metavar="DIRECTORY",
         help="Extract embedded images to DIRECTORY and link as block-level or inline Markdown references "
-        "(images smaller than 30 units are discarded). Files are named <pdf-stem>_<source-id>_img_p<page>_b<block>.<ext>, "
+        "(images smaller than 30 units are discarded); combine with -o (or -o -), --output-dir, or --json to also write extracted text. "
+        "Files are named <pdf-stem>_<source-id>_img_p<page>_b<block>.<ext>, "
         "so different PDFs can share DIRECTORY. REQUIRED for unmapped-glyph fallback renders "
         "(*_unmapped_fallback.png); OCR fallback renders (*_ocr_fallback.png) are written "
         "here when set, else beside the -o output file. With neither destination, no fallback image is written.",
@@ -337,8 +342,10 @@ Examples:
         "--analyze",
         action="store_true",
         help="Print only the routing verdict (text_based / needs_ocr / mixed) "
-        "with pages_needing_ocr, confidence, and reasons as JSON and exit. "
-        "Document-level: --pages is accepted but ignored for routing (warns on stderr). "
+        "with pages_needing_ocr, confidence, reasons, page_count, assessed_pages, "
+        "and dense artwork page lists "
+        "as JSON and exit. Honors --pages to assess only the requested pages and "
+        "prints bounded progress to stderr unless --quiet is set. "
         "Combining --metadata --analyze still prints only the verdict.",
     )
     inspection_group.add_argument(
@@ -557,6 +564,7 @@ def _run(argv: list[str]) -> int:
                 or inspection
                 or args.render_pages
                 or args.tables_output
+                or args.images_output
             ):
                 msg = "Use --output-dir to write Markdown for multiple PDFs."
                 raise ValueError(msg)
@@ -694,6 +702,113 @@ def _report_inspection(
         documents.append({"source": str(pdf_path), "result": result})
 
 
+class _BoundedProgressGate:
+    """Gate stderr progress lines to at most ~10 updates per phase."""
+
+    def __init__(self) -> None:
+        self._stride: int = 0
+        self._next_mark: int = 0
+        self._last_emitted: int = -1
+
+    def reset(self) -> None:
+        """Reset cadence state when entering a new phase."""
+        self._stride = 0
+        self._next_mark = 0
+        self._last_emitted = -1
+
+    def should_emit(self, done: int, total: int) -> bool:
+        """Return whether a progress update at ``done/total`` should be printed."""
+        if total <= 0:
+            return False
+        if done == 0:
+            self._stride = max(1, (total + 9) // 10)
+            self._next_mark = self._stride
+            self._last_emitted = 0
+            return True
+        if self._stride == 0:
+            self._stride = max(1, (total + 9) // 10)
+            self._next_mark = self._stride
+        if done <= self._last_emitted:
+            return False
+        if done >= self._next_mark or done == total:
+            self._last_emitted = done
+            self._next_mark = ((done // self._stride) + 1) * self._stride
+            return True
+        return False
+
+
+def _emit_progress_line(line: str) -> bool:
+    """Write one incidental progress line to stderr; return False if stderr is unusable.
+
+    Never falls back to stdout when ``sys.stderr`` is ``None``, and treats
+    stderr write failures (such as ``BrokenPipeError`` or a closed stream) as
+    non-fatal so progress output never corrupts payloads or aborts extraction.
+    """
+    stream = sys.stderr
+    if stream is None:
+        return False
+    try:
+        print(line, file=stream, flush=True)
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _analyze_progress_printer() -> Callable[[int, int, int], None]:
+    """Return an ``on_page`` callback printing bounded-cadence stderr progress.
+
+    Prints at most ten ``Analyzing PDF`` lines per document; stdout keeps
+    only the JSON payload.
+    """
+    gate = _BoundedProgressGate()
+    disabled = False
+
+    def _on_page(page_number: int, pages_done: int, pages_total: int) -> None:
+        nonlocal disabled
+        if disabled or not gate.should_emit(pages_done, pages_total):
+            return
+        line = (
+            f"Analyzing PDF: page {page_number} ({pages_done}/{pages_total} assessed)"
+        )
+        if not _emit_progress_line(line):
+            disabled = True
+
+    return _on_page
+
+
+def _extraction_progress_printer() -> ProgressCallback:
+    """Return an ``on_progress`` callback printing bounded-cadence stderr progress.
+
+    Prints at most ten updates per phase (plus one ``0/N`` start line for
+    chunked extraction and OCR phases); stdout stays pure.
+    """
+    gate = _BoundedProgressGate()
+    active_phase: ProgressPhase | None = None
+    disabled = False
+
+    def _on_progress(phase: ProgressPhase, done: int, total: int) -> None:
+        nonlocal active_phase, disabled
+        if disabled:
+            return
+        if phase != active_phase:
+            gate.reset()
+            active_phase = phase
+        if not gate.should_emit(done, total):
+            return
+        if phase == "fonts":
+            line = f"Scanning document fonts: ({done}/{total} pages)"
+        elif phase == "fonts_pass2":
+            line = f"Scanning document fonts (pass 2): ({done}/{total} pages)"
+        elif phase == "extract":
+            line = f"Extracting PDF: {done}/{total} pages"
+        else:
+            line = f"Running OCR: {done}/{total} pages"
+        if not _emit_progress_line(line):
+            disabled = True
+
+    return _on_progress
+
+
 def _run_document(
     args: argparse.Namespace,
     pdf_path: Path,
@@ -726,24 +841,39 @@ def _run_document(
             return 0
         if args.analyze:
             error_prefix = "Error analyzing PDF"
-            if args.pages:
-                print(
-                    "Warning: --analyze assesses the whole document; --pages is ignored for routing. "
-                    "Filter pages_needing_ocr against your --pages selection yourself.",
-                    file=sys.stderr,
-                )
-            assessment = get_pdf_metadata(pdf_path)["extraction_assessment"]
+            selected: list[int] | None = None
+            if args.pages is not None:
+                header = get_pdf_metadata(pdf_path, assess=False)
+                if header["page_count"] is not None and not header["needs_password"]:
+                    selected = selected_page_numbers(header["page_count"], args.pages)
+            on_page = (
+                None
+                if args.quiet or sys.stderr is None
+                else _analyze_progress_printer()
+            )
+            result = get_pdf_metadata(pdf_path, pages=selected, on_page=on_page)
+            assessment = result["extraction_assessment"]
             if assessment is None:
                 print(
-                    f"PDF is password-protected: {pdf_path}. Routing needs the "
+                    f"{error_prefix}: PDF is password-protected: {pdf_path}. Routing needs the "
                     "decrypted file; decrypt it first (--metadata reports "
                     "is_encrypted and needs_password).",
                     file=sys.stderr,
                 )
                 return 1
-            _report_inspection(
-                pdf_path, assessment["routing"], documents, sort_keys=True
+            assessed_pages = (
+                selected
+                if selected is not None
+                else list(range(1, result["page_count"] + 1))
             )
+            payload = {
+                **assessment["routing"],
+                "page_count": result["page_count"],
+                "assessed_pages": assessed_pages,
+                "dense_vector_pages": assessment["dense_vector_pages"],
+                "dense_image_pages": assessment["dense_image_pages"],
+            }
+            _report_inspection(pdf_path, payload, documents, sort_keys=True)
             return 0
         if args.list_images:
             error_prefix = "Error listing PDF images"
@@ -773,7 +903,10 @@ def _run_document(
         return _extract_and_write(args, pdf_path, output_file, documents)
     except Exception as exc:
         source = f" ({pdf_path})" if batch else ""
-        print(f"{error_prefix}{source}: {exc}", file=sys.stderr)
+        message = str(exc)
+        if not message.strip():
+            message = type(exc).__name__
+        print(f"{error_prefix}{source}: {message}", file=sys.stderr)
         return 1
 
 
@@ -781,6 +914,17 @@ def _tables_only(args: argparse.Namespace, output_file: Path | None) -> bool:
     """Return whether the CSV export is the only requested payload."""
     return (
         args.tables_output is not None
+        and args.images_output is None
+        and args.output is None
+        and output_file is None
+        and not args.json
+    )
+
+
+def _images_only(args: argparse.Namespace, output_file: Path | None) -> bool:
+    """Return whether --images-output was requested without a Markdown or JSON report destination."""
+    return (
+        args.images_output is not None
         and args.output is None
         and output_file is None
         and not args.json
@@ -844,10 +988,15 @@ def _extract_and_write(
             cache_dir=cache_dir,
         )
         status_stream = sys.stderr if output_file is None else sys.stdout
+        on_progress = (
+            None if args.quiet or sys.stderr is None else _extraction_progress_printer()
+        )
         table_paths: list[Path] = []
         if tables_output is not None:
             # Markdown and tables together: one page analysis feeds both (INV-23).
-            text, tables = extract_text_and_tables(pdf_path, options)
+            text, tables = extract_text_and_tables(
+                pdf_path, options, on_progress=on_progress
+            )
             table_paths = _write_tables(
                 tables,
                 tables_output,
@@ -856,15 +1005,20 @@ def _extract_and_write(
                 status_stream=status_stream,
             )
         else:
-            text = extract_text_from_pdf(pdf_path, options=options)
+            text = extract_with_tables(
+                pdf_path, options, collect_tables=False, on_progress=on_progress
+            )[0]
 
         summary_line = text.partition("\n")[0]
         pages_with_warnings, warning_counts = parse_extraction_summary(summary_line)
+        failed_pages = failed_page_numbers(text)
         if pages_with_warnings:
             print(
                 summary_line.removeprefix("<!-- ").removesuffix(" -->"),
                 file=sys.stderr,
             )
+        if failed_pages:
+            print(f"failed_pages={failed_pages}", file=sys.stderr)
 
         if has_marker_line(text, LOW_CONFIDENCE_MARKER_PREFIX) or has_marker_line(
             text, EMPTY_OCR_MARKER
@@ -910,6 +1064,7 @@ def _extract_and_write(
                 "has_warnings": bool(pages_with_warnings),
                 "pages_with_warnings": pages_with_warnings,
                 "warning_counts": warning_counts,
+                "failed_pages": failed_pages,
                 "pages": None if args.plain else _split_pages(text),
                 "artifacts": {
                     "tables": [str(path) for path in table_paths],
@@ -928,7 +1083,8 @@ def _extract_and_write(
                 temporary.write_text(text, encoding="utf-8", newline="\n")
             if not args.quiet:
                 print(f"Wrote {output_file}")
-        else:
+        # Artifact-only runs with --images-output already wrote their export: no Markdown to stdout.
+        elif not _images_only(args, output_file):
             print(text, end="")
 
         if args.contact_sheet and images_output and not args.quiet:

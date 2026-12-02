@@ -17,6 +17,10 @@ from pypdftomd.artefacts import (
 from pypdftomd.stderr_warnings import emit_warning
 from pypdftomd.table_format import source_id, source_qualified_name
 from pypdftomd.types import require_positive_int, require_positive_int_dpi
+from pypdftomd.vector_art import (
+    detect_dense_vector_figures,
+    is_dense_image_page,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -260,6 +264,31 @@ def extract_page_images(
     try:
         import pymupdf as fitz  # pymupdf is canonical; fitz is the deprecated alias
 
+        if is_dense_image_page(page):
+            native_rect = page.rect * page.derotation_matrix
+            unrotated_rect = (
+                0.0,
+                0.0,
+                float(native_rect.width),
+                float(native_rect.height),
+            )
+            figures = detect_dense_vector_figures(
+                page, unrotated_rect, include_images=True
+            )
+            for region_index, figure in enumerate(figures):
+                ref = persist_vector_figure(
+                    page,
+                    page_number,
+                    region_index,
+                    figure.bbox,
+                    images_output,
+                    output_file=output_file,
+                    pdf_path=pdf_path,
+                )
+                if ref:
+                    image_refs.append(ref)
+            return image_refs
+
         blocks = page.get_text("blocks", flags=fitz.TEXT_PRESERVE_IMAGES, sort=True)
         image_info_memo: list[list[dict[str, Any]]] = []
 
@@ -344,6 +373,8 @@ def list_page_images(pdf_path: Path, pages: str | None = None) -> list[dict[str,
     with fitz.open(str(pdf_path)) as doc:
         for page_number in page_numbers:
             page = doc[page_number - 1]
+            if is_dense_image_page(page):
+                continue
             blocks = page.get_text("blocks", flags=fitz.TEXT_PRESERVE_IMAGES, sort=True)
             for b in blocks:
                 if b[6] != 1:

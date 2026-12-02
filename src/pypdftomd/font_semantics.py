@@ -315,12 +315,17 @@ def _program_font_name(extension: str, program: bytes) -> str | None:
 
 
 def _rendered_glyphs(
-    page: Any, mupdf: Any, *, glyph_names: bool
+    page: Any, mupdf: Any, *, glyph_names: bool, op_cap: int | None = None
 ) -> tuple[list[_Glyph], str] | None:
-    """Copy rendered glyphs and page ActualText, or None after a callback failure."""
+    """Copy rendered glyphs and page ActualText, or None when evidence is incomplete.
+
+    ``op_cap`` aborts the run past that many vector fill/stroke ops, like
+    ``vector_art.is_dense_vector_page``; an aborted pass returns None so the
+    caller fails closed. ``None`` runs the whole page.
+    """
 
     class GlyphDevice(mupdf.FzDevice2):
-        def __init__(self) -> None:
+        def __init__(self, cookie: Any = None, op_cap: int | None = None) -> None:
             super().__init__()
             self.use_virtual_fill_text()
             self.use_virtual_stroke_text()
@@ -333,6 +338,25 @@ def _rendered_glyphs(
             self.metatext: list[int] = []
             self.actual_text: list[str] = []
             self.failure: Exception | None = None
+            self._cookie = cookie
+            self._cap = op_cap
+            self.ops = 0
+            self.tripped = False
+            if op_cap is not None:
+                self.use_virtual_fill_path()
+                self.use_virtual_stroke_path()
+
+        def fill_path(self, *_args: Any) -> None:
+            self.ops += 1
+            if self._cap is not None and self.ops > self._cap:
+                self.tripped = True
+                self._cookie.m_internal.abort = 1
+
+        def stroke_path(self, *_args: Any) -> None:
+            self.ops += 1
+            if self._cap is not None and self.ops > self._cap:
+                self.tripped = True
+                self._cookie.m_internal.abort = 1
 
         def collect(self, text: Any, ctm: Any) -> None:
             # SWIG prints and swallows director-callback exceptions, which
@@ -446,11 +470,18 @@ def _rendered_glyphs(
     # Structured-text origins are unrotated page coordinates, so derotate the
     # device pass for /Rotate pages to share their keys.
     derotation = mupdf.FzMatrix(*page.derotation_matrix)
-    device = GlyphDevice()
+    cookie = mupdf.FzCookie()
+    device = GlyphDevice(cookie, op_cap)
     try:
-        mupdf.fz_run_page(page.this, device, derotation, mupdf.FzCookie())
+        mupdf.fz_run_page(page.this, device, derotation, cookie)
+    except Exception:
+        if not device.tripped:
+            raise
     finally:
         mupdf.fz_close_device(device)
+    if device.tripped:
+        logger.debug("glyph-evidence replay exceeded its op cap; failing closed")
+        return None
     if device.failure is not None:
         logger.warning(
             "Unable to inspect rendered glyphs: text device failed",
@@ -785,6 +816,7 @@ def _glyph_evidence(
     style_families: frozenset[str],
     symbol_private_use: bool,
     suspect: bool,
+    op_cap: int | None = None,
 ) -> _GlyphEvidence | None:
     """Return letter replacements and unresolved glyph origins, or None on failure."""
     pdf = mupdf.PdfDocument(document.this)
@@ -876,7 +908,9 @@ def _glyph_evidence(
         if not style and not suspect:
             return _GlyphEvidence(replacements={}, unresolved=frozenset())
 
-        rendering = _rendered_glyphs(page, mupdf, glyph_names=style or suspect)
+        rendering = _rendered_glyphs(
+            page, mupdf, glyph_names=style or suspect, op_cap=op_cap
+        )
         if rendering is None:
             return None
         glyphs, actual_text = rendering
@@ -975,6 +1009,7 @@ def find_glyph_evidence(
     block_span_texts: Sequence[Sequence[str]],
     *,
     style: bool,
+    op_cap: int | None = None,
 ) -> GlyphFindings:
     """Run the device pass over a page's drawn glyphs when its text calls for it.
 
@@ -983,7 +1018,9 @@ def find_glyph_evidence(
     with ``style``, when a CMSY/MSBM resource could need styling, a CMMI
     resource could have drawn a shown oldstyle-figure value, or a Symbol
     family resource could have drawn a shown U+F000..U+F0FF value. Inspection
-    failure is logged and returns an incomplete result.
+    failure is logged and returns an incomplete result. ``op_cap`` aborts the
+    pass past that many vector fill/stroke ops (``None`` runs the whole
+    page); an aborted pass is incomplete and fails closed.
     """
     import pymupdf.mupdf as mupdf
 
@@ -1035,6 +1072,7 @@ def find_glyph_evidence(
             style_families=frozenset(families) if may_style else frozenset(),
             symbol_private_use=may_symbol,
             suspect=bool(suspect_blocks),
+            op_cap=op_cap,
         )
     except _inspection_errors(mupdf):
         logger.warning("Unable to inspect rendered glyphs", exc_info=True)
@@ -1145,8 +1183,13 @@ def unresolved_block_count(
     )
 
 
-def _inspect(page: Any, document: Any, raw_blocks: list[dict[str, Any]]) -> int:
-    import pymupdf as fitz
+def _inspect(
+    page: Any,
+    document: Any,
+    raw_blocks: list[dict[str, Any]],
+    *,
+    op_cap: int | None = None,
+) -> int:
     import pymupdf.mupdf as mupdf
 
     findings = find_glyph_evidence(
@@ -1154,12 +1197,13 @@ def _inspect(page: Any, document: Any, raw_blocks: list[dict[str, Any]]) -> int:
         document,
         [[span.get("text", "") for span in _spans([block])] for block in raw_blocks],
         style=False,
+        op_cap=op_cap,
     )
     if not findings.found:
         # Nothing to join: the count is zero, or fails closed.
         return unresolved_block_count(findings, [], frozenset())
     try:
-        raw = page.get_text("rawdict", flags=fitz.TEXT_PRESERVE_IMAGES)
+        raw = page.get_text("rawdict", flags=0)
         source_blocks = raw.get("blocks", [])
         applied = (
             _restyle(source_blocks, raw_blocks, findings.replacements)
@@ -1174,7 +1218,11 @@ def _inspect(page: Any, document: Any, raw_blocks: list[dict[str, Any]]) -> int:
 
 
 def count_unresolved_glyph_blocks(
-    page: Any, document: Any, raw_blocks: list[dict[str, Any]]
+    page: Any,
+    document: Any,
+    raw_blocks: list[dict[str, Any]],
+    *,
+    op_cap: int | None = None,
 ) -> int:
     """Count unresolved-glyph blocks without styling any text.
 
@@ -1182,6 +1230,8 @@ def count_unresolved_glyph_blocks(
     unchanged. The device pass runs only when a block shows a non-text
     character, so the count is positive exactly when the extraction warning's
     would be. If glyph inspection fails, every block with a non-text character
-    counts: the reliability warning fails closed.
+    counts: the reliability warning fails closed. ``op_cap`` aborts the
+    device pass past that many vector fill/stroke ops (``None`` runs the
+    whole page); an aborted pass fails closed the same way.
     """
-    return _inspect(page, document, raw_blocks)
+    return _inspect(page, document, raw_blocks, op_cap=op_cap)

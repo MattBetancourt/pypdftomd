@@ -6,17 +6,25 @@ import os
 import sys
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from concurrent.futures.process import BrokenProcessPool
+from contextlib import ExitStack
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pypdftomd.artefacts import (
     current_artefact_journal,
     use_artefact_journal,
+    use_worker_output_staging,
+    worker_output_staging,
+)
+from pypdftomd.markers import (
+    EMBEDDED_EXTRACTION_FAILED_WARNING,
+    OCR_PAGE_RENDER_FAILED_WARNING,
 )
 from pypdftomd.stderr_warnings import (
     CLI_DIAGNOSTICS,
     cli_diagnostics_to_stderr,
 )
+from pypdftomd.types import PageResult
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -212,9 +220,14 @@ def _dispatch_worker(
     kwargs: dict[str, Any],
     journal: Path | None,
     cli_diagnostics: bool,
+    stage: tuple[Path, Path] | None,
 ) -> list[tuple[int, str]]:
     """Top-level helper executed inside child worker processes."""
-    with use_artefact_journal(journal), cli_diagnostics_to_stderr(cli_diagnostics):
+    with (
+        use_artefact_journal(journal),
+        use_worker_output_staging(stage),
+        cli_diagnostics_to_stderr(cli_diagnostics),
+    ):
         return worker_fn(pdf_path, chunk, **kwargs)
 
 
@@ -224,6 +237,10 @@ def parallel_process_pages(
     page_numbers: list[int],
     *,
     workers: int | None = None,
+    on_progress: Callable[[int, int], None] | None = None,
+    worker_failure_kind: Literal[
+        "embedded_extraction_failed", "ocr_page_render_failed"
+    ] = "embedded_extraction_failed",
     **kwargs: Any,
 ) -> list[tuple[int, str]]:
     """Process PDF pages in parallel across multiple worker processes.
@@ -237,15 +254,26 @@ def parallel_process_pages(
         pdf_path: Path to the PDF file.
         page_numbers: List of 1-indexed page numbers.
         workers: Optional explicit worker process count.
+        on_progress: Optional parent-process-only callback invoked as
+            ``on_progress(pages_done, pages_total)`` once at phase start
+            (``0, total``) and again as each chunk completes. Never pickled
+            or passed to worker processes.
+        worker_failure_kind: Page failure used only if an isolated retry worker
+            also terminates. OCR callers select their render-failure marker.
         **kwargs: Extra keyword arguments passed to worker_fn.
 
     Returns:
         Sorted list of (page_number, text) tuples.
+
+    Raises:
+        RuntimeError: If a fresh subprocess cannot be started for crash recovery.
+        Exception: Unexpected Python exceptions from workers propagate unchanged.
     """
     if not page_numbers:
         return []
 
-    actual_workers = resolve_worker_count(workers, len(page_numbers))
+    total_pages = len(page_numbers)
+    actual_workers = resolve_worker_count(workers, total_pages)
 
     def _bounded_chunks() -> list[list[int]]:
         """Split the page set into MAX_PAGES_PER_CHUNK slices in order."""
@@ -265,30 +293,54 @@ def parallel_process_pages(
         return bounded
 
     chunks = _bounded_chunks()
-    if actual_workers <= 1 or len(page_numbers) == 1 or len(chunks) <= 1:
+
+    def _run_sequential() -> list[tuple[int, str]]:
         # Sequential: stream bounded slices so a 1-worker run never holds
         # a whole document (page_records, raw_blocks, line dicts) at once.
-        results: list[tuple[int, str]] = []
+        seq_results: list[tuple[int, str]] = []
+        done = 0
         for chunk in chunks:
-            results.extend(worker_fn(pdf_path, chunk, **kwargs))
-        results.sort(key=lambda item: item[0])
-        return results
+            seq_results.extend(worker_fn(pdf_path, chunk, **kwargs))
+            done += len(chunk)
+            if on_progress is not None:
+                on_progress(done, total_pages)
+        seq_results.sort(key=lambda item: item[0])
+        return seq_results
 
-    # Only pool creation/submission is guarded. Exceptions raised inside a worker
-    # surface from future.result() and must propagate to the caller with their
-    # original traceback -- retrying them sequentially would duplicate side
-    # effects (e.g. image writes) and hide real per-page bugs.
+    if on_progress is not None:
+        on_progress(0, total_pages)
+
+    if actual_workers <= 1 or total_pages == 1 or len(chunks) <= 1:
+        return _run_sequential()
+
+    # A process death can break unrelated queued futures. Drain every accepted
+    # future, then isolate only unconfirmed pages after the old pool is stopped.
     try:
-        executor = ProcessPoolExecutor(max_workers=actual_workers)
+        executor: ProcessPoolExecutor | None = ProcessPoolExecutor(
+            max_workers=actual_workers
+        )
+    except BrokenProcessPool:
+        executor = None
     except POOL_UNAVAILABLE_ERRORS:
-        results = []
-        for chunk in chunks:
-            results.extend(worker_fn(pdf_path, chunk, **kwargs))
-        results.sort(key=lambda item: item[0])
-        return results
+        return _run_sequential()
 
-    results = []
-    with executor:
+    image_dir = kwargs.get("images_output")
+    output_file = kwargs.get("output_file")
+    if (
+        image_dir is None
+        and worker_failure_kind == "ocr_page_render_failed"
+        and output_file is not None
+    ):
+        image_dir = output_file.parent
+
+    fallback_sequential = False
+    with ExitStack() as staging_stack:
+        try:
+            stage = staging_stack.enter_context(worker_output_staging(image_dir))
+        except BaseException:
+            if executor is not None:
+                executor.shutdown(wait=True, cancel_futures=True)
+            raise
         task_fn = partial(
             _dispatch_worker,
             worker_fn,
@@ -296,23 +348,93 @@ def parallel_process_pages(
             kwargs=kwargs,
             journal=current_artefact_journal(),
             cli_diagnostics=CLI_DIAGNOSTICS.get(),
+            stage=stage,
         )
-        try:
-            futures = [executor.submit(task_fn, chunk) for chunk in chunks]
-        except POOL_UNAVAILABLE_ERRORS:
-            # Nothing has run to completion yet; drop any accepted work and
-            # fall back to sequential execution over the same bounded chunks.
-            executor.shutdown(wait=True, cancel_futures=True)
-            results = []
-            for chunk in chunks:
-                results.extend(worker_fn(pdf_path, chunk, **kwargs))
+        results: list[tuple[int, str]] = []
+        confirmed: set[int] = set()
+        done = 0
+
+        def accept(chunk: list[int], pages: list[tuple[int, str]]) -> None:
+            nonlocal done
+            results.extend(pages)
+            confirmed.update(chunk)
+            done += len(chunk)
+            if on_progress is not None:
+                on_progress(done, total_pages)
+
+        def failed_page(number: int) -> list[tuple[int, str]]:
+            template = (
+                OCR_PAGE_RENDER_FAILED_WARNING
+                if worker_failure_kind == "ocr_page_render_failed"
+                else EMBEDDED_EXTRACTION_FAILED_WARNING
+            )
+            # PageResult implements the legacy tuple protocol used by workers.
+            return cast(
+                "list[tuple[int, str]]",
+                [
+                    PageResult(
+                        page_number=number,
+                        text=template.format(page_number=number),
+                        warnings=frozenset({worker_failure_kind}),
+                        has_meaningful_text=False,
+                        has_readable_words=False,
+                        provenance="embedded"
+                        if worker_failure_kind == "embedded_extraction_failed"
+                        else "ocr",
+                    )
+                ],
+            )
+
+        if executor is not None:
+            with executor:
+                pending = {}
+                for chunk in chunks:
+                    try:
+                        pending[executor.submit(task_fn, chunk)] = chunk
+                    except BrokenProcessPool:
+                        break
+                    except POOL_UNAVAILABLE_ERRORS:
+                        if pending:
+                            # Accepted work may have side effects; never replay it
+                            # in the parent after a submission failure.
+                            raise
+                        executor.shutdown(wait=True, cancel_futures=True)
+                        fallback_sequential = True
+                        break
+                if not fallback_sequential:
+                    for future in as_completed(pending):
+                        try:
+                            pages = future.result()
+                        except BrokenProcessPool:
+                            continue
+                        accept(pending[future], pages)
+
+        if not fallback_sequential:
+            for number in page_numbers:
+                if number in confirmed:
+                    continue
+                with ExitStack() as stack:
+                    try:
+                        retry = stack.enter_context(ProcessPoolExecutor(max_workers=1))
+                        future = retry.submit(task_fn, [number])
+                    except BrokenProcessPool:
+                        pages = failed_page(number)
+                    except POOL_UNAVAILABLE_ERRORS as exc:
+                        raise RuntimeError(
+                            f"Could not isolate worker page {number} in a fresh subprocess. "
+                            "Retry with --workers 1 or isolate pages with --pages."
+                        ) from exc
+                    else:
+                        try:
+                            pages = future.result()
+                        except BrokenProcessPool:
+                            pages = failed_page(number)
+                accept([number], pages)
+
             results.sort(key=lambda item: item[0])
             return results
-        for future in as_completed(futures):
-            results.extend(future.result())
 
-    results.sort(key=lambda item: item[0])
-    return results
+    return _run_sequential()
 
 
 __all__ = [

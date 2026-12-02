@@ -222,6 +222,21 @@ def summarize_page_warnings(
     return warned, counts
 
 
+def failed_page_numbers(text: str) -> list[int]:
+    """Return sorted hard-failure pages, including Markdown without page breaks."""
+    failures: set[int] = set()
+    for comment in _MARKER_COMMENT_RE.findall(text):
+        match = re.match(
+            r"<!-- extraction-warning: (?:embedded text extraction failed on page "
+            r"|OCR could not load or render page |OCR timed out or failed on page )"
+            r"([0-9]+);",
+            comment,
+        )
+        if match is not None:
+            failures.add(int(match[1]))
+    return sorted(failures)
+
+
 def _extraction_summary_body(
     pages_with_warnings: list[int], warning_counts: dict[str, int]
 ) -> str:
@@ -343,6 +358,7 @@ __all__ = [
     "_extraction_summary_body",
     "strip_extraction_summary",
     "format_extraction_summary",
+    "failed_page_numbers",
     "has_marker_line",
     "has_type3_font_warning",
     "has_unmapped_glyph_warning",

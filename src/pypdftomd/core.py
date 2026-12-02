@@ -29,6 +29,7 @@ from pypdftomd.markers import (
     LOW_CONFIDENCE_MARKER_PREFIX,
     OCR_PAGE_RENDER_FAILED_WARNING,
     OCR_TIMEOUT_WARNING,
+    _extraction_summary_body,
     format_extraction_summary,
     has_marker_line,
     has_type3_font_warning,
@@ -59,6 +60,7 @@ from pypdftomd.types import (
     DEFAULT_CACHE_SENTINEL,
     ExtractionOptions,
     PageResult,
+    ProgressCallback,
     WarningKind,
     require_positive_int,
     require_positive_int_dpi,
@@ -320,7 +322,11 @@ def _apply_summary_option(text: str, options: ExtractionOptions) -> str:
 
 
 def extract_with_tables(
-    pdf_path: Path, options: ExtractionOptions, *, collect_tables: bool
+    pdf_path: Path,
+    options: ExtractionOptions,
+    *,
+    collect_tables: bool,
+    on_progress: ProgressCallback | None = None,
 ) -> tuple[str, list[tuple[int, TableGrid]] | None]:
     """Run the extraction pipeline, optionally collecting the inline tables.
 
@@ -343,11 +349,20 @@ def extract_with_tables(
     with discard_new_artefacts_on_error(
         images_output=options.images_output, output_file=options.output_file
     ):
-        return _extract_with_tables(pdf_path, options, collect_tables=collect_tables)
+        return _extract_with_tables(
+            pdf_path,
+            options,
+            collect_tables=collect_tables,
+            on_progress=on_progress,
+        )
 
 
 def _extract_with_tables(
-    pdf_path: Path, options: ExtractionOptions, *, collect_tables: bool
+    pdf_path: Path,
+    options: ExtractionOptions,
+    *,
+    collect_tables: bool,
+    on_progress: ProgressCallback | None = None,
 ) -> tuple[str, list[tuple[int, TableGrid]] | None]:
     """Run the pipeline of :func:`extract_with_tables`, leaving cleanup to it."""
     page_breaks, force_ocr = options.page_breaks, options.force_ocr
@@ -407,6 +422,7 @@ def _extract_with_tables(
                 workers=workers,
                 fast=fast,
                 collect_tables=collect_tables,
+                on_progress=on_progress,
             )
             if collect_tables:
                 tables = collected_tables(raw_pages)
@@ -418,11 +434,18 @@ def _extract_with_tables(
                 page_results, {p.page_number for p in page_results}, ocr_engine
             )
         else:
+            ocr_progress = (
+                (lambda done, total: on_progress("ocr", done, total))
+                if on_progress is not None
+                else None
+            )
             raw_pages = parallel_process_pages(
                 read_ocr_pages,
                 pdf_path,
                 page_numbers,
                 workers=workers,
+                on_progress=ocr_progress,
+                worker_failure_kind="ocr_page_render_failed",
                 images_output=images_output,
                 output_file=output_file,
                 ocr_dpi=ocr_dpi,
@@ -445,6 +468,7 @@ def _extract_with_tables(
                             output_file=output_file,
                             workers=workers,
                             fast=fast,
+                            on_progress=on_progress,
                         ),
                     )
                 }
@@ -473,6 +497,7 @@ def _extract_with_tables(
             workers=workers,
             fast=fast,
             collect_tables=collect_tables,
+            on_progress=on_progress,
         )
         if collect_tables:
             tables = collected_tables(raw_pages)
@@ -490,11 +515,18 @@ def _extract_with_tables(
                 )
             else:
                 ocr_fallback_triggered = True
+                ocr_progress = (
+                    (lambda done, total: on_progress("ocr", done, total))
+                    if on_progress is not None
+                    else None
+                )
                 raw_ocr_pages = parallel_process_pages(
                     read_ocr_pages,
                     pdf_path,
                     pages_needing_ocr,
                     workers=workers,
+                    on_progress=ocr_progress,
+                    worker_failure_kind="ocr_page_render_failed",
                     images_output=images_output,
                     output_file=output_file,
                     ocr_dpi=ocr_dpi,
@@ -542,6 +574,10 @@ def _extract_with_tables(
             except Exception:
                 pass
         return _apply_summary_option(text, options), tables
+
+    if pages_with_warnings:
+        details = _extraction_summary_body(pages_with_warnings, warning_counts)
+        raise RuntimeError(f"No extractable text found. Extraction warnings: {details}")
 
     raise RuntimeError(
         "No extractable text found. The PDF may be image-only, encrypted, or low quality."

@@ -24,24 +24,28 @@ tuning, metadata).
 
 ## Extract content
 
-- Markdown: `pypdftomd "report.pdf" -o "report.md"` prints only `Wrote ...` to
-  stderr. Never overwrite an existing file without permission.
+- Markdown: `pypdftomd "report.pdf" -o "report.md"` prints `Wrote <path>` to
+  stdout and, on cold runs, bounded progress to stderr (suppress both with
+  `--quiet`). Never overwrite an existing file without permission.
 - Large PDFs: `--pages 1-5 -o "sample.md"` (1-based physical pages) bounds stdout,
   runtime, and memory. Sample first, then extract the rest.
 - Tables: `pypdftomd "report.pdf" --tables-output "tables"` writes CSVs only, with
   no Markdown. Add `-o "report.md"`, `-o -`, or `--json` to also emit Markdown.
   CSVs can lack header rows; check the Markdown for headers.
 - Images: `--list-images` prints a JSON array (`[]` means none). Export with
-  `pypdftomd "report.pdf" --images-output "images" -o "report.md"`; unlike
-  `--tables-output`, it still prints Markdown to stdout unless `-o` is given.
+  `pypdftomd "report.pdf" --images-output "images"`; like `--tables-output`, it
+  writes artifacts only (no Markdown to stdout) unless `-o`, `-o -`,
+  `--output-dir`, or `--json` is passed.
 - Directory outputs (`--output-dir`, `--tables-output`, `--images-output`,
-  `--render-pages`) put a content hash in filenames. Read the `Wrote <path>`
-  stderr lines or glob the directory.
-- Scans: `pypdftomd "report.pdf" --analyze` reads the whole document silently, so
-  on large PDFs (over about 20 MB) sample with `--pages` first unless you already
-  suspect a scan. `verdict: text_based` with `pages_needing_ocr: []` needs no OCR.
-  `mixed` means only the listed pages are low-text; skip OCR if they are just
-  sparse cover or divider pages.
+  `--render-pages`) put a content hash in filenames. Read any `Wrote <path>`
+  lines or glob the directory.
+- Scans & preflight: `pypdftomd "report.pdf" --analyze` inspects the document
+  (scope with `--pages` on large PDFs over ~20 MB) and reports `page_count`,
+  `verdict`, `pages_needing_ocr`, `dense_vector_pages`, and `dense_image_pages`.
+  `verdict: text_based` with `pages_needing_ocr: []` needs no OCR (though
+  dense-artwork pages can still be slow to render). `mixed` means only the
+  listed pages are low-text; skip OCR if they are just sparse cover or divider
+  pages.
 - OCR: honor the user's backend or one already installed; otherwise default to
   Tesseract (`pip install "pypdftomd[ocr-tesseract]"` plus the system `tesseract`)
   or RapidOCR (`pip install "pypdftomd[ocr-rapid]"`). Probe with
@@ -62,8 +66,13 @@ use `--output-dir` for Markdown, or `--json` for one `{documents: [...]}` payloa
   PDFs remain, and `--json` still includes successful documents); `2` invalid
   arguments; `3` `--fail-on-warning` (outputs are written first).
 - Warnings appear as stderr `extraction-summary:` and `Warning:` lines, inline
-  `<!-- extraction-warning: ... -->` comments, and `--json` `has_warnings` and
-  `warning_counts`. Inspect the output for missing content.
+  `<!-- extraction-warning: ... -->` comments, and `--json` `has_warnings`,
+  `warning_counts`, and `failed_pages`. Inspect the output for missing content.
+- Slow, hung, or crashing PDFs: if a parallel worker dies, surviving pages are
+  salvaged and lost pages appear in `failed_pages` (use `--fail-on-warning` to
+  exit `3`). To isolate a stalling or OOM page, check `--analyze` for
+  `dense_vector_pages`/`dense_image_pages`, bisect with `--pages`, and retry
+  with `--workers 1 --no-cache` (add `--fast` to skip the font pre-pass).
 - Visual check: `pypdftomd "report.pdf" --pages 2 --render-pages "pages"` (150 DPI;
   add `--dpi 300` only for tiny text or dense tables). It is a standalone mode that
   takes a directory and cannot combine with extraction flags. Text-only agents

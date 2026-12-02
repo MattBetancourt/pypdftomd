@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from array import array
 from typing import TYPE_CHECKING, Any, Final
@@ -33,8 +34,10 @@ from pypdftomd.page_model import (
 from pypdftomd.types import BlockType
 from pypdftomd.vector_art import (
     detect_dense_vector_figures,
-    is_dense_vector_page,
+    scan_dense_artwork,
 )
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -165,10 +168,27 @@ def _union_bboxes(bboxes: Sequence[BBox]) -> BBox:
     )
 
 
+_ZERO_WIDTH_SPACE: Final = "\u200b"
+
+
 def _dict_text(text: str) -> str:
-    """Substitute U+FFFD for lone surrogates, as MuPDF's ``dict`` output does."""
+    """Substitute U+FFFD for lone surrogates, as MuPDF's ``dict`` output does.
+
+    Also drop zero-width spaces (U+200B): a Cf format control, not Python
+    whitespace, so no downstream ``strip`` or ``\\s`` collapse removes it and
+    it would otherwise reach words, table cells and both outputs. U+200B is
+    only a line-break opportunity (UAX #14 class ZW) with no width, glyph or
+    shaping join, so removing it never changes the visible words. The
+    script-sensitive neighbours U+200C/U+200D (joiner controls) are preserved:
+    dropping a joiner would alter Perso-Arabic and Indic shaping and emoji
+    ZWJ sequences.
+    """
     return "".join(
-        "\ufffd" if 0xD800 <= ord(character) <= 0xDFFF else character
+        ""
+        if character == _ZERO_WIDTH_SPACE
+        else "\ufffd"
+        if 0xD800 <= ord(character) <= 0xDFFF
+        else character
         for character in text
     )
 
@@ -566,6 +586,7 @@ def read_page_geometry(
     *,
     axis_sizes: bool = False,
     collect_vector_figures: bool = False,
+    collect_images: bool = False,
 ) -> PageGeometry:
     """Read a page's characters, spans, lines, images and drawn paths.
 
@@ -587,7 +608,15 @@ def read_page_geometry(
     """
     import pymupdf
 
-    raw = page.get_text("rawdict", flags=pymupdf.TEXT_PRESERVE_IMAGES)
+    artwork = scan_dense_artwork(page)
+    dense_vector_bypassed = artwork.dense_vector
+    dense_images_bypassed = artwork.dense_images
+    # Keep TEXT_PRESERVE_IMAGES on normal pages that contain images so MuPDF
+    # preserves exact text-block boundaries, block numbering, and off-page/
+    # background image filtering; skip it on image-free or dense-image pages.
+    preserve_images = not dense_images_bypassed
+    raw_flags = pymupdf.TEXT_PRESERVE_IMAGES if preserve_images else 0
+    raw = page.get_text("rawdict", flags=raw_flags)
     blocks = _without_clipped_copies(
         raw.get("blocks", []) if isinstance(raw, dict) else []
     )
@@ -622,7 +651,7 @@ def read_page_geometry(
                     block_no=block_no,
                     bbox=_bbox(block.get("bbox", (0, 0, 0, 0))),
                     ext=block.get("ext", "png"),
-                    data=block.get("image"),
+                    data=block.get("image") if collect_images else None,
                 )
             )
             continue
@@ -673,10 +702,8 @@ def read_page_geometry(
                             span_clamped = True
                     chars.append(
                         Char(
-                            text=(
-                                _dict_text(char["c"])
-                                if replacement is None
-                                else replacement
+                            text=_dict_text(
+                                char["c"] if replacement is None else replacement
                             ),
                             bbox=char_bbox,
                             origin=char_origin,
@@ -732,23 +759,23 @@ def read_page_geometry(
                 )
             )
 
-    dense_vector_bypassed = is_dense_vector_page(page)
     vector_figures: tuple[VectorFigureBlock, ...] = ()
-    if dense_vector_bypassed:
-        paths: tuple[DrawnPath, ...] | None = ()
-        if collect_vector_figures:
-            # bboxlog, text and image boxes share a zero-origin native frame.
-            # Derotated displayed dimensions also retain PDF UserUnit scaling.
-            native_rect = page.rect * page.derotation_matrix
-            unrotated_rect: BBox = (
-                0.0,
-                0.0,
-                float(native_rect.width),
-                float(native_rect.height),
-            )
-            vector_figures = detect_dense_vector_figures(page, unrotated_rect)
-    else:
-        paths = read_drawn_paths(page)
+    paths: tuple[DrawnPath, ...] | None = (
+        () if dense_vector_bypassed else read_drawn_paths(page)
+    )
+    if (dense_vector_bypassed or dense_images_bypassed) and collect_vector_figures:
+        # bboxlog, text and image boxes share a zero-origin native frame.
+        # Derotated displayed dimensions also retain PDF UserUnit scaling.
+        native_rect = page.rect * page.derotation_matrix
+        unrotated_rect: BBox = (
+            0.0,
+            0.0,
+            float(native_rect.width),
+            float(native_rect.height),
+        )
+        vector_figures = detect_dense_vector_figures(
+            page, unrotated_rect, include_images=dense_images_bypassed
+        )
     return PageGeometry(
         page_number=page.number + 1,
         width=float(page.rect.width),
@@ -764,6 +791,7 @@ def read_page_geometry(
         links=read_link_annotations(page, document),
         vector_figures=vector_figures,
         dense_vector_bypassed=dense_vector_bypassed,
+        dense_images_bypassed=dense_images_bypassed,
     )
 
 
