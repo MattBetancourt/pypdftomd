@@ -2,6 +2,19 @@
 
 User-facing changes and release history for pypdftomd.
 
+## 0.4.1 - 2026-12-02
+
+- Refresh PyPI and GitHub presentation: add an above-the-fold Quickstart,
+  include the `Models / Runtime` column in the benchmark comparison table,
+  replace the raw Mermaid block with a PyPI-compatible text pipeline diagram,
+  and ensure all README links are absolute.
+- Update PyPI package metadata (`description`, `keywords`, `classifiers`, and
+  `[project.urls]`, including the verified `pypdftomd-bench` repository link).
+- Add repository community health and hygiene files (`CODE_OF_CONDUCT.md`,
+  feature request and issue chooser templates, `.gitignore`, `.gitattributes`),
+  and document `--tables-output` in `skills/pypdftomd/SKILL.md` compatibility.
+- No extraction-pipeline or CLI behavior changes from `0.4.0`.
+
 ## 0.4.0 - 2026-12-01
 
 - Publish as `pypdftomd` on PyPI and GitHub Releases for Python 3.12 and later,

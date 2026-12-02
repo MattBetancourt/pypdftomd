@@ -6,9 +6,9 @@ Local-first Python library and CLI for converting PDFs into layout-aware Markdow
 [![GitHub Release](https://img.shields.io/github/v/release/MattBetancourt/pypdftomd?style=flat-square&color=334155)](https://github.com/MattBetancourt/pypdftomd/releases)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-1e293b?style=flat-square&logo=python&logoColor=cbd5e1)](https://www.python.org/downloads/)
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-475569?style=flat-square)](https://github.com/MattBetancourt/pypdftomd/blob/main/LICENSE)
-[![Packaging CI](https://img.shields.io/github/actions/workflow/status/MattBetancourt/pypdftomd/ci.yml?style=flat-square&label=ci)](https://github.com/MattBetancourt/pypdftomd/actions/workflows/ci.yml)
+[![Packaging CI](https://img.shields.io/github/actions/workflow/status/MattBetancourt/pypdftomd/ci.yml?style=flat-square&label=ci&branch=main)](https://github.com/MattBetancourt/pypdftomd/actions/workflows/ci.yml)
 
-[Benchmarks](#benchmarks-and-trade-offs) · [Architecture](#architecture) · [Output](#what-the-output-looks-like) · [Install](#install) · [Agent skill](#coding-agent-skill) · [Usage](#usage) · [Limitations](#limitations) · [License](#license)
+[Quickstart](#quickstart) · [Benchmarks](#benchmarks-and-trade-offs) · [Architecture](#architecture) · [Output](#what-the-output-looks-like) · [Install](#install) · [Agent skill](#coding-agent-skill) · [Usage](#usage) · [Limitations](#limitations) · [Changelog](https://github.com/MattBetancourt/pypdftomd/blob/main/CHANGELOG.md) · [License](#license)
 
 ## Overview
 
@@ -19,18 +19,37 @@ pypdftomd converts digital PDFs into structured Markdown on local CPU using dete
 - **Native link and math-font fidelity:** Preserves external HTTP(S) PDF annotations as Markdown links, decodes baseline-shifted superscripts/subscripts to Unicode, and handles TeX/AMS math font families.
 - **Opt-in local OCR and preflight routing:** Inspects encryption and page text quality via `--analyze` and `--metadata`, with selective whole-page OCR fallback via local Tesseract or RapidOCR.
 
+## Quickstart
+
+Requires Python 3.12 or newer.
+
+```sh
+# Run without installing permanently
+uvx pypdftomd report.pdf
+
+# Or install the CLI and Python library with pip
+pip install pypdftomd
+```
+
+```python
+from pathlib import Path
+from pypdftomd import extract_text_from_pdf
+
+markdown = extract_text_from_pdf(Path("report.pdf"))
+```
+
 ## Benchmarks and trade-offs
 
-Full 200-document [OpenDataLoader benchmark](https://github.com/opendataloader-project/opendataloader-bench) quality scores (`200` NID, `42` TEDS, `107` MHS; zero missing predictions; `0` to `1`, higher is better; column leaders in bold). Speed and memory are measured separately.
+Full 200-document [OpenDataLoader benchmark](https://github.com/opendataloader-project/opendataloader-bench) quality scores (`200` NID, `42` TEDS, `107` MHS; zero missing predictions; `0` to `1`, higher is better; column leaders in bold). Quality scores only; runtime and memory depend on document layout and worker count.
 
-| Extractor | Overall | NID | NID-S | TEDS | TEDS-S | MHS | MHS-S |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| **pypdftomd 0.4.0** | **0.902** | **0.926** | **0.928** | 0.845 | 0.861 | **0.850** | **0.913** |
-| Docling 2.155.0 | 0.892 | 0.906 | 0.859 | **0.925** | **0.944** | 0.830 | 0.905 |
-| Liteparse 2.21.5 | 0.891 | 0.918 | 0.922 | 0.823 | 0.841 | 0.838 | 0.901 |
-| OpenDataLoader hybrid 2.5.24 | 0.880 | 0.920 | 0.910 | 0.676 | 0.911 | 0.823 | 0.888 |
-| pdf-inspector 1.27.0 | 0.870 | 0.911 | 0.901 | 0.800 | 0.842 | 0.777 | 0.859 |
-| OpenDataLoader plain 2.5.24 | 0.843 | 0.913 | 0.917 | 0.483 | 0.506 | 0.757 | 0.837 |
+| Extractor | Models / Runtime | Overall | NID | NID-S | TEDS | TEDS-S | MHS | MHS-S |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **pypdftomd 0.4.0** | None (text-layer, PyMuPDF) | **0.902** | **0.926** | **0.928** | 0.845 | 0.861 | **0.850** | **0.913** |
+| Docling 2.155.0 | Heron + TableFormer + RapidOCR (CPU) | 0.892 | 0.906 | 0.859 | **0.925** | **0.944** | 0.830 | 0.905 |
+| Liteparse 2.21.5 | None (text-layer, PDFium) | 0.891 | 0.918 | 0.922 | 0.823 | 0.841 | 0.838 | 0.901 |
+| OpenDataLoader hybrid 2.5.24 | JRE + Docling + EasyOCR (CPU) | 0.880 | 0.920 | 0.910 | 0.676 | 0.911 | 0.823 | 0.888 |
+| pdf-inspector 1.27.0 | None (text-layer, Rust) | 0.870 | 0.911 | 0.901 | 0.800 | 0.842 | 0.777 | 0.859 |
+| OpenDataLoader plain 2.5.24 | None (JRE rules) | 0.843 | 0.913 | 0.917 | 0.483 | 0.506 | 0.757 | 0.837 |
 
 <details>
 <summary>Benchmark pins, metric definitions, and peer settings</summary>
@@ -52,7 +71,7 @@ Full 200-document [OpenDataLoader benchmark](https://github.com/opendataloader-p
 | High-throughput text and tables without heading reflow | Fast mode (`--fast`) |
 | Heavy borderless/multi-span tables or degraded scans | Consider neural layout models such as Docling |
 
-- **Where pypdftomd works well:** Leads all full-corpus peers on **Overall (0.902)**, **NID (0.926)**, **NID-S (0.928)**, **MHS (0.850)**, and **MHS-S (0.913)** using CPU geometry alone — ahead of Docling (0.892) with zero model dependencies: no weights, no GPU. Preserving native HTTP(S) links as `[label](url)` carries a small measured NID cost because the evaluator counts link syntax as text difference—a trade-off accepted for link fidelity.
+- **Where pypdftomd works well:** Leads all full-corpus peers on **Overall (0.902)**, **NID (0.926)**, **NID-S (0.928)**, **MHS (0.850)**, and **MHS-S (0.913)** using CPU geometry alone — ahead of Docling (0.892) without neural layout models, model weight downloads, or a GPU. Preserving native HTTP(S) links as `[label](url)` carries a small measured NID cost because the evaluator counts link syntax as text difference—a trade-off accepted for link fidelity.
 - **Where peers lead:** **Docling 2.155.0** leads on **TEDS (0.925 vs. 0.845)** and **TEDS-S (0.944 vs. 0.861)**, and **OpenDataLoader hybrid 2.5.24** leads on **TEDS-S (0.911 vs. 0.861)**; neural table-structure models outperform rule-based grids on borderless, multi-span, and tight-gutter layouts. Region-level OCR and semantic heading models also outperform whole-page OCR fallback and font-tier heuristics on scanned pages and unstyled headings.
 
 Rerun every score above from pinned versions with the [benchmark reproduction repository](https://github.com/MattBetancourt/pypdftomd-bench) (verified at commit [`945b64b`](https://github.com/MattBetancourt/pypdftomd-bench/commit/945b64be450806366b95822d571d1564b4b2d1e3); pinned dependencies and evaluation scripts, without redistributing third-party corpus PDFs).
@@ -61,14 +80,13 @@ Rerun every score above from pinned versions with the [benchmark reproduction re
 
 Each page runs through a region-first pipeline so tables, figures, equations, and prose claim words exclusively before Markdown assembly:
 
-```mermaid
-flowchart LR
-    A["Preflight and Page Selection"] --> B["Single-Pass Page Geometry"]
-    B --> C["Region Typing"]
-    C --> D["Exclusive Word Ownership"]
-    D --> E["Region Interpretation"]
-    E --> F["Reading-Order Flow and Emission"]
-    F -. "Opt-in --ocr-fallback" .-> G["Local OCR Merge"]
+```text
+Preflight & Page Selection ─▶ Single-Pass Page Geometry ─▶ Region Typing
+  ─▶ Exclusive Word Ownership ─▶ Region Interpretation ─▶ Reading-Order Flow & Emission
+                                                               │
+                                                 (opt-in --ocr-fallback)
+                                                               ▼
+                                                        Local OCR Merge
 ```
 
 | Element | Mechanism |
@@ -126,8 +144,6 @@ Appendix notes with partial glyph decoding.
 </details>
 
 ## Install
-
-See the [changelog](https://github.com/MattBetancourt/pypdftomd/blob/main/CHANGELOG.md) for changes by version.
 
 pypdftomd is published on [PyPI](https://pypi.org/project/pypdftomd/) and [GitHub Releases](https://github.com/MattBetancourt/pypdftomd/releases), and requires Python 3.12 or newer.
 
