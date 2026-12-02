@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import math
 import re
-import string
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -240,8 +239,28 @@ def normalize_cell(value: InlineText) -> InlineText:
     return InlineText(tuple(chars))
 
 
+_INLINE_ESCAPES = frozenset("\\|`*_~[]<>&")
+
+
 def _escape(text: str) -> str:
-    return "".join(("\\" if char in string.punctuation else "") + char for char in text)
+    """Escape inline-significant punctuation and bare URL autolink openers."""
+    output: list[str] = []
+    for index, char in enumerate(text):
+        # Bare URL autolinks otherwise consume later backslash escapes as text.
+        autolink_start = (
+            char == ":"
+            and text[max(0, index - 5) : index]
+            .lower()
+            .endswith(("http", "https", "ftp"))
+        ) or (char == "." and text[max(0, index - 3) : index].lower() == "www")
+        if (
+            char in _INLINE_ESCAPES
+            or autolink_start
+            or (char == "!" and text[index + 1 : index + 2] == "[")
+        ):
+            output.append("\\")
+        output.append(char)
+    return "".join(output)
 
 
 def render_inline(value: InlineText, *, literal: bool = False) -> str:
@@ -272,9 +291,13 @@ def render_inline(value: InlineText, *, literal: bool = False) -> str:
         else:
             groups.append((text, target))
     output: list[str] = [prefix]
-    for text, target in groups:
+    for index, (text, target) in enumerate(groups):
         if target is None:
-            output.append(_escape(text))
+            piece = _escape(text)
+            following = groups[index + 1][1] if index + 1 < len(groups) else None
+            if piece.endswith("!") and following is not None:
+                piece = f"{piece[:-1]}\\!"
+            output.append(piece)
         else:
             label = _escape(text)
             # Preserve existing percent escapes and URI case. These characters

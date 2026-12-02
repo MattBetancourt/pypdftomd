@@ -16,7 +16,7 @@ from pypdftomd.metadata import (
 
 if TYPE_CHECKING:
     from pypdftomd.page_model import TableGrid
-    from pypdftomd.types import ExtractionOptions
+    from pypdftomd.types import ExtractionOptions, ProgressCallback
 
 #: Provenance of one extracted table: ``"vector-grid"`` for a grid built from
 #: drawn rules, ``"borderless"`` for one inferred from word alignment.
@@ -115,7 +115,10 @@ def extract_tables_from_pdf(
 
 
 def extract_text_and_tables(
-    pdf_path: Path, options: ExtractionOptions
+    pdf_path: Path,
+    options: ExtractionOptions,
+    *,
+    on_progress: ProgressCallback | None = None,
 ) -> tuple[str, list[tuple[int, int, list[list[str | None]]]]]:
     """Return the Markdown and the tables it renders inline, from one analysis.
 
@@ -129,7 +132,9 @@ def extract_text_and_tables(
         RuntimeError: If extraction fails, the PDF is password-protected, or no text is recoverable.
         ValueError: If the page range specification or ``ocr_dpi`` is invalid.
     """
-    text, rendered = extract_with_tables(pdf_path, options, collect_tables=True)
+    text, rendered = extract_with_tables(
+        pdf_path, options, collect_tables=True, on_progress=on_progress
+    )
     if rendered is None:
         detected = extract_tables_with_bboxes(pdf_path, pages=options.pages)
     else:

@@ -350,6 +350,7 @@ class PageGeometry:
     links: tuple[LinkAnnotation, ...] = ()
     vector_figures: tuple[VectorFigureBlock, ...] = ()
     dense_vector_bypassed: bool = field(default=False, compare=False)
+    dense_images_bypassed: bool = field(default=False, compare=False)
     invalid_char_ids: frozenset[int] = field(init=False, repr=False, compare=False)
     drawn_rules_cache: tuple[Rule, ...] | None = field(
         init=False, repr=False, compare=False

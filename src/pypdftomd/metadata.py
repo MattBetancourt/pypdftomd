@@ -9,9 +9,10 @@ from pypdftomd.font_semantics import count_unresolved_glyph_blocks
 from pypdftomd.fonts import page_type3_font_diagnostics
 from pypdftomd.quality import is_tabular_page
 from pypdftomd.stderr_warnings import emit_warning
+from pypdftomd.vector_art import scan_dense_artwork
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Callable, Collection, Sequence
     from pathlib import Path
 
     from pypdf import PdfReader
@@ -45,6 +46,8 @@ class Assessment(TypedDict):
     image_only_pages: list[int]
     low_text_pages: list[int]
     assessment_failed_pages: list[int]
+    dense_vector_pages: list[int]
+    dense_image_pages: list[int]
     type3_fonts: dict[str, Any]
     routing: NotRequired[RoutingVerdict]
 
@@ -159,6 +162,39 @@ def selected_page_numbers(page_count: int, pages: str | None) -> list[int]:
     return selected
 
 
+class _OnPageCallbackError(Exception):
+    """Internal wrapper carrying an exception raised by an ``on_page`` callback."""
+
+    def __init__(self, original: Exception) -> None:
+        super().__init__(original)
+        self.original = original
+
+
+def _normalize_assessment_pages(page_count: int, pages: Sequence[int]) -> list[int]:
+    """Validate, deduplicate, and sort 1-indexed page numbers against document bounds.
+
+    Args:
+        page_count: Total number of pages in the document.
+        pages: Caller-supplied 1-indexed page numbers.
+
+    Returns:
+        Sorted, deduplicated list of valid 1-indexed page numbers.
+
+    Raises:
+        ValueError: If any page number is less than 1 or exceeds ``page_count``.
+    """
+    invalid = [page for page in pages if page < 1]
+    if invalid:
+        raise ValueError(f"Invalid page number(s): {', '.join(map(str, invalid))}.")
+    out_of_range = [page for page in pages if page > page_count]
+    if out_of_range:
+        raise ValueError(
+            f"Requested page(s) {', '.join(map(str, out_of_range))} exceed the "
+            f"document's {page_count} page(s)."
+        )
+    return sorted(set(pages))
+
+
 def legacy_dvi_dvips_indicators(metadata: dict[str, str]) -> list[str]:
     """Return conservative DVI/dvips provenance clues from PDF metadata."""
     normalized = {str(key).lower(): str(value) for key, value in metadata.items()}
@@ -177,12 +213,59 @@ def legacy_dvi_dvips_indicators(metadata: dict[str, str]) -> list[str]:
     return indicators
 
 
-def build_extraction_assessment(document: Any, metadata: dict[str, str]) -> Assessment:
+def _page_text_views(page: Any) -> tuple[str, list[Any], dict[str, Any]]:
+    """Return one page's text, blocks, and flags=0 dict views from a single read.
+
+    One ``get_textpage(flags=0)`` walks the content stream once; the three
+    extracts only convert that shared page. Keeping ``flags=0`` preserves
+    unmapped glyphs as U+FFFD for the glyph scan and expands ligatures
+    consistently with ``extractDICT()``, at the trade-off of dropping the
+    default ``get_text("text")``/``get_text("blocks")`` flags
+    (``TEXT_PRESERVE_LIGATURES``, ``TEXT_PRESERVE_WHITESPACE``, and
+    ``TEXT_MEDIABOX_CLIP``). Because ``TEXT_MEDIABOX_CLIP`` is disabled,
+    off-mediabox text may emit inverted ``FZ_EMPTY_RECT`` blocks that callers
+    must filter before geometric layout checks. Pages without
+    ``get_textpage`` keep the legacy per-view reads.
+    """
+    get_textpage = getattr(page, "get_textpage", None)
+    if get_textpage is None:
+        page_text = page.get_text("text") or ""
+        blocks = page.get_text("blocks") or []
+        try:
+            raw_dict = page.get_text("dict", flags=0) or {}
+        except TypeError:
+            raw_dict = {}
+        return page_text, blocks, raw_dict
+    textpage = get_textpage(flags=0)
+    return (
+        textpage.extractTEXT() or "",
+        textpage.extractBLOCKS() or [],
+        textpage.extractDICT() or {},
+    )
+
+
+def build_extraction_assessment(
+    document: Any,
+    metadata: dict[str, str],
+    *,
+    pages: Sequence[int] | None = None,
+    on_page: Callable[[int, int, int], None] | None = None,
+) -> Assessment:
     """Summarize local font, tabular layout, and provenance risks without inferring a font map.
 
     Args:
         document: Open PyMuPDF (fitz) or pypdf document instance to inspect.
         metadata: Mapping of extracted PDF metadata keys and values.
+        pages: Optional document page numbers (1-indexed) to assess.
+            None (the default) assesses the whole document with zero
+            behavior change. A subset is validated against document bounds,
+            deduplicated, and sorted ascending before assessing only those
+            pages in the loop below — never post-filtered, so ``blank_pages``
+            still feeds the verdict. Page lists keep document page numbers;
+            ``page_count`` covers the assessed pages.
+        on_page: Optional per-assessed-page progress callback invoked as
+            ``on_page(page_number, pages_done, pages_total)`` with the
+            document page number. Reporting only; never affects routing.
 
     Returns:
         A dictionary of extraction assessment keys (all page lists are
@@ -200,11 +283,17 @@ def build_extraction_assessment(document: Any, metadata: dict[str, str]) -> Asse
             - 'low_text_pages': Fewer than 50 embedded chars (photo/caption pages).
             - 'assessment_failed_pages': Pages whose inspection raised; routed to
               OCR conservatively.
+            - 'dense_vector_pages': Pages with dense vector artwork.
+            - 'dense_image_pages': Pages with dense image placements.
             - 'type3_fonts': Mapping of font XREFs to diagnostic dicts.
             - 'routing': The advisory :func:`classify_pdf` verdict. Advisory:
               extraction never auto-routes on it, and a ``text_based`` verdict
               never proves equations safe (deterministically-wrong glyph maps
               carry no markers — render-verify math).
+
+    Raises:
+        ValueError: If ``pages`` contains any page number less than 1 or
+            greater than ``len(document)``.
     """
 
     type3_fonts: dict[str, dict[str, Any]] = {}
@@ -217,8 +306,23 @@ def build_extraction_assessment(document: Any, metadata: dict[str, str]) -> Asse
     blank_pages: list[int] = []  # internal: feeds the verdict, not returned
     assessment_failed_pages: list[int] = []
     unmapped_glyph_pages: list[int] = []
+    dense_vector_pages: list[int] = []
+    dense_image_pages: list[int] = []
+    selected_pages: list[int] | None = (
+        None if pages is None else _normalize_assessment_pages(len(document), pages)
+    )
+    if selected_pages is None:
+        indexed_pages = enumerate(document, start=1)
+        pages_total = len(document)
+    else:
+        pages_total = len(selected_pages)
+        indexed_pages = (
+            (page_number, document[page_number - 1]) for page_number in selected_pages
+        )
     page_count = 0
-    for page_number, page in enumerate(document, start=1):
+    pages_done = 0
+    for page_number, page in indexed_pages:
+        pages_done += 1
         page_count = page_number
         try:
             diagnostics = page_type3_font_diagnostics(page, document)
@@ -229,37 +333,50 @@ def build_extraction_assessment(document: Any, metadata: dict[str, str]) -> Asse
                 for font in diagnostics:
                     type3_fonts.setdefault(str(font["xref"]), font)
 
-            page_text = page.get_text("text") or ""
+            page_text, blocks, raw_dict = _page_text_views(page)
             clean_text = page_text.strip()
             char_count = len(clean_text)
 
+            artwork = scan_dense_artwork(page)
+            if artwork.dense_vector:
+                dense_vector_pages.append(page_number)
+            if artwork.dense_images:
+                dense_image_pages.append(page_number)
+
             images: list[Any] = []
             image_info_failed = False
-            if hasattr(page, "get_image_info"):
-                try:
-                    images = page.get_image_info(xrefs=True)
-                except Exception as exc:
-                    image_info_failed = True
-                    emit_warning(
-                        logger,
-                        f"[extract_pdf_text] Image inspection failed for page "
-                        f"{page_number}: {type(exc).__name__}: {exc}",
-                    )
-            elif hasattr(page, "get_images"):
-                try:
-                    images = page.get_images()
-                except Exception as exc:
-                    image_info_failed = True
-                    emit_warning(
-                        logger,
-                        f"[extract_pdf_text] Image inspection failed for page "
-                        f"{page_number}: {type(exc).__name__}: {exc}",
-                    )
+            dense_image_only = False
+            if char_count == 0:
+                # Images only decide image-only versus blank pages, so pages
+                # with text skip image enumeration. Dense tiled image pages
+                # short-circuit without enumerating; image-free pages skip it.
+                if artwork.dense_images:
+                    dense_image_only = True
+                elif artwork.has_images and hasattr(page, "get_image_info"):
+                    try:
+                        images = page.get_image_info(xrefs=True)
+                    except Exception as exc:
+                        image_info_failed = True
+                        emit_warning(
+                            logger,
+                            f"[extract_pdf_text] Image inspection failed for page "
+                            f"{page_number}: {type(exc).__name__}: {exc}",
+                        )
+                elif artwork.has_images and hasattr(page, "get_images"):
+                    try:
+                        images = page.get_images()
+                    except Exception as exc:
+                        image_info_failed = True
+                        emit_warning(
+                            logger,
+                            f"[extract_pdf_text] Image inspection failed for page "
+                            f"{page_number}: {type(exc).__name__}: {exc}",
+                        )
 
             if image_info_failed:
                 assessment_failed_pages.append(page_number)
 
-            has_images = len(images) > 0
+            has_images = dense_image_only or len(images) > 0
 
             if char_count == 0 and has_images:
                 image_only_pages.append(page_number)
@@ -268,25 +385,25 @@ def build_extraction_assessment(document: Any, metadata: dict[str, str]) -> Asse
             elif char_count == 0 and not has_images and not image_info_failed:
                 blank_pages.append(page_number)
 
-            blocks = page.get_text("blocks") or []
-            line_bboxes = [(b[0], b[1], b[2], b[3]) for b in blocks if len(b) >= 4]
+            # get_textpage(flags=0) disables TEXT_MEDIABOX_CLIP, so off-mediabox
+            # text can emit inverted FZ_EMPTY_RECT sentinels (x1 < x0 or y1 < y0).
+            line_bboxes = [
+                (b[0], b[1], b[2], b[3])
+                for b in blocks
+                if len(b) >= 4 and b[2] >= b[0] and b[3] >= b[1]
+            ]
             if is_tabular_page(page_text, line_bboxes):
                 tabular_pages.append(page_number)
                 tabular_pages_needing_visual_verification.append(page_number)
-            # Unmapped-glyph scan: explicit flags=0 disables MuPDF's default
-            # suppression of unmapped glyphs, surfacing them as U+FFFD. The
-            # core embedded path's TEXT_PRESERVE_IMAGES adds only image
-            # blocks, so both see the same characters; the default
-            # get_text("text") above cannot see them. The page is flagged
-            # exactly when extraction would warn: the same rendered-glyph
-            # evidence decides, and only pages with a suspect character
-            # run the device pass.
-            try:
-                raw_dict = page.get_text("dict", flags=0) or {}
-            except TypeError:
-                raw_dict = {}
+            # Unmapped-glyph scan: the shared read above keeps flags=0, which
+            # disables MuPDF's default suppression of unmapped glyphs and
+            # surfaces them as U+FFFD. The page is flagged exactly when
+            # extraction would warn: the same rendered-glyph evidence decides,
+            # and only pages with a suspect character run the device pass.
+            # The pass aborts past 5000 vector ops like is_dense_vector_page
+            # and fails closed to its suspect-block count.
             if count_unresolved_glyph_blocks(
-                page, document, raw_dict.get("blocks") or []
+                page, document, raw_dict.get("blocks") or [], op_cap=5000
             ):
                 unmapped_glyph_pages.append(page_number)
         except Exception as exc:
@@ -296,6 +413,15 @@ def build_extraction_assessment(document: Any, metadata: dict[str, str]) -> Asse
                 f"[extract_pdf_text] Assessment failed for page {page_number}: "
                 f"{type(exc).__name__}: {exc}",
             )
+
+        if on_page is not None:
+            on_page(page_number, pages_done, pages_total)
+
+    if selected_pages is not None:
+        # A subset verdict covers the assessed pages only: the lists keep
+        # document page numbers, but page_count scopes classify_pdf totals
+        # to the assessed pages.
+        page_count = len(selected_pages)
 
     assessment: Assessment = {
         "font_diagnostics_available": True,
@@ -309,6 +435,8 @@ def build_extraction_assessment(document: Any, metadata: dict[str, str]) -> Asse
         "image_only_pages": image_only_pages,
         "low_text_pages": low_text_pages,
         "assessment_failed_pages": assessment_failed_pages,
+        "dense_vector_pages": dense_vector_pages,
+        "dense_image_pages": dense_image_pages,
         "type3_fonts": type3_fonts,
     }
     assessment["routing"] = classify_pdf(assessment, blank_pages=blank_pages)
@@ -408,7 +536,13 @@ def require_unlocked_pdf(pdf_path: Path, metadata: dict[str, Any]) -> None:
         raise RuntimeError(f"PDF is password-protected: {pdf_path}. Decrypt it first.")
 
 
-def get_pdf_metadata(pdf_path: Path, *, assess: bool = True) -> dict[str, Any]:
+def get_pdf_metadata(
+    pdf_path: Path,
+    *,
+    assess: bool = True,
+    pages: Sequence[int] | None = None,
+    on_page: Callable[[int, int, int], None] | None = None,
+) -> dict[str, Any]:
     """Extract metadata and extraction assessment from a PDF file.
 
     Uses PyMuPDF when available. When it is missing/unusable the pypdf
@@ -436,6 +570,13 @@ def get_pdf_metadata(pdf_path: Path, *, assess: bool = True) -> dict[str, Any]:
             and ``needs_password`` (no ``metadata``/``extraction_assessment``
             keys) and the per-page advisory assessment is never built, so
             extraction requests make zero advisory-assessment calls.
+        pages: Optional document page numbers (1-indexed) to assess.
+            None (the default) assesses the whole document. Forwarded to
+            :func:`build_extraction_assessment`; on the font-blind pypdf
+            fallback the signal lists stay empty either way.
+        on_page: Optional per-assessed-page progress callback invoked as
+            ``on_page(page_number, pages_done, pages_total)``. Reporting
+            only; stderr policy lives in cli.py.
 
     Returns:
         A dict with 'path', 'file_size_bytes', 'page_count',
@@ -448,6 +589,10 @@ def get_pdf_metadata(pdf_path: Path, *, assess: bool = True) -> dict[str, Any]:
         'file_size_bytes', 'page_count', 'is_encrypted', and
         'needs_password'. The page count is None when it cannot be read
         without the password, rather than a fabricated zero.
+
+    Raises:
+        ValueError: If ``assess`` is True and ``pages`` contains any page
+            number less than 1 or greater than the document's page count.
     """
     file_size = pdf_path.stat().st_size if pdf_path.exists() else 0
     try:
@@ -476,15 +621,32 @@ def get_pdf_metadata(pdf_path: Path, *, assess: bool = True) -> dict[str, Any]:
                 for key, value in raw_metadata.items()
                 if value is not None and value != ""
             }
+            wrapped_on_page: Callable[[int, int, int], None] | None = None
+            if on_page is not None:
+                callback = on_page
+
+                def _invoke_on_page(
+                    page_number: int, pages_done: int, pages_total: int
+                ) -> None:
+                    try:
+                        callback(page_number, pages_done, pages_total)
+                    except Exception as callback_exc:
+                        raise _OnPageCallbackError(callback_exc) from callback_exc
+
+                wrapped_on_page = _invoke_on_page
             return {
                 **header,
                 "metadata": metadata,
                 "extraction_assessment": (
                     None
                     if needs_password
-                    else build_extraction_assessment(doc, metadata)
+                    else build_extraction_assessment(
+                        doc, metadata, pages=pages, on_page=wrapped_on_page
+                    )
                 ),
             }
+    except _OnPageCallbackError as callback_err:
+        raise callback_err.original from callback_err.original.__cause__
     except (ImportError, RuntimeError, FileNotFoundError) as exc:
         emit_warning(
             logger,
@@ -518,6 +680,14 @@ def get_pdf_metadata(pdf_path: Path, *, assess: bool = True) -> dict[str, Any]:
                 return header
             if page_count is None:
                 return {**header, "metadata": {}, "extraction_assessment": None}
+            selected_pages = (
+                None
+                if pages is None
+                else _normalize_assessment_pages(page_count, pages)
+            )
+            assessed_page_count = (
+                page_count if selected_pages is None else len(selected_pages)
+            )
             raw_metadata = reader.metadata or {}
             metadata = {
                 str(key).lstrip("/"): str(value)
@@ -526,7 +696,7 @@ def get_pdf_metadata(pdf_path: Path, *, assess: bool = True) -> dict[str, Any]:
             }
             assessment: Assessment = {
                 "font_diagnostics_available": False,
-                "page_count": page_count,
+                "page_count": assessed_page_count,
                 "legacy_dvi_dvips_indicators": legacy_dvi_dvips_indicators(metadata),
                 "type3_pages": [],
                 "unsafe_type3_pages": [],
@@ -536,11 +706,21 @@ def get_pdf_metadata(pdf_path: Path, *, assess: bool = True) -> dict[str, Any]:
                 "image_only_pages": [],
                 "low_text_pages": [],
                 "assessment_failed_pages": [],
+                "dense_vector_pages": [],
+                "dense_image_pages": [],
                 "type3_fonts": {},
             }
             # Keep the routing key present so --analyze/--metadata callers
             # never KeyError on the pypdf path; the verdict is font-blind.
             assessment["routing"] = classify_pdf(assessment)
+            if on_page is not None:
+                reported = (
+                    list(range(1, page_count + 1))
+                    if selected_pages is None
+                    else selected_pages
+                )
+                for pages_done, page_number in enumerate(reported, start=1):
+                    on_page(page_number, pages_done, len(reported))
             return {
                 **header,
                 "metadata": metadata,

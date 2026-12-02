@@ -225,7 +225,7 @@ pypdftomd report.pdf --images-output ./images --contact-sheet sheet.png --tables
 | `-o`, `--output PATH` | Write UTF-8 LF Markdown for one PDF to `PATH` (default: `stdout`); `-o -` explicitly selects stdout. |
 | `-r`, `--recursive` | Include nested PDFs in directory inputs; without it, only direct PDF children are selected. |
 | `--output-dir DIR` | Write a source-qualified Markdown or JSON report per PDF; required for multi-PDF Markdown. Mutually exclusive with `-o`. |
-| `--json` | Emit structured reports with Markdown, page and warning details, and artifact paths. Multi-PDF stdout contains a `documents` array. |
+| `--json` | Emit structured reports with Markdown, page and warning details (including `failed_pages` after worker-crash salvage), and artifact paths. Multi-PDF stdout contains a `documents` array. |
 | `-q`, `--quiet` | Suppress incidental status and batch summary lines while retaining primary output and diagnostics. |
 | `--fail-on-warning` | Publish outputs and exit 3 if any extracted document has a page warning; hard errors exit 1. |
 | `-V`, `--version` | Print the version and exit. |
@@ -239,7 +239,7 @@ pypdftomd report.pdf --images-output ./images --contact-sheet sheet.png --tables
 | `--ocr-timeout SECONDS` | Set the positive per-page Tesseract recognition timeout (default: 60 seconds). |
 | `--cache-dir DIR` / `--no-cache` | Override the cache directory or disable caching, even when the environment variable is set. |
 | `--no-heuristics` | Disable heuristic corruption/wordless OCR routing while keeping deterministic font warnings. |
-| `--images-output DIR` | Export embedded rasters (`>=30` units) and dense vector PNGs; pair with `--contact-sheet PATH`. |
+| `--images-output DIR` | Export embedded rasters (`>=30` units) and dense vector PNGs without emitting Markdown; pair with `--contact-sheet PATH`, or add `-o`, `--output-dir`, `-o -`, or `--json` to also emit a report. |
 | `--render-pages DIR` | Render selected pages as full-page PNGs (`--dpi` defaults to `150`) and exit. |
 | `--tables-output DIR` | Export detected tables as collision-safe CSV files; add `-o`, `--output-dir`, `-o -`, or `--json` to also emit a report. |
 | `--include-summary` | Prepend `<!-- extraction-summary: ... -->` as line 1 of the Markdown output. |
@@ -251,7 +251,7 @@ Run `pypdftomd --help` (or `python -m pypdftomd --help`) for the full option lis
 
 ### Preflight and selective OCR
 
-Run `--analyze` on unknown batches to inspect `verdict` (`text_based`, `needs_ocr`, or `mixed`), `pages_needing_ocr`, `confidence`, and `reasons` before paying OCR cost. Use `--metadata` to check `is_encrypted` and `needs_password` alongside font-risk details:
+Run `--analyze` on unknown batches to inspect `verdict` (`text_based`, `needs_ocr`, or `mixed`), `pages_needing_ocr`, `confidence`, `reasons`, `dense_vector_pages`, and `dense_image_pages` before paying OCR cost. Use `--metadata` to check `is_encrypted` and `needs_password` alongside font-risk details:
 
 ```sh
 pypdftomd batch_doc.pdf --analyze
@@ -297,7 +297,7 @@ export PYPDFTOMD_CACHE_DIR=./.cache/pypdftomd
 
 - **Scanned PDFs and OCR structure:** Scanned or image-only pages require `--ocr-fallback` or `--force-ocr`. OCR operates on whole pages and loses native table and body structure on those pages.
 - **Table detection gaps:** Table extraction is strongest on ruled and shaded grids. Borderless tables, tight sub-gutter spacing, filled callouts or parallel prose misread as grids, and contents or index pages remain known gaps; visually verify critical tables with `--render-pages`.
-- **Charts and dense vector drawings:** Charts are not reconstructed into structured data (grids over chart marks emit `chart_grid_table`). Dense vector figures export as rendered PNGs only when `--images-output` is set.
+- **Charts and dense vector drawings:** Charts are not reconstructed into structured data (grids over chart marks emit `chart_grid_table`). Dense vector figures export as rendered PNGs only when `--images-output` is set. For slow, hung, or worker-crashing PDFs, see the [hung/slow PDF troubleshooting guide](https://github.com/MattBetancourt/pypdftomd/blob/main/docs/troubleshooting-hung-pdfs.md).
 - **Non-HTTP(S) links:** Native HTTP(S) link annotations become Markdown links; internal PDF navigation links and other schemes keep readable labels without link targets.
 - **Encrypted PDFs:** Password-protected PDFs must be decrypted before extraction (`--metadata` reports `is_encrypted` and `needs_password`).
 - **Heuristic headings and reading order:** Headings and reading order remain heuristic.

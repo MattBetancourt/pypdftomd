@@ -9,6 +9,7 @@ import contextlib
 import errno
 import json
 import os
+import shutil
 import stat
 import sys
 import tempfile
@@ -21,6 +22,9 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
 _JOURNAL: ContextVar[Path | None] = ContextVar("output_journal", default=None)
+_WORKER_STAGE: ContextVar[tuple[Path, Path] | None] = ContextVar(
+    "worker_output_stage", default=None
+)
 
 
 if sys.platform == "win32":
@@ -177,11 +181,13 @@ def _record(path: Path, before: list[int] | None, after: list[int], kind: str) -
         "kind": kind,
     }
     record = journal / uuid.uuid4().hex
+    pending = record.with_suffix(".pending")
     try:
-        with record.open("w", encoding="utf-8") as output:
+        with pending.open("w", encoding="utf-8") as output:
             json.dump(entry, output)
+        pending.replace(record)
     except BaseException:
-        record.unlink(missing_ok=True)
+        pending.unlink(missing_ok=True)
         raise
 
 
@@ -280,7 +286,13 @@ def publish_output(
         OSError: If directory creation, writing or publication fails.
     """
     target = path.resolve() if follow_symlinks else path.absolute()
-    temporary = target.parent / f".pdf-output-{uuid.uuid4().hex}{target.suffix}"
+    worker_stage = _WORKER_STAGE.get()
+    stage_dir = (
+        worker_stage[1]
+        if worker_stage is not None and target.parent == worker_stage[0]
+        else target.parent
+    )
+    temporary = stage_dir / f".pdf-output-{uuid.uuid4().hex}{target.suffix}"
     # Once staged, the directory is nonempty until publication or stage cleanup.
     while True:
         make_output_directory(target.parent)
@@ -294,6 +306,15 @@ def publish_output(
                     raise
                 continue
             os.close(descriptor)
+            identity = _identity(temporary)
+            if identity is None:
+                raise FileNotFoundError(temporary)
+            try:
+                # Record the inode before native encoders can terminate a worker.
+                _record(temporary, None, identity, "stage")
+            except BaseException:
+                temporary.unlink(missing_ok=True)
+                raise
         break
     try:
         yield temporary
@@ -310,6 +331,54 @@ def publish_output(
                 _publish_new_output(temporary, target)
     finally:
         temporary.unlink(missing_ok=True)
+
+
+@contextlib.contextmanager
+def worker_output_staging(directory: Path | None) -> Iterator[tuple[Path, Path] | None]:
+    """Hold a private same-volume staging directory until all workers have stopped."""
+    if directory is None:
+        yield None
+        return
+    directory = directory.absolute()
+    stage: Path | None = None
+    identity: list[int] | None = None
+    while True:
+        make_output_directory(directory)
+        with _directory_lock(directory) as locked:
+            if not locked:
+                if not directory.exists():
+                    continue
+                break
+            try:
+                stage = Path(tempfile.mkdtemp(prefix=".pdf-worker-", dir=directory))
+            except FileNotFoundError:
+                if directory.exists():
+                    raise
+                continue
+            identity = _identity(stage)
+            if identity is None:
+                raise FileNotFoundError(stage)
+        break
+    if stage is None or identity is None:
+        yield None
+        return
+    try:
+        yield directory, stage
+    finally:
+        with _directory_lock(directory) as locked, contextlib.suppress(OSError):
+            current = _identity(stage)
+            if locked and current is not None and current[:2] == identity[:2]:
+                shutil.rmtree(stage)
+
+
+@contextlib.contextmanager
+def use_worker_output_staging(stage: tuple[Path, Path] | None) -> Iterator[None]:
+    """Attach a worker to its parent's private staging directory."""
+    token = _WORKER_STAGE.set(stage)
+    try:
+        yield
+    finally:
+        _WORKER_STAGE.reset(token)
 
 
 def current_artefact_journal() -> Path | None:
@@ -331,12 +400,16 @@ def _discard(journal: Path) -> None:
     """Remove only current file identities descended from this run's creations."""
     files: dict[Path, list[_Event]] = {}
     directories: dict[Path, list[int]] = {}
-    for entry in journal.iterdir():
+    for entry in journal.rglob("*"):
+        if not entry.is_file() or entry.suffix == ".pending":
+            continue
         with entry.open(encoding="utf-8") as source:
             event: _Event = json.load(source)
         path = Path(event["path"])
         if event["kind"] == "directory":
             directories[path] = event["after"]
+        elif event["kind"] == "stage":
+            _discard_stage(path, event["after"])
         else:
             files.setdefault(path, []).append(event)
     for path, events in files.items():
@@ -361,6 +434,25 @@ def _discard(journal: Path) -> None:
         with _directory_lock(directory.parent) as locked:
             if locked:
                 _remove_owned_directory(directory, directories[directory])
+
+
+def _discard_stage(path: Path, owned: list[int]) -> None:
+    """Remove a stranded stage even when a partial native write changed its size."""
+    with _directory_lock(path.parent) as locked, contextlib.suppress(OSError):
+        if locked:
+            identity = _identity(path)
+            if identity is not None and identity[:2] == owned[:2]:
+                path.unlink(missing_ok=True)
+
+
+def _discard_stages(journal: Path) -> None:
+    for entry in journal.rglob("*"):
+        if not entry.is_file() or entry.suffix == ".pending":
+            continue
+        with entry.open(encoding="utf-8") as source:
+            event: _Event = json.load(source)
+        if event["kind"] == "stage":
+            _discard_stage(Path(event["path"]), event["after"])
 
 
 @contextlib.contextmanager
@@ -389,7 +481,9 @@ def discard_new_artefacts_on_error(
         with use_artefact_journal(parent):
             yield
         return
-    with tempfile.TemporaryDirectory(prefix="pdf-output-") as temporary:
+    # A dead worker cannot transfer its nested journal. Keep it discoverable
+    # inside the parent scope for final stage cleanup or complete rollback.
+    with tempfile.TemporaryDirectory(prefix="pdf-output-", dir=parent) as temporary:
         journal = Path(temporary)
         with use_artefact_journal(journal):
             try:
@@ -398,6 +492,8 @@ def discard_new_artefacts_on_error(
                 _discard(journal)
                 raise
             else:
+                _discard_stages(journal)
                 if parent is not None:
                     for entry in journal.iterdir():
-                        entry.replace(parent / entry.name)
+                        if entry.suffix != ".pending":
+                            entry.replace(parent / entry.name)

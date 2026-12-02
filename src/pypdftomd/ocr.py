@@ -696,6 +696,7 @@ def _extract_ocr_text(
         pdf_path,
         page_numbers,
         workers=workers,
+        worker_failure_kind="ocr_page_render_failed",
         images_output=images_output,
         output_file=output_file,
         ocr_dpi=ocr_dpi,

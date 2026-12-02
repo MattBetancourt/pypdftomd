@@ -26,7 +26,7 @@ from pypdftomd.page_analysis import analyze_page
 from pypdftomd.page_assembly import PageImageContext, render_page
 from pypdftomd.page_model import DocumentFontStats
 from pypdftomd.stderr_warnings import emit_warning
-from pypdftomd.types import PageResult
+from pypdftomd.types import PageResult, ProgressCallback
 
 logger = logging.getLogger(__name__)
 
@@ -106,7 +106,10 @@ def process_embedded_chunk(
             try:
                 page = doc[page_number - 1]
                 analysis = analyze_page(
-                    page, doc, collect_vector_figures=images_output is not None
+                    page,
+                    doc,
+                    collect_vector_figures=images_output is not None,
+                    collect_images=images_output is not None,
                 )
                 image_context = (
                     PageImageContext(
@@ -203,15 +206,20 @@ def document_font_stats(
         with fitz.open(str(pdf_path)) as d:
             return extract_document_font_stats(d, page_numbers)
     except Exception as exc:
-        logger.warning(
-            "Document font statistics calculation failed for %s; degrading to default body font size: %s",
-            pdf_path,
-            exc,
+        emit_warning(
+            logger,
+            f"Document font statistics calculation failed for {pdf_path}; "
+            f"degrading to default body font size: {exc}",
         )
         return 10.0, []
 
 
-def _document_statistics(pdf_path: Path, page_numbers: list[int]) -> DocumentFontStats:
+def _document_statistics(
+    pdf_path: Path,
+    page_numbers: list[int],
+    *,
+    on_progress: ProgressCallback | None = None,
+) -> DocumentFontStats:
     """Return the selected pages' font statistics and heading sequences.
 
     The pre-pass reads larger-axis sizes (one ``get_texttrace`` per page) for
@@ -224,13 +232,17 @@ def _document_statistics(pdf_path: Path, page_numbers: list[int]) -> DocumentFon
 
         with fitz.open(str(pdf_path)) as d:
             return extract_document_statistics(
-                d, page_numbers, axis_sizes=True, gate_axis_sizes=True
+                d,
+                page_numbers,
+                axis_sizes=True,
+                gate_axis_sizes=True,
+                on_progress=on_progress,
             )
     except Exception as exc:
-        logger.warning(
-            "Document font statistics calculation failed for %s; degrading to default body font size: %s",
-            pdf_path,
-            exc,
+        emit_warning(
+            logger,
+            f"Document font statistics calculation failed for {pdf_path}; "
+            f"degrading to default body font size: {exc}",
         )
         return DocumentFontStats(10.0, ())
 
@@ -243,6 +255,8 @@ def extract_embedded_pages(
     workers: int | None = None,
     fast: bool = False,
     collect_tables: bool = False,
+    *,
+    on_progress: ProgressCallback | None = None,
 ) -> list[tuple[int, str]]:
     """Extract native embedded text and images from selected PDF pages in parallel.
 
@@ -261,6 +275,7 @@ def extract_embedded_pages(
         workers,
         fast,
         collect_tables,
+        on_progress=on_progress,
     )
 
 
@@ -272,6 +287,8 @@ def read_embedded_pages(
     workers: int | None = None,
     fast: bool = False,
     collect_tables: bool = False,
+    *,
+    on_progress: ProgressCallback | None = None,
 ) -> list[tuple[int, str]]:
     """Extract embedded pages without the locked-PDF check.
 
@@ -291,7 +308,7 @@ def read_embedded_pages(
     sidebar_headings: frozenset[SidebarHeading] = frozenset()
     # Precompute document-wide font statistics once before dispatching chunks.
     if not fast:
-        stats = _document_statistics(pdf_path, page_numbers)
+        stats = _document_statistics(pdf_path, page_numbers, on_progress=on_progress)
         base_size = stats.base_size
         heading_tiers = [list(tier) for tier in stats.heading_tiers]
         heading_sequences = stats.heading_sequences
@@ -299,6 +316,11 @@ def read_embedded_pages(
         heading_base_size = stats.heading_base_size
         sidebar_headings = stats.sidebar_headings
 
+    extract_progress = (
+        (lambda done, total: on_progress("extract", done, total))
+        if on_progress is not None
+        else None
+    )
     return parallel_process_pages(
         _process_embedded_chunk_with_tables
         if collect_tables
@@ -306,6 +328,7 @@ def read_embedded_pages(
         pdf_path,
         page_numbers,
         workers=workers,
+        on_progress=extract_progress,
         images_output=images_output,
         output_file=output_file,
         heading_tiers=heading_tiers,

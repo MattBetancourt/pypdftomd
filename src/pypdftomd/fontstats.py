@@ -28,11 +28,12 @@ from pypdftomd.page_model import (
     SequenceHeading,
     SidebarHeading,
 )
+from pypdftomd.stderr_warnings import emit_warning
 from pypdftomd.text_lines import is_bold_font
-from pypdftomd.types import BlockType
+from pypdftomd.types import BlockType, ProgressCallback
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -625,11 +626,12 @@ def _shrink_mupdf_store() -> None:
         return
 
 
-def _warn_degraded(statistics: list[str]) -> None:
-    """Log that failed statistics degrade the document to the default body font size."""
-    logger.warning(
-        "Document font statistics calculation failed (%s); degrading to default body font size",
-        ", ".join(statistics),
+def _warn_degraded(reason: str) -> None:
+    """Report why font statistics fell back to the default body size."""
+    emit_warning(
+        logger,
+        f"Document font statistics calculation failed ({reason}); "
+        "degrading to default body font size",
     )
 
 
@@ -656,6 +658,7 @@ def _read_document_lines(
     sequences: Sequence[_LineConsumer[SequenceLine]],
     *,
     axis_sizes: bool = False,
+    on_page: Callable[[int, int], None] | None = None,
 ) -> None:
     """Read each selected page's structured-text lines once and feed the consumers.
 
@@ -673,13 +676,26 @@ def _read_document_lines(
     accumulate during the read.
     """
     selected_pages = page_numbers or list(range(1, len(doc) + 1))
+    total_pages = len(selected_pages)
+    try:
+        import pymupdf
+
+        dict_flags: int | None = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+    except Exception:
+        dict_flags = None
 
     for processed, page_number in enumerate(selected_pages):
         if processed and processed % _STORE_SHRINK_PAGES == 0:
             _shrink_mupdf_store()
         try:
             page = doc[page_number - 1]
-            d = page.get_text("dict")
+            if dict_flags is None:
+                d = page.get_text("dict")
+            else:
+                try:
+                    d = page.get_text("dict", flags=dict_flags)
+                except TypeError:
+                    d = page.get_text("dict")
             trace_sizes = read_texttrace_sizes(page) if axis_sizes else {}
             for b in d.get("blocks", []):
                 if b.get("type", BlockType.TEXT) != BlockType.TEXT:
@@ -733,7 +749,13 @@ def _read_document_lines(
                         else:
                             _dispatch(sequences, SequenceLine(page_number, items))
         except Exception:
-            continue
+            logger.debug(
+                "Skipping remaining font statistics for page %d",
+                page_number,
+                exc_info=True,
+            )
+        if on_page is not None:
+            on_page(processed + 1, total_pages)
 
 
 @dataclass(frozen=True, slots=True)
@@ -755,6 +777,7 @@ def _first_reading(
     *,
     axis_sizes: bool,
     gated: bool,
+    on_page: Callable[[int, int], None] | None = None,
 ) -> _FirstReading | None:
     """Read the document once and return its statistics (None when the read fails).
 
@@ -784,8 +807,10 @@ def _first_reading(
             statistics,
             sequences,
             axis_sizes=axis_sizes and not gated,
+            on_page=on_page,
         )
-    except Exception:
+    except Exception as exc:
+        _warn_degraded(str(exc).strip() or type(exc).__name__)
         return None
     failed = [
         name
@@ -796,7 +821,7 @@ def _first_reading(
         if consumer.failed
     ]
     if failed:
-        _warn_degraded(failed)
+        _warn_degraded(", ".join(failed))
         return None
     sidebar_possible = True
     if pre_check is not None and not pre_check.failed:
@@ -823,16 +848,25 @@ def _first_reading(
 
 
 def _second_reading(
-    doc: Any, page_numbers: list[int] | None
+    doc: Any,
+    page_numbers: list[int] | None,
+    *,
+    on_page: Callable[[int, int], None] | None = None,
 ) -> tuple[float, SidebarHeadingAccumulator] | None:
     """Read the larger-axis sizes: the heading base size and the sidebar labels' evidence."""
     heading_base = _HeadingBaseAccumulator()
     sidebars = SidebarHeadingAccumulator()
     try:
         _read_document_lines(
-            doc, page_numbers, [heading_base], [sidebars], axis_sizes=True
+            doc,
+            page_numbers,
+            [heading_base],
+            [sidebars],
+            axis_sizes=True,
+            on_page=on_page,
         )
-    except Exception:
+    except Exception as exc:
+        _warn_degraded(str(exc).strip() or type(exc).__name__)
         return None
     return heading_base.heading_base_size(), sidebars
 
@@ -843,6 +877,7 @@ def extract_document_statistics(
     *,
     axis_sizes: bool = False,
     gate_axis_sizes: bool = False,
+    on_progress: ProgressCallback | None = None,
 ) -> DocumentFontStats:
     """Return the selected pages' font statistics and heading sequences.
 
@@ -873,13 +908,29 @@ def extract_document_statistics(
     if doc is None:
         return DocumentFontStats(10.0, ())
     gated = axis_sizes and gate_axis_sizes
-    first = _first_reading(doc, page_numbers, axis_sizes=axis_sizes, gated=gated)
+    first_on_page: Callable[[int, int], None] | None = (
+        (lambda done, total: on_progress("fonts", done, total))
+        if on_progress is not None
+        else None
+    )
+    first = _first_reading(
+        doc,
+        page_numbers,
+        axis_sizes=axis_sizes,
+        gated=gated,
+        on_page=first_on_page,
+    )
     if first is None:
         return DocumentFontStats(10.0, ())
     heading_base_size = first.heading_base_size
     evidence = first.sidebars
     if gated and first.sidebar_possible:
-        second = _second_reading(doc, page_numbers)
+        second_on_page: Callable[[int, int], None] | None = (
+            (lambda done, total: on_progress("fonts_pass2", done, total))
+            if on_progress is not None
+            else None
+        )
+        second = _second_reading(doc, page_numbers, on_page=second_on_page)
         if second is None:
             return DocumentFontStats(10.0, ())
         heading_base_size, evidence = second
@@ -902,17 +953,25 @@ def extract_document_statistics(
 def extract_document_font_stats(
     doc: Any,
     page_numbers: list[int] | None = None,
+    *,
+    on_progress: ProgressCallback | None = None,
 ) -> tuple[float, list[list[float]]]:
     """Discover document-wide base font size and cluster heading tiers from a PyMuPDF document."""
     if doc is None:
         return 10.0, []
     sizes = _FontSizeAccumulator()
+    on_page: Callable[[int, int], None] | None = (
+        (lambda done, total: on_progress("fonts", done, total))
+        if on_progress is not None
+        else None
+    )
     try:
-        _read_document_lines(doc, page_numbers, [sizes], [])
-    except Exception:
+        _read_document_lines(doc, page_numbers, [sizes], [], on_page=on_page)
+    except Exception as exc:
+        _warn_degraded(str(exc).strip() or type(exc).__name__)
         return 10.0, []
     if sizes.failed:
-        _warn_degraded(["body size and heading tiers"])
+        _warn_degraded("body size and heading tiers")
         return 10.0, []
     base_size = sizes.base_size()
     return base_size, sizes.heading_tiers(base_size)
