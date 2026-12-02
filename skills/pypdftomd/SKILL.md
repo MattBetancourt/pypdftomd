@@ -2,7 +2,7 @@
 name: pypdftomd
 description: Use this skill when the user needs text, tables, or structure out of a PDF — converting PDFs to Markdown, exporting detected tables to CSV, extracting page ranges, checking whether a PDF needs OCR, or batch-converting folders of PDFs, even if they don't mention pypdftomd. Covers preflight analysis and local OCR of scanned PDFs.
 license: MIT
-compatibility: Requires shell access and Python 3.12+ with pypdftomd installed or runnable via `pypdftomd`, `python -m pypdftomd`, or `uvx pypdftomd`. OCR needs a local Tesseract or RapidOCR backend. Needs filesystem write access for `-o`, `--output-dir`, and `--render-pages`.
+compatibility: Requires shell access and Python 3.12+ with pypdftomd installed or runnable via `pypdftomd`, `python -m pypdftomd`, or `uvx pypdftomd`. OCR needs a local Tesseract or RapidOCR backend. Needs filesystem write access for `-o`, `--output-dir`, `--tables-output`, `--images-output`, and `--render-pages`.
 ---
 
 # pypdftomd

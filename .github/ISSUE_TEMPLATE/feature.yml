@@ -1,0 +1,31 @@
+name: Feature request
+description: Suggest an improvement or new capability for pypdftomd.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please search existing issues first. Do not upload credentials,
+        sensitive documents, or third-party PDFs.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: Describe the workflow, document pattern, or gap you are running into.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior or interface
+      description: Describe the CLI flag, Python API option, or output behavior you would like.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or context
+      description: Any workarounds you have tried, or a small synthetic example if helpful.
+    validations:
+      required: false
