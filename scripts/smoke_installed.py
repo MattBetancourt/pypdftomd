@@ -132,11 +132,65 @@ def check_inspection_and_artifacts(cli: str, work: Path, env: dict[str, str]) ->
     assert analyze_run.returncode == 0, analyze_run.stderr
     analysis = json.loads(analyze_run.stdout)
     assert analysis["page_count"] == 2
-    assert analysis["assessed_pages"] == [1]
+    assert analysis["assessed_pages"] == "1"
     assert analysis["verdict"] == "text_based"
     assert analysis["pages_needing_ocr"] == []
     assert analysis["dense_vector_pages"] == []
     assert analysis["dense_image_pages"] == []
+    assert isinstance(analysis["tabular_pages_needing_visual_verification"], list)
+
+    find_run = subprocess.run(
+        [cli, str(rich_pdf), "--find", "Quarterly Summary"],
+        cwd=work,
+        env=env,
+        check=False,
+        capture_output=True,
+        encoding="utf-8",
+    )
+    assert find_run.returncode == 0, find_run.stderr
+    found = json.loads(find_run.stdout)
+    assert found["page_count"] == 2
+    assert found["searched_pages"] == "1-2"
+    assert found["searchable_pages"] == "1-2"
+    assert found["non_searchable_pages"] == ""
+    assert found["matched_pages"] == "1"
+    assert found["total_matches"] == 1
+    assert found["matches"][0]["page"] == 1
+
+    toc_run = subprocess.run(
+        [cli, str(rich_pdf), "--toc"],
+        cwd=work,
+        env=env,
+        check=False,
+        capture_output=True,
+        encoding="utf-8",
+    )
+    assert toc_run.returncode == 0, toc_run.stderr
+    toc = json.loads(toc_run.stdout)
+    assert toc["page_count"] == 2
+    assert toc["has_outline"] is False
+    assert toc["entries"] == []
+    assert "note" in toc
+
+    toc_pdf = work / "with_toc.pdf"
+    with pymupdf.open() as document:
+        document.new_page().insert_text((72, 72), "Intro")
+        document.new_page().insert_text((72, 72), "Results")
+        document.set_toc([[1, "Intro", 1], [1, "Results", 2]])
+        document.save(toc_pdf)
+    toc_filtered = subprocess.run(
+        [cli, str(toc_pdf), "--toc", "--pages", "2"],
+        cwd=work,
+        env=env,
+        check=False,
+        capture_output=True,
+        encoding="utf-8",
+    )
+    assert toc_filtered.returncode == 0, toc_filtered.stderr
+    toc_data = json.loads(toc_filtered.stdout)
+    assert toc_data["has_outline"] is True
+    assert toc_data["selected_pages"] == "2"
+    assert toc_data["entries"] == [{"level": 1, "title": "Results", "page": 2}]
 
     tables_dir = work / "tables"
     tables_run = subprocess.run(
@@ -292,9 +346,10 @@ def check_diagnostics(cli: str, work: Path, source: Path, env: dict[str, str]) -
 
 def main() -> None:
     """Smoke public API, CLI, module, native worker imports and cache identity."""
-    from pypdftomd import extract_text_from_pdf
+    from pypdftomd import extract_text_from_pdf, find_in_pdf, get_pdf_toc
     from pypdftomd.concurrency import ProcessPoolExecutor
 
+    assert callable(find_in_pdf) and callable(get_pdf_toc)
     assert pypdftomd.__version__ == importlib.metadata.version("pypdftomd")
     assert importlib.util.find_spec("pdf_text_extractor") is None
     assert importlib.util.find_spec("pytesseract") is None

@@ -12,7 +12,7 @@ from pypdftomd.stderr_warnings import emit_warning
 from pypdftomd.vector_art import scan_dense_artwork
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Sequence
+    from collections.abc import Callable, Collection, Iterable, Sequence
     from pathlib import Path
 
     from pypdf import PdfReader
@@ -151,6 +151,28 @@ def _parse_page_range(value: str, *, page_count: int | None) -> list[int]:
         else:
             raise ValueError(f"Invalid page number: {segment!r}")
     return sorted(pages)
+
+
+def format_page_ranges(pages: Iterable[int]) -> str:
+    """Compress 1-indexed page numbers into sorted, deduplicated range notation.
+
+    Matches the ``--pages`` grammar (``CLI-4``): contiguous runs of two or more
+    pages become ``start-end`` (e.g., ``"1-93"``, ``"1-3,5,8-10"``); an empty
+    iterable returns ``""``.
+    """
+    ordered = sorted(set(pages))
+    if not ordered:
+        return ""
+    ranges: list[str] = []
+    start = prev = ordered[0]
+    for page in ordered[1:]:
+        if page == prev + 1:
+            prev = page
+        else:
+            ranges.append(f"{start}-{prev}" if prev > start else str(start))
+            start = prev = page
+    ranges.append(f"{start}-{prev}" if prev > start else str(start))
+    return ",".join(ranges)
 
 
 def selected_page_numbers(page_count: int, pages: str | None) -> list[int]:

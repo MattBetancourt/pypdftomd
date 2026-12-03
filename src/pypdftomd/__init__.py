@@ -41,6 +41,10 @@ if TYPE_CHECKING:
         extract_ocr_text,
         extract_rapid_pages,
     )
+    from pypdftomd.probes import (
+        find_in_pdf,
+        get_pdf_toc,
+    )
     from pypdftomd.rendering import (
         extract_page_images,
         list_page_images,
@@ -83,6 +87,8 @@ _LAZY_EXPORTS: dict[str, str] = {
     # Metadata & preflight classification
     "classify_pdf": "pypdftomd.metadata",
     "get_pdf_metadata": "pypdftomd.metadata",
+    "find_in_pdf": "pypdftomd.probes",
+    "get_pdf_toc": "pypdftomd.probes",
     # Embedded extraction & font statistics
     "extract_embedded_pages": "pypdftomd.embedded",
     "extract_embedded_text": "pypdftomd.embedded",
@@ -126,6 +132,8 @@ __all__ = [
     "extract_pdf_text",
     "classify_pdf",
     "get_pdf_metadata",
+    "find_in_pdf",
+    "get_pdf_toc",
     "extract_embedded_pages",
     "extract_embedded_text",
     "extract_ocr_pages",
