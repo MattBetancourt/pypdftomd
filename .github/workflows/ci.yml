@@ -6,13 +6,7 @@ jobs:
   installed-wheel:
     strategy:
       matrix:
-        include:
-          - os: ubuntu-latest
-            python-version: '3.12'
-          - os: ubuntu-latest
-            python-version: '3.13'
-          - os: windows-latest
-            python-version: '3.12'
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -21,7 +15,7 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: '0.13.1'
-          python-version: ${{ matrix.python-version }}
+          python-version: '3.12'
       - name: Build sdist and wheel from sdist
         shell: bash
         run: |
@@ -30,7 +24,7 @@ jobs:
       - name: Install wheel with only base dependencies
         shell: bash
         run: |
-          uv venv --python "${{ matrix.python-version }}" "$RUNNER_TEMP/pypdftomd-smoke"
+          uv venv --python 3.12 "$RUNNER_TEMP/pypdftomd-smoke"
           if [ "$RUNNER_OS" = Windows ]; then runtime="$RUNNER_TEMP/pypdftomd-smoke/Scripts/python.exe"; else runtime="$RUNNER_TEMP/pypdftomd-smoke/bin/python"; fi
           uv pip install --python "$runtime" wheelhouse/pypdftomd-*-py3-none-any.whl
           cp scripts/smoke_installed.py "$RUNNER_TEMP/pypdftomd-smoke-check.py"
@@ -39,7 +33,35 @@ jobs:
       - name: Test release-note generation script
         shell: bash
         run: |
-          uv run --no-project --python "${{ matrix.python-version }}" python -m unittest discover -s tests -p "test_*.py" -v
+          uv run --no-project --python 3.12 python -m unittest discover -s tests -p "test_*.py" -v
+
+  installed-wheel-py313:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: '0.13.1'
+          python-version: '3.13'
+      - name: Build sdist and wheel from sdist
+        shell: bash
+        run: |
+          uv build --sdist --out-dir dist .
+          uv build --wheel --out-dir wheelhouse dist/pypdftomd-*.tar.gz
+      - name: Install wheel with only base dependencies
+        shell: bash
+        run: |
+          uv venv --python 3.13 "$RUNNER_TEMP/pypdftomd-smoke"
+          uv pip install --python "$RUNNER_TEMP/pypdftomd-smoke/bin/python" wheelhouse/pypdftomd-*-py3-none-any.whl
+          cp scripts/smoke_installed.py "$RUNNER_TEMP/pypdftomd-smoke-check.py"
+          cd "$RUNNER_TEMP"
+          uv run --no-project --python "$RUNNER_TEMP/pypdftomd-smoke/bin/python" python pypdftomd-smoke-check.py
+      - name: Test release-note generation script
+        shell: bash
+        run: |
+          uv run --no-project --python 3.13 python -m unittest discover -s tests -p "test_*.py" -v
 
   skill-validation:
     runs-on: ubuntu-latest
