@@ -969,7 +969,7 @@ def _extract_and_write(
         )
         table_paths: list[Path] = []
         if tables_output is not None:
-            # Markdown and tables together: one page analysis feeds both (INV-23).
+            # Markdown and tables together: one page analysis feeds both.
             text, tables = extract_text_and_tables(
                 pdf_path, options, on_progress=on_progress
             )

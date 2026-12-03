@@ -127,7 +127,7 @@ def _execute_osd_rotation(
     without changing pytesseract's module-global command. Tesseract
     recognition failures (``failure_types``), a command that cannot be found or
     started, and unparsable OSD output are skipped; other Python and argument
-    errors propagate (OCR-6).
+    errors propagate.
     """
     adopted: Any = None
     try:
