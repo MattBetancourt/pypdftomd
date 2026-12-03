@@ -24,8 +24,13 @@ from pypdftomd.markers import (
     parse_extraction_summary,
     strip_extraction_summary,
 )
-from pypdftomd.metadata import get_pdf_metadata, selected_page_numbers
+from pypdftomd.metadata import (
+    format_page_ranges,
+    get_pdf_metadata,
+    selected_page_numbers,
+)
 from pypdftomd.ocr import DEFAULT_OCR_TIMEOUT, OCR_DPI
+from pypdftomd.probes import find_in_pdf, get_pdf_toc
 from pypdftomd.rendering import (
     list_page_images,
     render_page_images,
@@ -279,6 +284,18 @@ Exit codes: 0 ok | 1 error | 2 CLI usage error | 3 warnings (--fail-on-warning)"
         help="Preview image blocks as JSON and exit; honors --pages",
     )
     inspection_group.add_argument(
+        "--find",
+        type=str,
+        default=None,
+        metavar="QUERY",
+        help="Search text layer for QUERY as JSON (pages + snippets); honors --pages",
+    )
+    inspection_group.add_argument(
+        "--toc",
+        action="store_true",
+        help="Print embedded PDF outline (1-indexed physical pages) as JSON and exit; honors --pages",
+    )
+    inspection_group.add_argument(
         "--render-pages",
         "--render-page-images",
         type=Path,
@@ -376,6 +393,8 @@ def _run_check_ocr(args: argparse.Namespace) -> int:
             ("--metadata", args.metadata),
             ("--analyze", args.analyze),
             ("--list-images", args.list_images),
+            ("--find", args.find is not None),
+            ("--toc", args.toc),
             ("--render-pages", args.render_pages is not None),
             ("--tables-output", args.tables_output is not None),
             ("--json", args.json),
@@ -458,6 +477,10 @@ def _run(argv: list[str]) -> int:
         active_mode_families.append("--analyze")
     if args.list_images:
         active_mode_families.append("--list-images")
+    if args.find is not None:
+        active_mode_families.append("--find")
+    if args.toc:
+        active_mode_families.append("--toc")
     if args.render_pages is not None:
         active_mode_families.append("--render-pages")
     if args.tables_output is not None and not args.json:
@@ -471,7 +494,13 @@ def _run(argv: list[str]) -> int:
         )
         return 1
 
-    inspection = args.metadata or args.analyze or args.list_images
+    inspection = (
+        args.metadata
+        or args.analyze
+        or args.list_images
+        or args.find is not None
+        or args.toc
+    )
     try:
         sources = _discover_pdfs(args.pdf, recursive=args.recursive)
         multiple = len(sources) > 1
@@ -617,21 +646,27 @@ def _report_inspection(
 ) -> None:
     """Print the single-document format or collect a source-tagged result."""
     if documents is None:
-        print(json.dumps(result, indent=2, sort_keys=sort_keys))
+        print(json.dumps(result, indent=2, sort_keys=sort_keys, ensure_ascii=False))
     else:
         documents.append({"source": str(pdf_path), "result": result})
+
+
+_FONT_PROGRESS_MIN_STRIDE = 4
 
 
 class _BoundedProgressGate:
     """Gate stderr progress lines to at most ~10 updates per phase."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, min_stride: int = 1) -> None:
+        self._min_stride: int = max(1, min_stride)
         self._stride: int = 0
         self._next_mark: int = 0
         self._last_emitted: int = -1
 
-    def reset(self) -> None:
+    def reset(self, *, min_stride: int | None = None) -> None:
         """Reset cadence state when entering a new phase."""
+        if min_stride is not None:
+            self._min_stride = max(1, min_stride)
         self._stride = 0
         self._next_mark = 0
         self._last_emitted = -1
@@ -641,12 +676,12 @@ class _BoundedProgressGate:
         if total <= 0:
             return False
         if done == 0:
-            self._stride = max(1, (total + 9) // 10)
+            self._stride = max(self._min_stride, (total + 9) // 10)
             self._next_mark = self._stride
             self._last_emitted = 0
             return True
         if self._stride == 0:
-            self._stride = max(1, (total + 9) // 10)
+            self._stride = max(self._min_stride, (total + 9) // 10)
             self._next_mark = self._stride
         if done <= self._last_emitted:
             return False
@@ -711,7 +746,10 @@ def _extraction_progress_printer() -> ProgressCallback:
         if disabled:
             return
         if phase != active_phase:
-            gate.reset()
+            min_stride = (
+                _FONT_PROGRESS_MIN_STRIDE if phase in ("fonts", "fonts_pass2") else 1
+            )
+            gate.reset(min_stride=min_stride)
             active_phase = phase
         if not gate.should_emit(done, total):
             return
@@ -788,9 +826,12 @@ def _run_document(
             payload = {
                 **assessment["routing"],
                 "page_count": result["page_count"],
-                "assessed_pages": assessed_pages,
+                "assessed_pages": format_page_ranges(assessed_pages),
                 "dense_vector_pages": assessment["dense_vector_pages"],
                 "dense_image_pages": assessment["dense_image_pages"],
+                "tabular_pages_needing_visual_verification": assessment[
+                    "tabular_pages_needing_visual_verification"
+                ],
             }
             _report_inspection(pdf_path, payload, documents, sort_keys=True)
             return 0
@@ -798,6 +839,22 @@ def _run_document(
             error_prefix = "Error listing PDF images"
             _report_inspection(
                 pdf_path, list_page_images(pdf_path, pages=args.pages), documents
+            )
+            return 0
+        if args.find is not None:
+            error_prefix = "Error searching PDF"
+            _report_inspection(
+                pdf_path,
+                find_in_pdf(pdf_path, args.find, pages=args.pages),
+                documents,
+            )
+            return 0
+        if args.toc:
+            error_prefix = "Error reading PDF outline"
+            _report_inspection(
+                pdf_path,
+                get_pdf_toc(pdf_path, pages=args.pages),
+                documents,
             )
             return 0
 

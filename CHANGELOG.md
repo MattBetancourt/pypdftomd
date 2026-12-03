@@ -2,6 +2,27 @@
 
 User-facing changes and release history for pypdftomd.
 
+## 0.4.6 - 2026-12-03
+
+- **Location probes (`--find` and `--toc`):** add `--find QUERY` (`find_in_pdf`)
+  for case-insensitive, whitespace-normalized text-layer search with whole-word
+  snippets, `matched_pages`, and range-compressed `searchable_pages` /
+  `non_searchable_pages` reporting, and `--toc` (`get_pdf_toc`) for reading
+  embedded PDF outlines with 1-indexed physical pages. Both honor `--pages`,
+  support batch inputs, emit raw UTF-8 JSON without writing files, and are
+  exported from the top-level `pypdftomd` package (`__all__`, 41 exports).
+- **`--analyze` upgrades:** surface `tabular_pages_needing_visual_verification`
+  directly in `--analyze` JSON output and compress `assessed_pages` to `--pages`
+  range notation (e.g., `"1-93"` instead of a per-page array).
+- **Short-PDF font-scan progress cadence:** use a 4-page minimum stride for
+  stderr font-scan progress lines so short PDFs emit cleaner progress matching
+  4-page extraction chunks.
+- **Agent skill & docs alignment:** update `skills/pypdftomd/SKILL.md`,
+  `README.md`, and `docs/troubleshooting-hung-pdfs.md` for `--find`, `--toc`,
+  `confidence`, `reasons`, `tabular_pages_needing_visual_verification`,
+  range-compressed `assessed_pages`, and issuer-IR / underwriter deal-docs PDF
+  discovery.
+
 ## 0.4.5 - 2026-12-03
 
 - **Drop `pdfminer.six` runtime dependency:** vendor the Adobe Glyph List 2.0
