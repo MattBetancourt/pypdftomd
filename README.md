@@ -225,12 +225,12 @@ pypdftomd report.pdf --images-output ./images --contact-sheet sheet.png --tables
 | `-o`, `--output PATH` | Write UTF-8 LF Markdown for one PDF to `PATH` (default: `stdout`); `-o -` explicitly selects stdout. |
 | `-r`, `--recursive` | Include nested PDFs in directory inputs; without it, only direct PDF children are selected. |
 | `--output-dir DIR` | Write a source-qualified Markdown or JSON report per PDF; required for multi-PDF Markdown. Mutually exclusive with `-o`. |
-| `--json` | Emit structured reports with Markdown, page and warning details (including `failed_pages` after worker-crash salvage), and artifact paths. Multi-PDF stdout contains a `documents` array. |
+| `--json` | Emit structured reports with Markdown, page and warning details (including `failed_pages` for pages with embedded extraction, OCR render, or OCR timeout/failure warnings), and artifact paths. Multi-PDF stdout contains a `documents` array. |
 | `-q`, `--quiet` | Suppress incidental status and batch summary lines while retaining primary output and diagnostics. |
 | `--fail-on-warning` | Publish outputs and exit 3 if any extracted document has a page warning; hard errors exit 1. |
 | `-V`, `--version` | Print the version and exit. |
 | `--pages SPEC` | 1-indexed page selection, e.g. `1-3,7` (default: all pages). |
-| `--workers N` | Worker processes (default: auto `min(cpu_count, pages, 8)` capped by RAM at ~500 MiB/worker). |
+| `-w`, `--workers N` | Worker processes (default: auto `min(cpu_count, pages, 8)` capped by RAM at ~500 MiB/worker). |
 | `--fast` | Skip heading-tier clustering and paragraph reflow while keeping reading order, tables, and warnings. |
 | `--plain` | Omit `<!-- Page N -->` comments and `---` page separators. |
 | `--ocr-fallback` / `--force-ocr` | Opt-in OCR on unreliable/wordless pages, or force whole-page OCR (mutually exclusive). |
@@ -240,10 +240,10 @@ pypdftomd report.pdf --images-output ./images --contact-sheet sheet.png --tables
 | `--cache-dir DIR` / `--no-cache` | Override the cache directory or disable caching, even when the environment variable is set. |
 | `--no-heuristics` | Disable heuristic corruption/wordless OCR routing while keeping deterministic font warnings. |
 | `--images-output DIR` | Export embedded rasters (`>=30` units) and dense vector PNGs without emitting Markdown; pair with `--contact-sheet PATH`, or add `-o`, `--output-dir`, `-o -`, or `--json` to also emit a report. |
-| `--render-pages DIR` | Render selected pages as full-page PNGs (`--dpi` defaults to `150`) and exit. |
+| `--render-pages DIR` | Render-only mode: write source-qualified full-page PNGs into `DIR` (`--dpi` defaults to `150`), print `Wrote <path>` unless `--quiet`, and exit without emitting Markdown. Conflicts with `--json`, `--metadata`, `--analyze`, `--list-images`, `--tables-output`, and `--check-ocr`; ignores `-o` and `--output-dir`. |
 | `--tables-output DIR` | Export detected tables as collision-safe CSV files; add `-o`, `--output-dir`, `-o -`, or `--json` to also emit a report. |
 | `--include-summary` | Prepend `<!-- extraction-summary: ... -->` as line 1 of the Markdown output. |
-| `--analyze` / `--metadata` / `--list-images` | Print JSON routing verdict, full metadata/font-risk assessment, or embedded image inventory and exit. |
+| `--analyze` / `--metadata` / `--list-images` | Print JSON routing verdict (`--analyze`), full metadata/font-risk assessment (`--metadata`), or embedded image inventory (`--list-images`) and exit. `--analyze` and `--list-images` honor `--pages`; `--metadata` inspects the full PDF. |
 
 Supply one or more PDFs or directories. Directory inputs include direct PDF children in sorted order, including `.PDF`; `--recursive` includes nested PDFs. An empty directory selection fails before output is written. In a batch, a failed PDF rolls back the files it created and processing continues for the others. Aggregate JSON retains successful documents even when the batch exits with a failure, so check stderr and the exit status. Multi-PDF metadata, analysis, and image inventory return an ordered array of source/result objects.
 
@@ -251,7 +251,7 @@ Run `pypdftomd --help` (or `python -m pypdftomd --help`) for the full option lis
 
 ### Preflight and selective OCR
 
-Run `--analyze` on unknown batches to inspect `verdict` (`text_based`, `needs_ocr`, or `mixed`), `pages_needing_ocr`, `confidence`, `reasons`, `dense_vector_pages`, and `dense_image_pages` before paying OCR cost. Use `--metadata` to check `is_encrypted` and `needs_password` alongside font-risk details:
+Run `--analyze` on unknown batches (optionally bounded with `--pages` on large PDFs) to inspect `verdict` (`text_based`, `needs_ocr`, or `mixed`), `page_count`, `assessed_pages`, `pages_needing_ocr`, `confidence`, `reasons`, `dense_vector_pages`, and `dense_image_pages` before paying OCR cost. Use `--metadata` to check `is_encrypted` and `needs_password` alongside font-risk details:
 
 ```sh
 pypdftomd batch_doc.pdf --analyze
@@ -283,6 +283,21 @@ if not meta["needs_password"]:
     tables = extract_tables_with_bboxes(Path("report.pdf"), pages="1-3")
 ```
 
+Pass either `options=ExtractionOptions(...)` or individual keyword arguments to `extract_text_from_pdf`; when `options` is provided, scalar keyword arguments are ignored.
+
+<details>
+<summary>Supported top-level Python API (<code>__all__</code>, 39 exports + <code>py.typed</code>)</summary>
+
+- **Core extraction & types:** `extract_text_from_pdf` (alias `extract_pdf_text`), `ExtractionOptions`, `PageResult`, `DetectedTable`, `TableProvenance`.
+- **`ExtractionOptions` fields:** `page_breaks=True`, `ocr_fallback=False`, `force_ocr=False`, `no_heuristics=False`, `pages=None`, `workers=None`, `ocr_dpi=300`, `ocr_timeout=60`, `ocr_engine="tesseract"`, `fast=False`, `include_summary=False`, `images_output=None`, `output_file=None`, `cache_dir=...` (pass `cache_dir=None` to disable caching).
+- **Preflight & metadata:** `classify_pdf`, `get_pdf_metadata`.
+- **Embedded & OCR extraction:** `extract_embedded_pages`, `extract_embedded_text`, `extract_ocr_pages`, `extract_ocr_text`, `extract_rapid_pages`, `probe_ocr_backend`, `OCR_DPI`, `OCR_PROVENANCE`.
+- **Rendering & image export:** `render_page_images`, `extract_page_images`, `list_page_images`, `write_contact_sheets`, `intersection_area`.
+- **Layout, fonts & tables:** `cluster_heading_tiers`, `discover_base_font_size`, `extract_document_font_stats`, `extract_tables_from_pdf`, `extract_tables_with_bboxes`, `table_quality_issues`, `to_markdown_table`, `write_extracted_tables`, `sanitize_cell`.
+- **Diagnostics, warning constants & CLI:** `format_extraction_summary`, `summarize_page_warnings`, `TYPE3_FONT_WARNING`, `OCR_BACKEND_UNAVAILABLE_WARNING`, `OCR_TIMEOUT_WARNING`, `CHART_GRID_TABLE_WARNING`, `main`, `parse_args`, `__version__`.
+
+</details>
+
 ### Caching
 
 Result caching is opt-in and disabled by default when `PYPDFTOMD_CACHE_DIR` is unset (pass `cache_dir=None` to force-disable it). Enable it per call via `cache_dir`, on the CLI via `--cache-dir`, or process-wide via `PYPDFTOMD_CACHE_DIR`:
@@ -304,4 +319,4 @@ export PYPDFTOMD_CACHE_DIR=./.cache/pypdftomd
 
 ## License
 
-`AGPL-3.0-or-later`. See [LICENSE](https://github.com/MattBetancourt/pypdftomd/blob/main/LICENSE) and [THIRD_PARTY_NOTICES.md](https://github.com/MattBetancourt/pypdftomd/blob/main/THIRD_PARTY_NOTICES.md). `PyMuPDF` is used under its GNU AGPL-3.0 license rather than an Artifex commercial license, so `pypdftomd` retains `AGPL-3.0-or-later` copyleft obligations for distribution and network-service use (Section 13). [THIRD_PARTY_NOTICES.md](https://github.com/MattBetancourt/pypdftomd/blob/main/THIRD_PARTY_NOTICES.md) documents adapted upstream mechanisms (`liteparse`, `pdf-inspector`, and `Docling`) and the licenses of the runtime dependency closure. Both license files are installed in the wheel metadata's `licenses` directory. The agent skill files in [skills/pypdftomd/](https://github.com/MattBetancourt/pypdftomd/blob/main/skills/pypdftomd/SKILL.md) are separately licensed under the [MIT License](https://github.com/MattBetancourt/pypdftomd/blob/main/skills/pypdftomd/LICENSE).
+`AGPL-3.0-or-later`. See [LICENSE](https://github.com/MattBetancourt/pypdftomd/blob/main/LICENSE) and [THIRD_PARTY_NOTICES.md](https://github.com/MattBetancourt/pypdftomd/blob/main/THIRD_PARTY_NOTICES.md). `PyMuPDF` is used under its GNU AGPL-3.0 license rather than an Artifex commercial license, so `pypdftomd` retains `AGPL-3.0-or-later` copyleft obligations for distribution and network-service use (Section 13). [THIRD_PARTY_NOTICES.md](https://github.com/MattBetancourt/pypdftomd/blob/main/THIRD_PARTY_NOTICES.md) documents adapted upstream mechanisms (`liteparse`, `pdf-inspector`, `Docling`, and the `Adobe Glyph List`) and the licenses of the runtime dependency closure. Both license files are installed in the wheel metadata's `licenses` directory. The agent skill files in [skills/pypdftomd/](https://github.com/MattBetancourt/pypdftomd/blob/main/skills/pypdftomd/SKILL.md) are separately licensed under the [MIT License](https://github.com/MattBetancourt/pypdftomd/blob/main/skills/pypdftomd/LICENSE).

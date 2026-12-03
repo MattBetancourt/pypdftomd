@@ -2,6 +2,34 @@
 
 User-facing changes and release history for pypdftomd.
 
+## 0.4.5 - 2026-12-03
+
+- **Drop `pdfminer.six` runtime dependency:** vendor the Adobe Glyph List 2.0
+  table (`src/pypdftomd/glyph_list.py`, BSD-3-Clause) so base installs no
+  longer pull `pdfminer.six`, `cryptography`, or `charset-normalizer`.
+- **Input & resource bounds:** validate `--pages` endpoints before range
+  expansion, reject user-password-locked PDFs during preflight before cache or
+  directory setup, and bound single-page raster allocations to 128 MiB.
+- **OCR, cache & artifact hardening:**
+  - Scope OCR cache fingerprints to the selected engine so Tesseract lookups
+    never import or spawn RapidOCR (and vice versa).
+  - Publish cache payloads and metadata sidecars atomically with strict file
+    descriptor ownership and temp-file cleanup.
+  - Preserve Tesseract TSV word alignment on malformed, CRLF, or embedded-tab
+    rows; deliver RapidOCR inputs cleanly and read result containers safely.
+  - Scope forced-OCR embedded fallback retries to failed pages only while
+    retaining embedded warnings.
+  - Write pixmap fallback images and suffixless contact sheets as `.png`.
+- **Diagnostics & typed public surface:** keep warnings and MuPDF diagnostics
+  off `stdout` when `sys.stderr` is absent, tighten warning marker prefix
+  matching, ship `py.typed` with reconciled `__all__` / `__dir__()` exports, and
+  document `options=` precedence over scalar keyword arguments.
+- **CI & documentation:** pin GitHub Actions to commit SHAs with
+  `persist-credentials: false`, pin `twine==7.0.0`, add Python 3.13 to CI,
+  expand installed-wheel smoke and release-note tests, and align `README.md`,
+  `skills/pypdftomd/SKILL.md`, and `docs/troubleshooting-hung-pdfs.md` with the
+  shipped CLI and Python API.
+
 ## 0.4.4 - 2026-12-02
 
 - Salvage surviving pages when a parallel worker process dies mid-run. Keep

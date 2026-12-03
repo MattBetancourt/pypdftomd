@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 import re
 from pathlib import Path
@@ -25,7 +26,14 @@ from pypdftomd.vector_art import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    import pymupdf
+
 logger = logging.getLogger(__name__)
+
+# OCR can keep the pixmap, a sample copy, and a decoded image at once.
+_MAX_RASTER_BYTES = 128 * 1024 * 1024
+# MuPDF's fz_round_rect clamps to the exact-integer range of its float bounds.
+_MAX_RASTER_COORDINATE = 1 << 24
 
 # Embedded image extensions are decided at write time, so name bounds reserve room.
 _IMAGE_EXTENSION_RESERVE = "." + "x" * 7
@@ -36,6 +44,65 @@ _IMAGE_EXTENSION_RESERVE = "." + "x" * 7
 _EMBEDDED_IMAGE_NAME = re.compile(r"^(?:.*_[0-9a-f]{12}_)?img_p(\d+)_b(\d+)\.")
 _VECTOR_FIGURE_NAME = re.compile(r"^(?:.*_[0-9a-f]{12}_)?vec_p(\d+)_r(\d+)\.")
 _FALLBACK_IMAGE_NAME = re.compile(r"^(?:.*_)?page_(\d+)_(?:ocr|rapid)_fallback\.")
+
+
+class RasterLimitError(RuntimeError):
+    """The requested page raster exceeds the supported size or pixel coordinates."""
+
+
+def render_page_pixmap(
+    page: pymupdf.Page,
+    *,
+    dpi: int = 72,
+    clip: pymupdf.Rect | None = None,
+    grayscale: bool = False,
+    set_dpi: bool = False,
+) -> pymupdf.Pixmap:
+    """Render a page or displayed clip after checking its uncompressed raster size.
+
+    Set ``set_dpi`` to record the requested density in the pixmap metadata.
+
+    Raises:
+        RasterLimitError: If the raster exceeds 128 MiB or MuPDF's pixel range.
+    """
+    import pymupdf
+
+    try:
+        scale = dpi / 72
+    except OverflowError as exc:
+        raise RasterLimitError(
+            "Page raster exceeds MuPDF's pixel range. Use a lower DPI."
+        ) from exc
+    matrix = pymupdf.Matrix(scale, scale)
+    bounds = page.rect
+    if clip is not None:
+        bounds &= clip
+    projected = bounds * matrix
+    if any(
+        not math.isfinite(edge) or abs(edge) > _MAX_RASTER_COORDINATE
+        for edge in projected
+    ):
+        raise RasterLimitError(
+            "Page raster exceeds MuPDF's pixel range. Use a lower DPI."
+        )
+
+    pixels = projected.irect
+    colorspace = pymupdf.csGRAY if grayscale else pymupdf.csRGB
+    # The draw pixmap uses packed, 8-bit color samples with no alpha or spot colors.
+    if pixels.width * pixels.height * colorspace.n > _MAX_RASTER_BYTES:
+        number = page.number
+        label = f"Page {number + 1}" if number is not None else "Page"
+        raise RasterLimitError(
+            f"{label} raster at {dpi} DPI is {pixels.width} x "
+            f"{pixels.height} pixels and exceeds the 128 MiB raster limit. Use a lower DPI."
+        )
+
+    pixmap = page.get_pixmap(
+        matrix=matrix, clip=clip, colorspace=colorspace, alpha=False
+    )
+    if set_dpi:
+        pixmap.set_dpi(dpi, dpi)
+    return pixmap
 
 
 def _image_stem(pdf_path: Path | None, page_number: int, block_no: int | str) -> str:
@@ -175,7 +242,10 @@ def persist_page_image(
         try:
             import pymupdf as fitz  # pymupdf is canonical; fitz is the deprecated alias
 
-            pix = page.get_pixmap(clip=fitz.Rect(x0, y0, x1, y1))
+            pix = render_page_pixmap(page, clip=fitz.Rect(x0, y0, x1, y1))
+            # The fallback renders a pixmap, which saves as PNG: never inherit
+            # the extension of the encoded-image write that failed above.
+            img_path = images_output / f"{stem}.png"
             with publish_output(img_path) as temporary:
                 pix.save(str(temporary))
             img_saved = True
@@ -220,7 +290,14 @@ def persist_vector_figure(
     if rotated_rect.is_empty or rotated_rect.width <= 0 or rotated_rect.height <= 0:
         return None
 
-    pix = page.get_pixmap(dpi=dpi, clip=rotated_rect, alpha=False)
+    try:
+        pix = render_page_pixmap(page, dpi=dpi, clip=rotated_rect, set_dpi=True)
+    except RasterLimitError as exc:
+        emit_warning(
+            logger,
+            f"Warning: vector figure extraction failed on page {page_number}: {exc}",
+        )
+        return None
     if pix.width <= 0 or pix.height <= 0:
         return None
 
@@ -414,7 +491,8 @@ def write_contact_sheets(
     document's source-qualified files are packed, so a directory shared by
     several documents yields one sheet per document. ``*_unmapped_fallback.png`` renders
     from the embedded path are EXCLUDED — open those directly, they never
-    appear on the sheet.
+    appear on the sheet. A suffixless ``out_path`` publishes as ``.png``,
+    on the single sheet as on the numbered overflow sheets.
 
     Args:
         images_output: Directory containing source image files to assemble into sheets.
@@ -503,7 +581,7 @@ def write_contact_sheets(
 
     for idx, chunk in enumerate(chunks, 1):
         if len(chunks) == 1:
-            sheet_path = out_path
+            sheet_path = out_path if out_path.suffix else out_path.with_suffix(".png")
         else:
             sheet_path = (
                 out_path.parent / f"{out_path.stem}_{idx}{out_path.suffix or '.png'}"
@@ -588,8 +666,8 @@ def render_page_images(
         list[Path]: List of file paths to the rendered PNG images.
 
     Raises:
-        RuntimeError: If PyMuPDF (fitz) is not installed or the PDF is
-            password-protected.
+        RuntimeError: If PyMuPDF (fitz) is not installed, the PDF is
+            password-protected, or a page exceeds the raster limit.
         ValueError: If ``dpi`` is not a positive ``int``, or pages contains invalid numbers,
             malformed ranges, or out-of-bounds page numbers.
     """
@@ -617,13 +695,10 @@ def render_page_images(
         make_output_directory(output_dir)
         rendered_paths: list[Path] = []
 
-        scale = dpi / 72.0
-        matrix = fitz.Matrix(scale, scale)
-
         with fitz.open(str(pdf_path)) as doc:
             for page_number in page_numbers:
                 page = doc[page_number - 1]
-                pix = page.get_pixmap(matrix=matrix, alpha=False)
+                pix = render_page_pixmap(page, dpi=dpi)
                 img_path = output_dir / source_qualified_name(
                     pdf_path, f"page_{page_number:03}.png"
                 )

@@ -141,28 +141,26 @@ def probe_ocr_backend(ocr_engine: str) -> tuple[bool, str | None]:
 
 def _parse_tsv_word_data(tsv_text: str) -> dict[str, list[Any]]:
     """Parse a tesseract TSV dump into per-column lists."""
+    heading, *rows = tsv_text.replace("\r\n", "\n").strip("\r\n").split("\n")
+    if not rows:
+        return {}
+    header = heading.split("\t")
+    width = len(header)
+    complete_rows = [
+        cells for row in rows if len(cells := row.split("\t", width - 1)) >= width
+    ]
     result: dict[str, list[Any]] = {}
-    rows = [row.split("\t") for row in tsv_text.strip().split("\n")]
-    if len(rows) < 2:
-        return result
-    header = rows.pop(0)
-    length = len(header)
-    if len(rows[-1]) < length:
-        rows[-1].append("")
-    str_col_idx = length - 1
-    for i, head in enumerate(header):
+    for index, name in enumerate(header):
         column: list[Any] = []
-        for row in rows:
-            if len(row) <= i:
-                continue
-            if i != str_col_idx:
+        for cells in complete_rows:
+            value: str | int = cells[index]
+            if index != width - 1:
                 try:
-                    column.append(int(float(row[i])))
+                    value = int(float(value))
                 except ValueError:
-                    column.append(row[i])
-            else:
-                column.append(row[i])
-        result[head] = column
+                    pass
+            column.append(value)
+        result[name] = column
     return result
 
 

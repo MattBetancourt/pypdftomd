@@ -42,6 +42,7 @@ from pypdftomd.reading_order import terminal_results
 from pypdftomd.rendering import (
     persist_page_image,
     persist_vector_figure,
+    render_page_pixmap,
     write_ocr_page_visual_fallback,
 )
 from pypdftomd.stderr_warnings import emit_warning
@@ -141,12 +142,8 @@ def _vector_figure_for_result(
 
 
 def _visual_fallback(context: PageImageContext, page_number: int) -> str | None:
-    import pymupdf
-
     try:
-        pixmap = context.page.get_pixmap(
-            matrix=pymupdf.Matrix(150 / 72, 150 / 72), alpha=False
-        )
+        pixmap = render_page_pixmap(context.page, dpi=150)
         return write_ocr_page_visual_fallback(
             pixmap,
             page_number,

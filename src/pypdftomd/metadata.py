@@ -115,6 +115,15 @@ def parse_page_range(value: str) -> list[int]:
         ValueError: If the range format is invalid, empty, or contains
             non-positive integers or inverted ranges.
     """
+    return _parse_page_range(value, page_count=None)
+
+
+def _parse_page_range(value: str, *, page_count: int | None) -> list[int]:
+    """Parse a selection, checking document bounds before expanding ranges.
+
+    Raises:
+        ValueError: If the selection is invalid or exceeds the document bounds.
+    """
     pages: set[int] = set()
     for segment in value.split(","):
         segment = segment.strip()
@@ -127,9 +136,18 @@ def parse_page_range(value: str) -> list[int]:
             start, end = int(start_text), int(end_text)
             if start < 1 or end < start:
                 raise ValueError(f"Invalid page range: {segment!r}")
+            if page_count is not None and end > page_count:
+                raise ValueError(
+                    f"Requested page(s) {end} exceed the document's {page_count} page(s)."
+                )
             pages.update(range(start, end + 1))
         elif segment.isdigit() and int(segment) >= 1:
-            pages.add(int(segment))
+            page = int(segment)
+            if page_count is not None and page > page_count:
+                raise ValueError(
+                    f"Requested page(s) {page} exceed the document's {page_count} page(s)."
+                )
+            pages.add(page)
         else:
             raise ValueError(f"Invalid page number: {segment!r}")
     return sorted(pages)
@@ -150,16 +168,11 @@ def selected_page_numbers(page_count: int, pages: str | None) -> list[int]:
         ValueError: If the page specification is invalid or if any requested
             page number exceeds page_count.
     """
-    selected = (
-        list(range(1, page_count + 1)) if pages is None else parse_page_range(pages)
+    return (
+        list(range(1, page_count + 1))
+        if pages is None
+        else _parse_page_range(pages, page_count=page_count)
     )
-    out_of_range = [page for page in selected if page > page_count]
-    if out_of_range:
-        raise ValueError(
-            f"Requested page(s) {', '.join(map(str, out_of_range))} exceed the "
-            f"document's {page_count} page(s)."
-        )
-    return selected
 
 
 class _OnPageCallbackError(Exception):

@@ -16,7 +16,17 @@ if TYPE_CHECKING:
         extract_embedded_pages,
         extract_embedded_text,
     )
+    from pypdftomd.fontstats import (
+        cluster_heading_tiers,
+        discover_base_font_size,
+        extract_document_font_stats,
+    )
+    from pypdftomd.geometry import intersection_area
     from pypdftomd.markers import (
+        CHART_GRID_TABLE_WARNING,
+        OCR_BACKEND_UNAVAILABLE_WARNING,
+        OCR_TIMEOUT_WARNING,
+        TYPE3_FONT_WARNING,
         format_extraction_summary,
         summarize_page_warnings,
     )
@@ -25,6 +35,8 @@ if TYPE_CHECKING:
         get_pdf_metadata,
     )
     from pypdftomd.ocr import (
+        OCR_DPI,
+        OCR_PROVENANCE,
         extract_ocr_pages,
         extract_ocr_text,
         extract_rapid_pages,
@@ -37,11 +49,13 @@ if TYPE_CHECKING:
     )
     from pypdftomd.table_format import (
         sanitize_cell,
+        table_quality_issues,
         to_markdown_table,
         write_extracted_tables,
     )
     from pypdftomd.tables import (
         DetectedTable,
+        TableProvenance,
         extract_tables_from_pdf,
         extract_tables_with_bboxes,
     )
@@ -131,8 +145,25 @@ __all__ = [
     "summarize_page_warnings",
     "main",
     "parse_args",
+    "TableProvenance",
+    "cluster_heading_tiers",
+    "discover_base_font_size",
+    "extract_document_font_stats",
+    "OCR_DPI",
+    "OCR_PROVENANCE",
+    "table_quality_issues",
+    "intersection_area",
+    "TYPE3_FONT_WARNING",
+    "OCR_BACKEND_UNAVAILABLE_WARNING",
+    "OCR_TIMEOUT_WARNING",
+    "CHART_GRID_TABLE_WARNING",
     "__version__",
 ]
+
+
+def __dir__() -> list[str]:
+    """List module attributes together with the lazily resolved public names."""
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
 
 
 def __getattr__(name: str) -> Any:

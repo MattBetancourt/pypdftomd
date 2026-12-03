@@ -14,8 +14,8 @@ uses the AGPL option and retains its AGPL-3.0-or-later project scope.
 
 The Python implementations below translate and modify selected upstream
 mechanisms for this project's PyMuPDF geometry, region and text models. Except
-for the one data table identified under pdf-inspector, they are adaptations
-rather than unmodified copies of the upstream code. Module names refer to files
+for the two unmodified data tables identified under pdf-inspector and Adobe,
+they are adaptations rather than unmodified copies of the upstream code. Module names refer to files
 under `src/pypdftomd/`. Each liteparse-derived module also carries a file header
 stating that it was modified.
 
@@ -75,6 +75,17 @@ normalization, models or weights.
 Copyright The Docling Contributors. The full upstream MIT notice is reproduced
 below.
 
+### Adobe Glyph List data: BSD-3-Clause
+
+Source: [adobe-type-tools/agl-aglfn](https://github.com/adobe-type-tools/agl-aglfn),
+Adobe Glyph List
+([glyphlist.txt](https://github.com/adobe-type-tools/agl-aglfn/blob/master/glyphlist.txt)),
+table version 2.0, 2002-09-20.
+
+| Project modules | Included upstream data |
+| --- | --- |
+| `glyph_list.py` | The complete AGL glyph-name-to-Unicode table (4,281 entries), an unmodified-data conversion to a Python dictionary generated mechanically from Adobe's published `glyphlist.txt`. |
+
 ### Algorithm references
 
 These are local implementations informed by a reference; no upstream code is
@@ -99,7 +110,6 @@ These are the direct requirements of `pypdftomd`:
 | Package | License | Project |
 | --- | --- | --- |
 | PyMuPDF 2.2 | AGPL-3.0 or Artifex Commercial License (dual) | https://github.com/pymupdf/pymupdf |
-| pdfminer.six 20251230 | MIT | https://github.com/pdfminer/pdfminer.six |
 | Pillow 13.0.0 | MIT-CMU | https://github.com/python-pillow/Pillow |
 | pypdf 6.21.4 | BSD-3-Clause | https://github.com/py-pdf/pypdf |
 
@@ -118,10 +128,6 @@ Installing them also installs these transitive packages (versions as resolved on
 | protobuf 7.36.2 | onnxruntime | BSD-3-Clause |
 | flatbuffers 25.12.19 | onnxruntime | Apache-2.0 |
 | packaging 26.4 | onnxruntime | Apache-2.0 OR BSD-2-Clause |
-| charset-normalizer 3.5.3 | pdfminer.six | MIT |
-| cryptography 50.0.2 | pdfminer.six | Apache-2.0 OR BSD-3-Clause |
-| cffi 2.1.1 | cryptography | MIT-0 |
-| pycparser 3.12 | cffi | BSD-3-Clause |
 
 PyMuPDF 2.2 also ships its layout code and ONNX model files inside the
 `pymupdf` package, under the package's license. These licenses permit use with
@@ -414,4 +420,45 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+### Adobe Glyph List: BSD-3-Clause notice
+
+Source: [LICENSE.md](https://github.com/adobe-type-tools/agl-aglfn/blob/master/LICENSE.md)
+and the notice header of
+[glyphlist.txt](https://github.com/adobe-type-tools/agl-aglfn/blob/master/glyphlist.txt).
+
+```text
+Copyright 2002-2019 Adobe (http://www.adobe.com/).
+
+Redistribution and use in source and binary forms, with or
+without modification, are permitted provided that the
+following conditions are met:
+
+Redistributions of source code must retain the above
+copyright notice, this list of conditions and the following
+disclaimer.
+
+Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following
+disclaimer in the documentation and/or other materials
+provided with the distribution.
+
+Neither the name of Adobe nor the names of its contributors
+may be used to endorse or promote products derived from this
+software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND
+CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```

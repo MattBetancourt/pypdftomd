@@ -72,34 +72,76 @@ _UNKEYED_OPTIONS: frozenset[str] = frozenset(
     {"cache_dir", "include_summary", "ocr_timeout"}
 )
 
-_FINGERPRINT_MEMO: dict[bool, str] = {}
+# Modules imported only by the named OCR engine's stack. A cache lookup for
+# one engine never imports the other engine's modules or spawns its binaries.
+_OCR_ENGINE_MODULES: dict[str, tuple[str, ...]] = {
+    "tesseract": ("pytesseract",),
+    "rapid": ("rapidocr", "onnxruntime", "cv2"),
+}
+
+# Shared image-preprocessing dependencies feeding either engine's rendering
+# path (NumPy sample arrays, Pillow images); fingerprinted for every OCR
+# request so upgrading one still invalidates cached OCR results.
+_OCR_SHARED_MODULES: tuple[str, ...] = ("numpy", "PIL")
+
+# Only the embedded (OCR-free) digest is memoized: OCR backend versions are
+# mutable and must refresh on every cache lookup.
+_EMBEDDED_FINGERPRINT_MEMO: str | None = None
 
 
-def _implementation_fingerprint(include_ocr: bool = True) -> str:
-    """Return a stable fingerprint of the extractor implementation and its backends.
+def _atomic_write(path: Path, key: str, data: bytes) -> None:
+    """Publish complete bytes using a same-directory temporary file."""
+    fd, tmp_name = tempfile.mkstemp(suffix=".tmp", prefix=f"{key}_", dir=path.parent)
+    try:
+        try:
+            with os.fdopen(fd, "wb", closefd=False) as stream:
+                stream.write(data)
+        finally:
+            os.close(fd)
+        os.replace(tmp_name, path)
+    finally:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
 
-    Combines the package version with available backend versions (PyMuPDF,
-    pypdf, pytesseract) so that upgrading any dependency
-    invalidates stale cache entries. Missing optional dependencies contribute
-    an empty string so the fingerprint degrades gracefully.
+
+def _implementation_fingerprint(ocr_engine: str | None = None) -> str:
+    """Return a stable fingerprint of the extractor implementation and backends.
+
+    Combines the package version with the shared embedded backends (PyMuPDF,
+    pypdf) and, for a selected OCR engine, that engine's own stack plus the
+    shared image-preprocessing dependencies (NumPy, Pillow) that feed its
+    rendering path. The unselected engine's modules are never imported and
+    its binaries are never spawned, so a cache lookup for one engine has no
+    inactive-backend import or subprocess side effects. Missing optional
+    dependencies contribute a ``missing`` marker so the fingerprint degrades
+    gracefully.
 
     Args:
-        include_ocr: Whether to include the OCR stack (pytesseract, tesseract
-            binary, rapidocr, onnxruntime, OpenCV, NumPy, Pillow) in the
-            fingerprint. When False, only embedded extraction backends are
-            fingerprinted.
+        ocr_engine: The selected OCR engine (``"tesseract"`` or ``"rapid"``),
+            or ``None`` to fingerprint only the embedded extraction backends.
 
     Returns:
         str: A short hex digest summarizing the implementation/backend/model
         state.
+
+    Raises:
+        ValueError: If ``ocr_engine`` is neither ``None``, ``"tesseract"``,
+            nor ``"rapid"``.
     """
-    # OCR backend versions are mutable and must refresh on every cache lookup.
-    if not include_ocr and include_ocr in _FINGERPRINT_MEMO:
-        return _FINGERPRINT_MEMO[include_ocr]
+    global _EMBEDDED_FINGERPRINT_MEMO
+    if ocr_engine is None:
+        if _EMBEDDED_FINGERPRINT_MEMO is not None:
+            return _EMBEDDED_FINGERPRINT_MEMO
+    elif ocr_engine not in _OCR_ENGINE_MODULES:
+        raise ValueError('ocr_engine must be "tesseract" or "rapid"')
 
     import pypdftomd
 
-    parts: list[str] = [f"pypdftomd=={getattr(pypdftomd, '__version__', '0')}"]
+    parts: list[str] = [
+        f"pypdftomd=={getattr(pypdftomd, '__version__', '0')}"
+    ]
     try:
         import pymupdf
 
@@ -113,21 +155,15 @@ def _implementation_fingerprint(include_ocr: bool = True) -> str:
     except (ImportError, ModuleNotFoundError):
         parts.append("pypdf=missing")
 
-    if include_ocr:
-        try:
-            import pytesseract  # pyright: ignore[reportMissingImports] — optional extra
-
-            parts.append(f"pytesseract=={getattr(pytesseract, '__version__', '?')}")
-        except (ImportError, ModuleNotFoundError):
-            parts.append("pytesseract=missing")
-        # The wrapper version pins the Python API, but OCR output also depends
-        # on the tesseract binary (``tesseract --version``, best-effort so a
-        # slow/hung binary can never break extraction), the Rapid stack's
-        # model/runtime packages, and directly used image preprocessing
-        # (OpenCV, NumPy, Pillow).
-        parts.append(f"tesseract-bin=={tesseract_binary_version()}")
-
-        for name in ("rapidocr", "onnxruntime", "cv2", "numpy", "PIL"):
+    if ocr_engine is not None:
+        if ocr_engine == "tesseract":
+            # The wrapper version pins the Python API, but OCR output also
+            # depends on the tesseract binary (``tesseract --version``,
+            # best-effort so a slow/hung binary can never break extraction).
+            parts.append(f"tesseract-bin=={tesseract_binary_version()}")
+        # Both engines also read rendered pages through directly used image
+        # preprocessing (OpenCV, NumPy, Pillow) and their own runtime stack.
+        for name in (*_OCR_ENGINE_MODULES[ocr_engine], *_OCR_SHARED_MODULES):
             try:
                 module = importlib.import_module(name)
                 parts.append(f"{name}=={getattr(module, '__version__', '?')}")
@@ -135,8 +171,8 @@ def _implementation_fingerprint(include_ocr: bool = True) -> str:
                 parts.append(f"{name}=missing")
 
     digest = hashlib.blake2b("|".join(parts).encode(), digest_size=16).hexdigest()
-    if not include_ocr:
-        _FINGERPRINT_MEMO[include_ocr] = digest
+    if ocr_engine is None:
+        _EMBEDDED_FINGERPRINT_MEMO = digest
     return digest
 
 
@@ -171,6 +207,10 @@ def compute_cache_key(
         failed cloud-placeholder hydration, or a vanished file). PDF parsers
         may still extract such a file, so a None key means the request must
         neither read nor write the cache; no substitute identity is used.
+
+    Raises:
+        ValueError: If an OCR request (``ocr_fallback`` or ``force_ocr``)
+            names an unsupported ``ocr_engine``.
     """
     if options is None:
         options = ExtractionOptions(
@@ -206,7 +246,7 @@ def compute_cache_key(
         if k not in _UNKEYED_OPTIONS
     ]
     impl_fingerprint = _implementation_fingerprint(
-        include_ocr=bool(options.ocr_fallback or options.force_ocr)
+        options.ocr_engine if (options.ocr_fallback or options.force_ocr) else None
     )
     option_parts = [
         content_digest,
@@ -367,34 +407,17 @@ class ResultCache:
         try:
             entry_path = self._entry_path(key)
             meta_path = self._meta_path(key)
-            cache_dir = self.cache_dir
-            assert cache_dir is not None  # noqa: S101 unreachable after _enabled() + _ensure_dir() guard
-            # Unique same-directory temporary file; closed before replacement.
-            fd, tmp_name = tempfile.mkstemp(
-                suffix=".tmp",
-                prefix=f"{key}_",
-                dir=str(cache_dir),
+            payload = markdown.encode("utf-8")
+            header = b"pypdftomd-cache-v1:" + hashlib.sha256(payload).hexdigest().encode(
+                "ascii"
             )
-            try:
-                payload = markdown.encode("utf-8")
-                header = b"pypdftomd-cache-v1:" + hashlib.sha256(
-                    payload
-                ).hexdigest().encode("ascii")
-                with os.fdopen(fd, "wb") as f:
-                    f.write(header + b"\n" + payload)
-                os.replace(tmp_name, entry_path)
-            except OSError:
-                # If replace failed, clean up the temp file if it remains.
-                try:
-                    os.unlink(tmp_name)
-                except OSError:
-                    pass
-                return
+            _atomic_write(entry_path, key, header + b"\n" + payload)
             # Write metadata sidecar for pruning timestamps.
             try:
-                meta_path.write_text(
-                    json.dumps({"ts": os.path.getmtime(entry_path)}),
-                    encoding="utf-8",
+                _atomic_write(
+                    meta_path,
+                    key,
+                    json.dumps({"ts": os.path.getmtime(entry_path)}).encode("utf-8"),
                 )
             except OSError:
                 pass

@@ -26,6 +26,7 @@ from pypdftomd.metadata import (
     require_unlocked_pdf,
 )
 from pypdftomd.quality import is_text_corrupted
+from pypdftomd.rendering import RasterLimitError, render_page_pixmap
 from pypdftomd.stderr_warnings import emit_warning
 from pypdftomd.table_format import source_qualified_name
 from pypdftomd.tesseract import (
@@ -43,6 +44,9 @@ from pypdftomd.types import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    import pymupdf
+    from PIL import Image
+
 logger = logging.getLogger(__name__)
 
 
@@ -57,37 +61,12 @@ PSM_RETRY_CONFIGS = (
 
 
 def _render_page_for_ocr(
-    page: Any,
-    matrix: Any = None,
-    *,
-    ocr_dpi: int = OCR_DPI,
-    colorspace: Any = None,
-) -> tuple[Any, Any]:
+    page: pymupdf.Page, ocr_dpi: int
+) -> tuple[pymupdf.Pixmap, Image.Image]:
     """Render a PDF page to a Pixmap and convert it to a grayscale PIL Image."""
     from PIL import Image
 
-    if matrix is None:
-        try:
-            import pymupdf as fitz
-        except ModuleNotFoundError:
-            import fitz
-        matrix = fitz.Matrix(ocr_dpi / 72, ocr_dpi / 72)
-
-    pixmap_kwargs: dict[str, Any] = {"matrix": matrix, "alpha": False}
-    if colorspace is not None:
-        pixmap_kwargs["colorspace"] = colorspace
-    else:
-        try:
-            import pymupdf as _fitz
-
-            if isinstance(matrix, _fitz.Matrix):
-                gray = getattr(_fitz, "csGRAY", None)
-                if gray is not None:
-                    pixmap_kwargs["colorspace"] = gray
-        except Exception:
-            pass
-
-    pix = page.get_pixmap(**pixmap_kwargs)
+    pix = render_page_pixmap(page, dpi=ocr_dpi, grayscale=True)
     try:
         mode = "L" if getattr(pix, "n", 3) == 1 else "RGB"
         raw_image = Image.frombytes(mode, (pix.width, pix.height), pix.samples)
@@ -103,7 +82,7 @@ def _render_page_for_ocr(
 
 
 def _page_render_failure_types(fitz: Any) -> tuple[type[Exception], ...]:
-    """Return MuPDF errors meaning the document cannot supply a page for OCR.
+    """Return errors meaning the document cannot supply a page for OCR.
 
     Damaged or unsupported page data, decoder failures, resource limits, and OS
     read failures degrade only that page. MuPDF argument errors (caller bugs)
@@ -111,6 +90,7 @@ def _page_render_failure_types(fitz: Any) -> tuple[type[Exception], ...]:
     """
     mupdf = fitz.mupdf
     return (
+        RasterLimitError,
         mupdf.FzErrorFormat,
         mupdf.FzErrorSyntax,
         mupdf.FzErrorUnsupported,
@@ -419,7 +399,6 @@ def _extract_ocr_pages(
         return text_out, 0.0, (len(text_out.split()) if text_out else 0), False
 
     pages: list[PageResult] = []
-    matrix = fitz.Matrix(ocr_dpi / 72, ocr_dpi / 72)
     fallback_dir = images_output or (output_file.parent if output_file else None)
 
     render_failures = _page_render_failure_types(fitz)
@@ -427,7 +406,7 @@ def _extract_ocr_pages(
         for page_number in page_numbers:
             try:
                 page = doc[page_number - 1]
-                pix, image = _render_page_for_ocr(page, matrix=matrix)
+                pix, image = _render_page_for_ocr(page, ocr_dpi)
             except render_failures as exc:
                 pages.append(_unrenderable_page_result(page_number, exc))
                 continue
@@ -507,7 +486,7 @@ def extract_rapid_pages(
     output_file: Path | None = None,
     ocr_dpi: int = OCR_DPI,
 ) -> list[tuple[int, str]]:
-    """OCR pages with detection-first PP-OCRv6 (RapidOCR + OpenCV grayscale).
+    """OCR pages with detection-first PP-OCRv6 (RapidOCR).
 
     A page MuPDF cannot load or render gets the ``ocr_page_render_failed``
     marker instead of raising, so the remaining pages are still recognized.
@@ -528,6 +507,17 @@ def extract_rapid_pages(
             pdf_path, page_numbers, images_output, output_file, ocr_dpi
         )
         return [(number, text) for number, text in results]
+
+
+def _rapid_result_values(result: Any, field: str) -> list[Any]:
+    """Read one RapidOCR result field as a list without truth-value checks.
+
+    The locked RapidOCR (3.9.2) exposes ``txts`` and ``scores`` as tuples or
+    ``None``; a truth test would raise on ndarray containers, so the field is
+    compared to ``None`` by identity and read by iteration.
+    """
+    values = getattr(result, field, None)
+    return list(values) if values is not None else []
 
 
 def _extract_rapid_pages(
@@ -569,7 +559,6 @@ def _extract_rapid_pages(
             f"({exc}); check the model download/cache and onnxruntime setup."
         ) from exc
     pages: list[PageResult] = []
-    matrix = fitz.Matrix(ocr_dpi / 72, ocr_dpi / 72)
     fallback_dir = images_output or (output_file.parent if output_file else None)
     pdf_path = Path(pdf_path)
 
@@ -578,7 +567,7 @@ def _extract_rapid_pages(
         for page_number in page_numbers:
             try:
                 page = doc[page_number - 1]
-                pix, _image = _render_page_for_ocr(page, matrix=matrix)
+                pix = render_page_pixmap(page, dpi=ocr_dpi, grayscale=True)
             except render_failures as exc:
                 pages.append(_unrenderable_page_result(page_number, exc))
                 continue
@@ -586,13 +575,15 @@ def _extract_rapid_pages(
                 samples = np.frombuffer(pix.samples, dtype=np.uint8)
                 channels = getattr(pix, "n", 3)
                 if channels == 1:
-                    gray = samples.reshape((pix.height, pix.width))
+                    image = samples.reshape((pix.height, pix.width))
                 else:
-                    bgr = samples.reshape((pix.height, pix.width, channels))[:, :, :3]
-                    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                    # PyMuPDF orders pixmap samples RGB, while RapidOCR reads
+                    # 3-channel ndarray input as BGR, so deliver BGR samples.
+                    rgb = samples.reshape((pix.height, pix.width, channels))[:, :, :3]
+                    image = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
                 ocr_failed = False
                 try:
-                    out = engine(gray)
+                    out = engine(image)
                 except Exception as exc:
                     ocr_failed = True
                     emit_warning(
@@ -600,10 +591,8 @@ def _extract_rapid_pages(
                         f"Warning: Rapid OCR failed on page {page_number}: {exc}",
                     )
                     out = None
-                txts = list(getattr(out, "txts", None) or []) if out is not None else []
-                scores = (
-                    list(getattr(out, "scores", None) or []) if out is not None else []
-                )
+                txts = _rapid_result_values(out, "txts")
+                scores = _rapid_result_values(out, "scores")
                 ocr_text = "\n".join(t for t in txts if t and t.strip())
                 mean_conf = (
                     sum(float(s) for s in scores) / len(scores) * 100.0

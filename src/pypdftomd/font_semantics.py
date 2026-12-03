@@ -50,7 +50,7 @@ import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
-from pdfminer.glyphlist import glyphname2unicode
+from pypdftomd.glyph_list import glyphname2unicode
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
