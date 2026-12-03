@@ -14,10 +14,10 @@ uses the AGPL option and retains its AGPL-3.0-or-later project scope.
 
 The Python implementations below translate and modify selected upstream
 mechanisms for this project's PyMuPDF geometry, region and text models. Except
-for the one data table identified under pdf-inspector, they are adaptations
-rather than unmodified copies of the upstream code. Module names refer to files
-under `src/pypdftomd/`. Each liteparse-derived module also carries a file header
-stating that it was modified.
+for the two unmodified data tables identified under pdf-inspector and Adobe,
+they are adaptations rather than unmodified copies of the upstream code. Module
+names refer to files under `src/pypdftomd/`. The audited PDFtoMD port
+carries an Apache-2.0 modified-file header in each liteparse-derived module.
 
 ### liteparse: Apache-2.0
 
@@ -75,6 +75,17 @@ normalization, models or weights.
 Copyright The Docling Contributors. The full upstream MIT notice is reproduced
 below.
 
+### Adobe Glyph List data: BSD-3-Clause
+
+Source: [adobe-type-tools/agl-aglfn](https://github.com/adobe-type-tools/agl-aglfn),
+Adobe Glyph List
+([glyphlist.txt](https://github.com/adobe-type-tools/agl-aglfn/blob/master/glyphlist.txt)),
+table version 2.0, 2002-09-20.
+
+| Project modules | Included upstream data |
+| --- | --- |
+| `glyph_list.py` | The complete AGL glyph-name-to-Unicode table (4,281 entries), an unmodified-data conversion to a Python dictionary. Generated mechanically from the identical `pdfminer.glyphlist.glyphname2unicode` table of `pdfminer.six==20251230` and cross-checked entry-for-entry against Adobe's published file; `tests/test_glyph_list.py` freezes the parity. |
+
 ### Algorithm references
 
 These are local implementations informed by a reference; no upstream code is
@@ -99,12 +110,15 @@ These are the direct requirements of `pypdftomd`:
 | Package | License | Project |
 | --- | --- | --- |
 | PyMuPDF 2.2 | AGPL-3.0 or Artifex Commercial License (dual) | https://github.com/pymupdf/pymupdf |
-| pdfminer.six 20251230 | MIT | https://github.com/pdfminer/pdfminer.six |
 | Pillow 13.0.0 | MIT-CMU | https://github.com/python-pillow/Pillow |
 | pypdf 6.21.4 | BSD-3-Clause | https://github.com/py-pdf/pypdf |
 
-Installing them also installs these transitive packages (versions as resolved on
-2026-11-29 for Windows, Python 3.12):
+The PDFtoMD public-port audit recorded these transitive dependencies in a fresh
+Windows Python 3.12 environment on 2026-11-29. Versions reflect that installation.
+`pdfminer.six` and its transitive charset-normalizer, cryptography, cffi and
+pycparser left the runtime dependency set on 2026-12-02 with the vendored Adobe
+Glyph List; their rows are removed from this table with them. This repository's
+development environment uses `uv.lock`.
 
 | Package | Required by | License (from installed metadata) |
 | --- | --- | --- |
@@ -118,10 +132,6 @@ Installing them also installs these transitive packages (versions as resolved on
 | protobuf 7.36.2 | onnxruntime | BSD-3-Clause |
 | flatbuffers 25.12.19 | onnxruntime | Apache-2.0 |
 | packaging 26.4 | onnxruntime | Apache-2.0 OR BSD-2-Clause |
-| charset-normalizer 3.5.3 | pdfminer.six | MIT |
-| cryptography 50.0.2 | pdfminer.six | Apache-2.0 OR BSD-3-Clause |
-| cffi 2.1.1 | cryptography | MIT-0 |
-| pycparser 3.12 | cffi | BSD-3-Clause |
 
 PyMuPDF 2.2 also ships its layout code and ONNX model files inside the
 `pymupdf` package, under the package's license. These licenses permit use with
@@ -136,19 +146,40 @@ check them again before distributing an environment that contains them.
 | Tesseract OCR binary (external, required by pytesseract) | Apache-2.0 | https://github.com/tesseract-ocr/tesseract |
 | rapidocr (`ocr-rapid`) | Apache-2.0 | https://github.com/RapidAI/RapidOCR |
 | onnxruntime (`ocr-rapid`; also a PyMuPDF requirement) | MIT | https://onnxruntime.ai |
-| opencv-python-headless (`ocr-rapid`) | MIT (wrapper); OpenCV is Apache-2.0 | https://github.com/opencv/opencv-python |
+| opencv-python (`ocr-rapid`) | MIT (wrapper); OpenCV is Apache-2.0 | https://github.com/opencv/opencv-python |
 
-The opencv-python-headless wheels bundle further third-party components; their licenses are
+The opencv-python wheels bundle further third-party components; their licenses are
 listed in the project's
 [LICENSE-3RD-PARTY.txt](https://github.com/opencv/opencv-python/blob/master/LICENSE-3RD-PARTY.txt).
 
 License sources: installed package metadata (`importlib.metadata`) for the
 required runtime packages and their transitive packages, checked on 2026-11-29;
 pytesseract was checked against installed metadata on 2026-11-19. The
-uninstalled rapidocr and opencv-python-headless entries retain the 2026-11-05 upstream
+uninstalled rapidocr and opencv-python entries retain the 2026-11-05 upstream
 check; verify their resolved versions before distributing an environment
 containing them. These rows do not inventory model weights or every library
 bundled by optional wheels.
+
+## Development dependencies and repository material
+
+The `dev` and `bench` extras are optional development and benchmarking
+dependencies, installed separately; their implementation code is not bundled
+in the installed project wheel. Their requirement declarations may appear in
+distribution metadata.
+
+- `tests/font_sources/amsfonts/` contains AMSFonts Type 1 and AFM fixtures,
+  Copyright (c) 1997, 2009, American Mathematical Society. These retain their
+  SIL Open Font License 1.1 and Reserved Font Names in
+  [tests/font_sources/amsfonts/OFL.txt](tests/font_sources/amsfonts/OFL.txt).
+  They are test data, outside the installed package. Any source archive or
+  public test port containing these fixtures must also retain that complete
+  OFL file; a code-only port that excludes the fixtures does not include them.
+- `docs/reference/adobe-glyph-list.md` is a project-written summary of Adobe
+  Glyph List resources and copies no glyph table. Upstream data is available
+  from [adobe-type-tools/agl-aglfn](https://github.com/adobe-type-tools/agl-aglfn)
+  under BSD-3-Clause. Runtime glyph data ships in the package as `glyph_list.py`
+  (see "Adobe Glyph List data" above); `pdfminer.six==20251230` stays a `dev`
+  extra, used only as the parity reference for `tests/test_glyph_list.py`.
 
 ## Retained upstream license texts
 
@@ -414,4 +445,45 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+```
+
+### Adobe Glyph List: BSD-3-Clause notice
+
+Source: [LICENSE.md](https://github.com/adobe-type-tools/agl-aglfn/blob/master/LICENSE.md)
+and the notice header of
+[glyphlist.txt](https://github.com/adobe-type-tools/agl-aglfn/blob/master/glyphlist.txt).
+
+```text
+Copyright 2002-2019 Adobe (http://www.adobe.com/).
+
+Redistribution and use in source and binary forms, with or
+without modification, are permitted provided that the
+following conditions are met:
+
+Redistributions of source code must retain the above
+copyright notice, this list of conditions and the following
+disclaimer.
+
+Redistributions in binary form must reproduce the above
+copyright notice, this list of conditions and the following
+disclaimer in the documentation and/or other materials
+provided with the distribution.
+
+Neither the name of Adobe nor the names of its contributors
+may be used to endorse or promote products derived from this
+software without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND
+CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES,
+INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR
+CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT
+NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR
+OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```

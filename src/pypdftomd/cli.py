@@ -55,6 +55,12 @@ if TYPE_CHECKING:
     from typing import TextIO
 
 
+def _print_stderr(message: object) -> None:
+    """Write a diagnostic only when stderr is available."""
+    if sys.stderr is not None:
+        print(message, file=sys.stderr)
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse and return command-line arguments for the PDF extraction CLI.
 
@@ -378,15 +384,14 @@ def _run_check_ocr(args: argparse.Namespace) -> int:
         if active
     ]
     if conflicts:
-        print(
+        _print_stderr(
             f"Error: --check-ocr cannot be combined with: {', '.join(conflicts)}",
-            file=sys.stderr,
         )
         return 1
     try:
         report, available = _check_ocr_report(args.ocr_engine)
     except Exception as exc:
-        print(f"Error checking OCR backends: {exc}", file=sys.stderr)
+        _print_stderr(f"Error checking OCR backends: {exc}")
         return 1
     print(json.dumps(report, indent=2, ensure_ascii=False))
     return 0 if available else 1
@@ -424,7 +429,7 @@ def _run(argv: list[str]) -> int:
             return 0
         if isinstance(code, int):
             return code
-        print(code, file=sys.stderr)
+        _print_stderr(code)
         return 1
     if args.check_ocr:
         return _run_check_ocr(args)
@@ -441,7 +446,7 @@ def _run(argv: list[str]) -> int:
         if args.workers is not None:
             require_positive_int(args.workers, "--workers")
     except ValueError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _print_stderr(f"Error: {exc}")
         return 1
 
     active_mode_families: list[str] = []
@@ -461,9 +466,8 @@ def _run(argv: list[str]) -> int:
         active_mode_families.append("--json")
     if len(active_mode_families) > 1:
         joined = ", ".join(active_mode_families)
-        print(
+        _print_stderr(
             f"Error: conflicting modes cannot be combined: {joined}",
-            file=sys.stderr,
         )
         return 1
 
@@ -495,7 +499,7 @@ def _run(argv: list[str]) -> int:
             )
             outputs = [explicit_output] * len(sources)
     except (OSError, RuntimeError, ValueError) as exc:
-        print(f"Error: {exc}", file=sys.stderr)
+        _print_stderr(f"Error: {exc}")
         return 1
 
     if not multiple:
@@ -597,10 +601,9 @@ def _run_batch(
         )
         print(json.dumps(payload, indent=2, ensure_ascii=False))
     if not args.quiet:
-        print(
+        _print_stderr(
             f"Batch: {len(sources) - failed} succeeded, {failed} failed"
             f" ({warned} with warning exit status).",
-            file=sys.stderr,
         )
     return 1 if failed else 3 if warned else 0
 
@@ -771,11 +774,10 @@ def _run_document(
             result = get_pdf_metadata(pdf_path, pages=selected, on_page=on_page)
             assessment = result["extraction_assessment"]
             if assessment is None:
-                print(
+                _print_stderr(
                     f"{error_prefix}: PDF is password-protected: {pdf_path}. Routing needs the "
                     "decrypted file; decrypt it first (--metadata reports "
                     "is_encrypted and needs_password).",
-                    file=sys.stderr,
                 )
                 return 1
             assessed_pages = (
@@ -823,7 +825,7 @@ def _run_document(
         message = str(exc)
         if not message.strip():
             message = type(exc).__name__
-        print(f"{error_prefix}{source}: {message}", file=sys.stderr)
+        _print_stderr(f"{error_prefix}{source}: {message}")
         return 1
 
 
@@ -918,7 +920,7 @@ def _extract_and_write(
                 tables,
                 tables_output,
                 pdf_path,
-                quiet=args.quiet,
+                quiet=args.quiet or status_stream is None,
                 status_stream=status_stream,
             )
         else:
@@ -930,28 +932,25 @@ def _extract_and_write(
         pages_with_warnings, warning_counts = parse_extraction_summary(summary_line)
         failed_pages = failed_page_numbers(text)
         if pages_with_warnings:
-            print(
+            _print_stderr(
                 summary_line.removeprefix("<!-- ").removesuffix(" -->"),
-                file=sys.stderr,
             )
         if failed_pages:
-            print(f"failed_pages={failed_pages}", file=sys.stderr)
+            _print_stderr(f"failed_pages={failed_pages}")
 
         if has_marker_line(text, LOW_CONFIDENCE_MARKER_PREFIX) or has_marker_line(
             text, EMPTY_OCR_MARKER
         ):
-            print(
+            _print_stderr(
                 "Warning: Low confidence or empty OCR result detected on one or more pages. "
                 "Visually verify rendered fallback images before relying on numeric/tabular data.",
-                file=sys.stderr,
             )
 
         if has_marker_line(text, "<!-- extraction-warning:"):
-            print(
+            _print_stderr(
                 "Warning: Extraction warnings detected on one or more pages. "
                 "Visually verify rendered page images (--render-pages) before relying on extracted text or equations. "
                 "Rendering requires a vision-capable reader: text-only agents should treat this content as unverified and escalate.",
-                file=sys.stderr,
             )
 
         if not args.include_summary:
@@ -959,9 +958,8 @@ def _extract_and_write(
 
         sheet_paths: list[Path] = []
         if args.contact_sheet and not images_output:
-            print(
+            _print_stderr(
                 "Warning: --contact-sheet requires --images-output; skipping contact sheet.",
-                file=sys.stderr,
             )
         if args.contact_sheet and images_output:
             sheet_paths = write_contact_sheets(
@@ -1004,7 +1002,12 @@ def _extract_and_write(
         elif not _images_only(args, output_file):
             print(text, end="")
 
-        if args.contact_sheet and images_output and not args.quiet:
+        if (
+            args.contact_sheet
+            and images_output
+            and not args.quiet
+            and status_stream is not None
+        ):
             if sheet_paths:
                 for sheet_path in sheet_paths:
                     print(f"Wrote {sheet_path}", file=status_stream)

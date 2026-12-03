@@ -158,28 +158,56 @@ def has_unmapped_glyph_warning(text: str) -> bool:
     )
 
 
-# Machine-readable extraction verdict (agent-friendliness): stable marker
-# substring → warning-type-key mapping. Keys mirror the warning detectors
-# and stable marker prefixes. warning_counts counts PAGES carrying each
-# key (not marker occurrences), so agents can branch on presence without
-# parsing prose.
-_WARNING_TYPE_MARKERS: tuple[tuple[str, str], ...] = (
-    ("type3", TYPE3_FONT_WARNING),
-    ("unmapped_glyphs", "block(s) with unmapped glyphs"),
-    ("ocr_timeout", "extraction-warning: OCR timed out or failed on page "),
+# Match the stable start of each generated comment. A marker's free text
+# can contain another marker's words, for example in a rendered filename.
+_WARNING_TYPE_MARKERS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "type3",
+        re.compile(r"<!-- extraction-warning: Type3 font lacks ToUnicode mapping\b"),
+    ),
+    (
+        "unmapped_glyphs",
+        re.compile(
+            r"<!-- extraction-warning: page contains [0-9]+ block\(s\) with unmapped glyphs\b"
+        ),
+    ),
+    (
+        "ocr_timeout",
+        re.compile(
+            r"<!-- extraction-warning: OCR timed out or failed on page [0-9]+\b"
+        ),
+    ),
     (
         "ocr_page_render_failed",
-        "extraction-warning: OCR could not load or render page ",
+        re.compile(
+            r"<!-- extraction-warning: OCR could not load or render page [0-9]+\b"
+        ),
     ),
-    ("ocr_backend_unavailable", "extraction-warning: OCR backend"),
-    ("low_confidence", LOW_CONFIDENCE_MARKER_PREFIX),
-    ("empty_ocr", EMPTY_OCR_MARKER),
-    ("chart_grid_table", CHART_GRID_TABLE_WARNING),
+    (
+        "ocr_backend_unavailable",
+        re.compile(r"<!-- extraction-warning: OCR backend '[^']+' unavailable\b"),
+    ),
+    (
+        "low_confidence",
+        re.compile(re.escape(LOW_CONFIDENCE_MARKER_PREFIX) + r" \(-?[0-9]+%\)"),
+    ),
+    ("empty_ocr", re.compile(r"<!-- extraction: local-ocr — empty OCR result\b")),
+    (
+        "chart_grid_table",
+        re.compile(
+            r"<!-- extraction-warning: table reconstructed from chart-grid region\b"
+        ),
+    ),
     (
         "embedded_extraction_failed",
-        "extraction-warning: embedded text extraction failed on page ",
+        re.compile(
+            r"<!-- extraction-warning: embedded text extraction failed on page [0-9]+\b"
+        ),
     ),
-    ("table_detection_failed", "extraction-warning: table detection failed on page "),
+    (
+        "table_detection_failed",
+        re.compile(r"<!-- extraction-warning: table detection failed on page [0-9]+\b"),
+    ),
 )
 
 
@@ -188,12 +216,9 @@ def summarize_page_warnings(
 ) -> tuple[list[int], dict[str, int]]:
     """Map per-page extraction markers to warned pages and per-type counts.
 
-    A marker counts only when its prefix appears inside a complete
-    ``<!-- ... -->`` comment that starts its own line, never as a loose
-    substring of body prose. Page text that spells such a line is escaped
-    when the page is assembled, so only generated markers start one. This
-    keeps a page that merely quotes warning text (for example a
-    document discussing extraction warnings) from inflating the summary.
+    A marker counts only when its prefix starts a complete
+    ``<!-- ... -->`` comment that starts its own line. Page assembly escapes
+    source text that spells such a line so quotes do not inflate the summary.
 
     Args:
         pages: List of (page_number, page_text) tuples for the extraction.
@@ -201,7 +226,7 @@ def summarize_page_warnings(
     Returns:
         Tuple of (pages_with_warnings, warning_counts): the sorted
         1-indexed pages whose text carries at least one marker from
-        ``_WARNING_TYPE_MARKERS`` inside a complete comment, and a mapping
+            ``_WARNING_TYPE_MARKERS`` at the start of a complete comment, and a mapping
         of warning-type key to the number of pages carrying it.
     """
     warned: list[int] = []
@@ -212,7 +237,7 @@ def summarize_page_warnings(
             {
                 key
                 for key, marker in _WARNING_TYPE_MARKERS
-                if any(marker in comment for comment in comments)
+                if any(marker.match(comment) for comment in comments)
             }
         )
         if hits:

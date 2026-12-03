@@ -41,6 +41,7 @@ from pypdftomd.metadata import (
     format_pages,
     get_pdf_metadata,
     has_extracted_content,
+    require_unlocked_pdf,
     selected_page_numbers,
 )
 from pypdftomd.ocr import (
@@ -283,6 +284,9 @@ def extract_text_from_pdf(
     line 1 is the ``<!-- extraction-summary: ... -->`` comment; it is absent by
     default and the setting does not affect caching.
 
+    When ``options`` is supplied, all other keyword arguments are ignored
+    (API-12 in ``docs/contract.md``).
+
     Raises:
         RuntimeError: If extraction fails, the PDF is encrypted/unhandled, or no text is recoverable.
         ValueError: If ``ocr_dpi`` or ``ocr_timeout`` is not a positive ``int``.
@@ -375,21 +379,15 @@ def _extract_with_tables(
     require_positive_int_dpi(ocr_dpi, "ocr_dpi")
     require_positive_int(ocr_timeout, "ocr_timeout")
 
+    metadata = get_pdf_metadata(pdf_path, assess=False)
+    require_unlocked_pdf(pdf_path, metadata)
+    page_numbers = selected_page_numbers(metadata["page_count"], pages)
+
     cache = (
         get_result_cache()
         if cache_dir in (..., DEFAULT_CACHE_SENTINEL)
         else ResultCache(cache_dir)
     )
-    metadata = get_pdf_metadata(pdf_path, assess=False)
-    locked_message = f"PDF is password-protected: {pdf_path}. Decrypt it first."
-    if metadata["page_count"] is None:
-        raise RuntimeError(locked_message)
-    if metadata["needs_password"] and (force_ocr or options.ocr_fallback):
-        # OCR paths open pages directly; a locked document must fail here, not
-        # as PyMuPDF's ValueError from the OCR page reader.
-        raise RuntimeError(locked_message)
-    page_numbers = selected_page_numbers(metadata["page_count"], pages)
-
     cache_key: str | None = None
     if _is_cacheable(options, cache):
         try:
@@ -456,14 +454,20 @@ def _extract_with_tables(
                 _as_page_result(p, check_corruption=options.ocr_fallback)
                 for p in raw_pages
             ]
-            if any(_is_failed_ocr_page(p.text) for p in extracted_pages):
+            failed_page_ids = [
+                p.page_number for p in extracted_pages if _is_failed_ocr_page(p.text)
+            ]
+            if failed_page_ids:
+                # Recovery re-extracts only the failed pages; the OCR output
+                # and order of the remaining pages stand. A recovered page
+                # keeps its embedded text and carries both warning sides.
                 embedded_pages = {
                     p.page_number: p
                     for p in map(
                         partial(_as_page_result, check_corruption=options.ocr_fallback),
                         read_embedded_pages(
                             pdf_path,
-                            page_numbers,
+                            failed_page_ids,
                             images_output=images_output,
                             output_file=output_file,
                             workers=workers,
@@ -478,7 +482,7 @@ def _extract_with_tables(
                         text=_keep_embedded_text(
                             embedded_pages[p.page_number].text, p.text
                         ),
-                        warnings=p.warnings,
+                        warnings=p.warnings | embedded_pages[p.page_number].warnings,
                         provenance="embedded",
                         _image_references=embedded_pages[
                             p.page_number
