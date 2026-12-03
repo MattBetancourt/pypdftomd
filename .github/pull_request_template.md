@@ -2,36 +2,38 @@
 
 Fixes #<!-- issue number, or n/a -->
 
-<!-- Problem in a few sentences. For a bug, include a synthetic PDF or steps
-to generate one, with expected vs actual output. Never attach credentials,
-sensitive documents, or third-party PDFs. -->
+<!-- Brief problem statement and context. Never attach credentials, sensitive
+documents, or third-party PDFs. -->
 
 ## What changed
 
-<!-- The focused change and why. Call out user-visible CLI, flag, or API changes. -->
+<!-- Focused summary of the change. Call out any user-visible CLI, flag, API,
+or skill behavior changes. -->
 
 ## Scope
 
-- [ ] Runtime: extraction, CLI, API, OCR (`src/pypdftomd`)
-- [ ] Packaging: build, dependencies, CI, release (`pyproject.toml`, workflows)
-- [ ] Docs: `README.md`, `CHANGELOG.md`, `SECURITY.md`, `skills/`, templates
+<!-- External PRs are limited to docs, the agent skill, and packaging/CI;
+runtime changes start in issues (see CONTRIBUTING.md). -->
+
+- [ ] Docs or agent skill (`README.md`, `docs/`, `skills/pypdftomd/`)
+- [ ] Packaging or CI (`pyproject.toml`, workflows, release tooling)
+- [ ] Maintainer port / release (`src/pypdftomd/`)
 
 ## Verification
 
-<!-- State what you ran; CI only smoke-tests the installed wheel. n/a is fine for docs-only. -->
+<!-- State what you ran locally (see .github/workflows/ci.yml for CI checks). -->
 
-- [ ] Commands / manual checks: _paste commands and results_
-- [ ] Bug fix has a reproducer: synthetic PDF or exact command, with expected vs actual
-- [ ] Runtime, CLI, API, or packaging change: installed-wheel smoke (`scripts/smoke_installed.py`; CI also covers Ubuntu, Windows, Python 3.12)
-- [ ] Dependency bump: smoke cited at a commit, and `THIRD_PARTY_NOTICES.md` updated
-- [ ] `CHANGELOG.md` updated under Unreleased, or n/a
+- [ ] Checks run: _paste commands/checks and results_
+- [ ] Packaging / runtime change (if applicable): installed-wheel smoke and CI checks pass
+- [ ] Agent skill change (if applicable): skill validation passes
+- [ ] Dependencies changed (if applicable): `THIRD_PARTY_NOTICES.md` updated
+- [ ] `CHANGELOG.md` updated (under `Unreleased` or the target release section), or n/a
 
 ## Benchmarks
 
-<!-- Only when README scores, peer pins, or methodology prose change. -->
+<!-- Only required if benchmark scores, peer versions, or methodology prose changed. -->
 
-- [ ] Not touched: scores, peer versions, and methodology prose unchanged
-- [ ] Reproducible: benchmark repro-repo commit `commit-sha`, with peer pins, PDF set, and run config stated; before → after and date in the body
-- [ ] Partial/pairwise runs kept out of the ranked table
+- [ ] Unchanged (scores, peer versions, and methodology prose untouched)
+- [ ] Updated: cited a verified benchmark repro commit (with pins, dataset, run config, date, and before -> after) and kept partial/pairwise runs out of the ranked table
 
 > Security: report privately via [SECURITY.md](SECURITY.md), not a public PR.
