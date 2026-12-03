@@ -13,9 +13,8 @@ BSD-3-Clause; the notice below is Adobe's own text, retained verbatim). The
 module was generated mechanically, with no entry hand-transcribed, from the
 identical table shipped as ``pdfminer.glyphlist.glyphname2unicode`` in
 ``pdfminer.six==20251230`` and cross-checked entry-for-entry in both
-directions against Adobe's published file. ``tests/test_glyph_list.py``
-freezes that parity; a table refresh must regenerate from a pinned
-reference and pass it again.
+directions against Adobe's published file; any table refresh must regenerate
+mechanically from a pinned upstream reference.
 
 Copyright 2002-2019 Adobe (http://www.adobe.com/).
 

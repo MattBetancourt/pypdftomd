@@ -15,9 +15,9 @@ uses the AGPL option and retains its AGPL-3.0-or-later project scope.
 The Python implementations below translate and modify selected upstream
 mechanisms for this project's PyMuPDF geometry, region and text models. Except
 for the two unmodified data tables identified under pdf-inspector and Adobe,
-they are adaptations rather than unmodified copies of the upstream code. Module
-names refer to files under `src/pypdftomd/`. The audited PDFtoMD port
-carries an Apache-2.0 modified-file header in each liteparse-derived module.
+they are adaptations rather than unmodified copies of the upstream code. Module names refer to files
+under `src/pypdftomd/`. Each liteparse-derived module also carries a file header
+stating that it was modified.
 
 ### liteparse: Apache-2.0
 
@@ -84,7 +84,7 @@ table version 2.0, 2002-09-20.
 
 | Project modules | Included upstream data |
 | --- | --- |
-| `glyph_list.py` | The complete AGL glyph-name-to-Unicode table (4,281 entries), an unmodified-data conversion to a Python dictionary. Generated mechanically from the identical `pdfminer.glyphlist.glyphname2unicode` table of `pdfminer.six==20251230` and cross-checked entry-for-entry against Adobe's published file; `tests/test_glyph_list.py` freezes the parity. |
+| `glyph_list.py` | The complete AGL glyph-name-to-Unicode table (4,281 entries), an unmodified-data conversion to a Python dictionary generated mechanically from Adobe's published `glyphlist.txt`. |
 
 ### Algorithm references
 
@@ -113,12 +113,8 @@ These are the direct requirements of `pypdftomd`:
 | Pillow 13.0.0 | MIT-CMU | https://github.com/python-pillow/Pillow |
 | pypdf 6.21.4 | BSD-3-Clause | https://github.com/py-pdf/pypdf |
 
-The PDFtoMD public-port audit recorded these transitive dependencies in a fresh
-Windows Python 3.12 environment on 2026-11-29. Versions reflect that installation.
-`pdfminer.six` and its transitive charset-normalizer, cryptography, cffi and
-pycparser left the runtime dependency set on 2026-12-02 with the vendored Adobe
-Glyph List; their rows are removed from this table with them. This repository's
-development environment uses `uv.lock`.
+Installing them also installs these transitive packages (versions as resolved on
+2026-11-29 for Windows, Python 3.12):
 
 | Package | Required by | License (from installed metadata) |
 | --- | --- | --- |
@@ -146,40 +142,19 @@ check them again before distributing an environment that contains them.
 | Tesseract OCR binary (external, required by pytesseract) | Apache-2.0 | https://github.com/tesseract-ocr/tesseract |
 | rapidocr (`ocr-rapid`) | Apache-2.0 | https://github.com/RapidAI/RapidOCR |
 | onnxruntime (`ocr-rapid`; also a PyMuPDF requirement) | MIT | https://onnxruntime.ai |
-| opencv-python (`ocr-rapid`) | MIT (wrapper); OpenCV is Apache-2.0 | https://github.com/opencv/opencv-python |
+| opencv-python-headless (`ocr-rapid`) | MIT (wrapper); OpenCV is Apache-2.0 | https://github.com/opencv/opencv-python |
 
-The opencv-python wheels bundle further third-party components; their licenses are
+The opencv-python-headless wheels bundle further third-party components; their licenses are
 listed in the project's
 [LICENSE-3RD-PARTY.txt](https://github.com/opencv/opencv-python/blob/master/LICENSE-3RD-PARTY.txt).
 
 License sources: installed package metadata (`importlib.metadata`) for the
 required runtime packages and their transitive packages, checked on 2026-11-29;
 pytesseract was checked against installed metadata on 2026-11-19. The
-uninstalled rapidocr and opencv-python entries retain the 2026-11-05 upstream
+uninstalled rapidocr and opencv-python-headless entries retain the 2026-11-05 upstream
 check; verify their resolved versions before distributing an environment
 containing them. These rows do not inventory model weights or every library
 bundled by optional wheels.
-
-## Development dependencies and repository material
-
-The `dev` and `bench` extras are optional development and benchmarking
-dependencies, installed separately; their implementation code is not bundled
-in the installed project wheel. Their requirement declarations may appear in
-distribution metadata.
-
-- `tests/font_sources/amsfonts/` contains AMSFonts Type 1 and AFM fixtures,
-  Copyright (c) 1997, 2009, American Mathematical Society. These retain their
-  SIL Open Font License 1.1 and Reserved Font Names in
-  [tests/font_sources/amsfonts/OFL.txt](tests/font_sources/amsfonts/OFL.txt).
-  They are test data, outside the installed package. Any source archive or
-  public test port containing these fixtures must also retain that complete
-  OFL file; a code-only port that excludes the fixtures does not include them.
-- `docs/reference/adobe-glyph-list.md` is a project-written summary of Adobe
-  Glyph List resources and copies no glyph table. Upstream data is available
-  from [adobe-type-tools/agl-aglfn](https://github.com/adobe-type-tools/agl-aglfn)
-  under BSD-3-Clause. Runtime glyph data ships in the package as `glyph_list.py`
-  (see "Adobe Glyph List data" above); `pdfminer.six==20251230` stays a `dev`
-  extra, used only as the parity reference for `tests/test_glyph_list.py`.
 
 ## Retained upstream license texts
 
