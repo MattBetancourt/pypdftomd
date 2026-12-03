@@ -8,7 +8,7 @@ Local-first Python library and CLI for converting PDFs into layout-aware Markdow
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/license-AGPL--3.0--or--later-475569?style=flat-square)](https://github.com/MattBetancourt/pypdftomd/blob/main/LICENSE)
 [![Packaging CI](https://img.shields.io/github/actions/workflow/status/MattBetancourt/pypdftomd/ci.yml?style=flat-square&label=ci&branch=main)](https://github.com/MattBetancourt/pypdftomd/actions/workflows/ci.yml)
 
-[Quickstart](#quickstart) · [Benchmarks](#benchmarks-and-trade-offs) · [Architecture](#architecture) · [Output](#what-the-output-looks-like) · [Install](#install) · [Agent skill](#coding-agent-skill) · [Usage](#usage) · [Limitations](#limitations) · [Changelog](https://github.com/MattBetancourt/pypdftomd/blob/main/CHANGELOG.md) · [License](#license)
+[Quickstart](#quickstart) · [Benchmarks](#benchmarks-and-trade-offs) · [Architecture](#architecture) · [Output](#what-the-output-looks-like) · [Install](#install) · [Agent skill](#coding-agent-skill) · [Usage](#usage) · [Limitations](#limitations) · [Changelog](https://github.com/MattBetancourt/pypdftomd/blob/main/CHANGELOG.md) · [Contributing](#contributing-and-security) · [License](#license)
 
 ## Overview
 
@@ -40,7 +40,7 @@ markdown = extract_text_from_pdf(Path("report.pdf"))
 
 ## Benchmarks and trade-offs
 
-Full 200-document [OpenDataLoader benchmark](https://github.com/opendataloader-project/opendataloader-bench) quality scores (`200` NID, `42` TEDS, `107` MHS; zero missing predictions; `0` to `1`, higher is better; column leaders in bold). Quality scores only; runtime and memory depend on document layout and worker count.
+Full 200-document [OpenDataLoader benchmark](https://github.com/opendataloader-project/opendataloader-bench) quality scores (`200` NID, `42` TEDS, `107` MHS; zero missing predictions; `0` to `1`, higher is better; column leaders in bold). Measured on `0.4.0` (subsequent `0.4.x` releases are hardening, crash-salvage, and packaging updates). Quality scores only; runtime and memory depend on document layout and worker count.
 
 | Extractor | Models / Runtime | Overall | NID | NID-S | TEDS | TEDS-S | MHS | MHS-S |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -71,8 +71,8 @@ Full 200-document [OpenDataLoader benchmark](https://github.com/opendataloader-p
 | High-throughput text and tables without heading reflow | Fast mode (`--fast`) |
 | Heavy borderless/multi-span tables or degraded scans | Consider neural layout models such as Docling |
 
-- **Where pypdftomd works well:** Leads all full-corpus peers on **Overall (0.902)**, **NID (0.926)**, **NID-S (0.928)**, **MHS (0.850)**, and **MHS-S (0.913)** using CPU geometry alone — ahead of Docling (0.892) without neural layout models, model weight downloads, or a GPU. Preserving native HTTP(S) links as `[label](url)` carries a small measured NID cost because the evaluator counts link syntax as text difference—a trade-off accepted for link fidelity.
-- **Where peers lead:** **Docling 2.155.0** leads on **TEDS (0.925 vs. 0.845)** and **TEDS-S (0.944 vs. 0.861)**, and **OpenDataLoader hybrid 2.5.24** leads on **TEDS-S (0.911 vs. 0.861)**; neural table-structure models outperform rule-based grids on borderless, multi-span, and tight-gutter layouts. Region-level OCR and semantic heading models also outperform whole-page OCR fallback and font-tier heuristics on scanned pages and unstyled headings.
+- **Where pypdftomd works well:** Leads all full-corpus peers on Overall (**0.902** vs. Docling **0.892**), text reading order (`NID`/`NID-S`), and heading grouping (`MHS`/`MHS-S`) using CPU geometry alone — without neural layout models, weight downloads, or a GPU. Preserving native HTTP(S) links as `[label](url)` carries a small measured NID cost because the evaluator counts link syntax as text difference — a trade-off accepted for link fidelity.
+- **Where peers lead:** **Docling 2.155.0** leads on table structure (**TEDS 0.925** vs. **0.845**), and **OpenDataLoader hybrid** also edges ahead on `TEDS-S`; neural table models outperform rule-based grids on borderless, multi-span, and tight-gutter layouts. Region-level OCR and semantic heading models also outperform whole-page OCR fallback and font-tier heuristics on scanned pages and unstyled headings.
 
 Rerun every score above from pinned versions with the [benchmark reproduction repository](https://github.com/MattBetancourt/pypdftomd-bench) (verified at commit [`945b64b`](https://github.com/MattBetancourt/pypdftomd-bench/commit/945b64be450806366b95822d571d1564b4b2d1e3); pinned dependencies and evaluation scripts, without redistributing third-party corpus PDFs).
 
@@ -81,12 +81,12 @@ Rerun every score above from pinned versions with the [benchmark reproduction re
 Each page runs through a region-first pipeline so tables, figures, equations, and prose claim words exclusively before Markdown assembly:
 
 ```text
-Preflight & Page Selection ─▶ Single-Pass Page Geometry ─▶ Region Typing
-  ─▶ Exclusive Word Ownership ─▶ Region Interpretation ─▶ Reading-Order Flow & Emission
-                                                               │
-                                                 (opt-in --ocr-fallback)
-                                                               ▼
-                                                        Local OCR Merge
+Preflight & Page Selection ─▶ Single-Pass Geometry ─▶ Region Typing
+  ─▶ Exclusive Word Ownership ─▶ Region Interpretation
+  ─▶ Reading-Order Flow & Emission
+                    │ (opt-in --ocr-fallback)
+                    ▼
+             Local OCR Merge
 ```
 
 | Element | Mechanism |
@@ -145,29 +145,23 @@ Appendix notes with partial glyph decoding.
 
 ## Install
 
-pypdftomd is published on [PyPI](https://pypi.org/project/pypdftomd/) and [GitHub Releases](https://github.com/MattBetancourt/pypdftomd/releases), and requires Python 3.12 or newer.
+Published on [PyPI](https://pypi.org/project/pypdftomd/) and [GitHub Releases](https://github.com/MattBetancourt/pypdftomd/releases).
 
-Run ephemerally or install the CLI with [uv](https://docs.astral.sh/uv/getting-started/installation/):
+For a persistent global CLI install with [uv](https://docs.astral.sh/uv/getting-started/installation/), or to include an optional local OCR backend:
 
 ```sh
-# Run without installing permanently
-uvx pypdftomd report.pdf
+# Global CLI install
+uv tool install pypdftomd
+
+# Ephemeral run with local Tesseract OCR
 uvx --from 'pypdftomd[ocr-tesseract]' pypdftomd report.pdf --ocr-fallback
 
-# Install the CLI tool globally
-uv tool install pypdftomd
-pypdftomd --help
-```
-
-If `pypdftomd` is not on your PATH after `uv tool install`, run `uv tool update-shell` and restart your shell. To install the Python library or CLI with `pip`:
-
-```sh
-pip install pypdftomd
-
-# Optional local OCR backends
+# Optional local OCR extras via pip
 pip install "pypdftomd[ocr-tesseract]"
 pip install "pypdftomd[ocr-rapid]"
 ```
+
+If `pypdftomd` is not on your `PATH` after `uv tool install`, run `uv tool update-shell` and restart your shell.
 
 <details>
 <summary>GitHub Releases wheel fallback, source checkout, and OCR prerequisites</summary>
@@ -181,21 +175,16 @@ pip install "pypdftomd[ocr-rapid]"
 
 ### Coding agent skill
 
-Install the [pypdftomd skill](https://github.com/MattBetancourt/pypdftomd/blob/main/skills/pypdftomd/SKILL.md) in a coding agent that supports
-the [Agent Skills format](https://agentskills.io/specification):
+Install the [pypdftomd skill](https://github.com/MattBetancourt/pypdftomd/blob/main/skills/pypdftomd/SKILL.md) in any coding agent that supports the [Agent Skills format](https://agentskills.io/specification):
 
 ```sh
 gh skill install MattBetancourt/pypdftomd pypdftomd
 npx skills add MattBetancourt/pypdftomd --skill pypdftomd
 ```
 
-For a manual install, copy the `skills/pypdftomd` folder into your agent's skill
-directory. Use `.agents/skills/` in the project for Codex or `.claude/skills/`
-for Claude Code. Make sure `pypdftomd` (or `uvx pypdftomd`) is runnable in the
-environment the agent uses to run commands.
+For a manual install, copy the `skills/pypdftomd` folder into your agent's skill directory (`.agents/skills/` in the project for Codex, or `.claude/skills/` for Claude Code). Make sure `pypdftomd` (or `uvx pypdftomd`) is runnable in the environment the agent uses to run commands.
 
-Try asking your agent, “Use the pypdftomd skill to convert pages 3–7 of
-`report.pdf` to `report.md`.”
+Try asking your agent: "Use the pypdftomd skill to convert pages 3-7 of `report.pdf` to `report.md`."
 
 ## Usage
 
@@ -220,32 +209,42 @@ pypdftomd --check-ocr --ocr-engine rapid
 pypdftomd report.pdf --images-output ./images --contact-sheet sheet.png --tables-output ./tables -o report.md
 ```
 
+Common flags:
+
 | Flag | Effect |
 |---|---|
 | `-o`, `--output PATH` | Write UTF-8 LF Markdown for one PDF to `PATH` (default: `stdout`); `-o -` explicitly selects stdout. |
-| `-r`, `--recursive` | Include nested PDFs in directory inputs; without it, only direct PDF children are selected. |
 | `--output-dir DIR` | Write a source-qualified Markdown or JSON report per PDF; required for multi-PDF Markdown. Mutually exclusive with `-o`. |
-| `--json` | Emit structured reports with Markdown, page and warning details (including `failed_pages` for pages with embedded extraction, OCR render, or OCR timeout/failure warnings), and artifact paths. Multi-PDF stdout contains a `documents` array. |
-| `-q`, `--quiet` | Suppress incidental status and batch summary lines while retaining primary output and diagnostics. |
-| `--fail-on-warning` | Publish outputs and exit 3 if any extracted document has a page warning; hard errors exit 1. |
-| `-V`, `--version` | Print the version and exit. |
 | `--pages SPEC` | 1-indexed page selection, e.g. `1-3,7` (default: all pages). |
+| `--ocr-fallback` / `--force-ocr` | Opt-in OCR on unreliable/wordless pages, or force whole-page OCR (mutually exclusive). |
+| `--json` | Emit structured reports with Markdown, page/warning details (`failed_pages`), and artifact paths. Multi-PDF stdout contains a `documents` array. |
+| `--analyze` / `--metadata` / `--list-images` | Print JSON routing verdict (`--analyze`), full metadata/font-risk assessment (`--metadata`), or embedded image inventory (`--list-images`) and exit. |
+| `--images-output DIR` | Export embedded rasters (`>=30` units) and dense vector PNGs (pair with `--contact-sheet PATH`); add `-o`, `--output-dir`, `-o -`, or `--json` to also emit a report. |
+| `--tables-output DIR` | Export detected tables as collision-safe CSV files; add `-o`, `--output-dir`, `-o -`, or `--json` to also emit a report. |
+
+<details>
+<summary>Full CLI reference (additional flags and batch behavior)</summary>
+
+| Flag | Effect |
+|---|---|
+| `-r`, `--recursive` | Include nested PDFs in directory inputs; without it, only direct PDF children are selected. |
 | `-w`, `--workers N` | Worker processes (default: auto `min(cpu_count, pages, 8)` capped by RAM at ~500 MiB/worker). |
 | `--fast` | Skip heading-tier clustering and paragraph reflow while keeping reading order, tables, and warnings. |
 | `--plain` | Omit `<!-- Page N -->` comments and `---` page separators. |
-| `--ocr-fallback` / `--force-ocr` | Opt-in OCR on unreliable/wordless pages, or force whole-page OCR (mutually exclusive). |
+| `--include-summary` | Prepend `<!-- extraction-summary: ... -->` as line 1 of the Markdown output. |
+| `--fail-on-warning` | Publish outputs and exit 3 if any extracted document has a page warning; hard errors exit 1. |
+| `-q`, `--quiet` | Suppress incidental status and batch summary lines while retaining primary output and diagnostics. |
+| `-V`, `--version` | Print the version and exit. |
 | `--ocr-engine {tesseract,rapid}` | Select local OCR backend (default: `tesseract`; `--ocr-dpi` defaults to `300`). |
 | `--check-ocr` | With no input paths, report the selected backend's availability as JSON; exit 0 if usable, 1 otherwise. |
 | `--ocr-timeout SECONDS` | Set the positive per-page Tesseract recognition timeout (default: 60 seconds). |
-| `--cache-dir DIR` / `--no-cache` | Override the cache directory or disable caching, even when the environment variable is set. |
 | `--no-heuristics` | Disable heuristic corruption/wordless OCR routing while keeping deterministic font warnings. |
-| `--images-output DIR` | Export embedded rasters (`>=30` units) and dense vector PNGs without emitting Markdown; pair with `--contact-sheet PATH`, or add `-o`, `--output-dir`, `-o -`, or `--json` to also emit a report. |
+| `--cache-dir DIR` / `--no-cache` | Override the cache directory or disable caching, even when the environment variable is set. |
 | `--render-pages DIR` | Render-only mode: write source-qualified full-page PNGs into `DIR` (`--dpi` defaults to `150`), print `Wrote <path>` unless `--quiet`, and exit without emitting Markdown. Conflicts with `--json`, `--metadata`, `--analyze`, `--list-images`, `--tables-output`, and `--check-ocr`; ignores `-o` and `--output-dir`. |
-| `--tables-output DIR` | Export detected tables as collision-safe CSV files; add `-o`, `--output-dir`, `-o -`, or `--json` to also emit a report. |
-| `--include-summary` | Prepend `<!-- extraction-summary: ... -->` as line 1 of the Markdown output. |
-| `--analyze` / `--metadata` / `--list-images` | Print JSON routing verdict (`--analyze`), full metadata/font-risk assessment (`--metadata`), or embedded image inventory (`--list-images`) and exit. `--analyze` and `--list-images` honor `--pages`; `--metadata` inspects the full PDF. |
 
-Supply one or more PDFs or directories. Directory inputs include direct PDF children in sorted order, including `.PDF`; `--recursive` includes nested PDFs. An empty directory selection fails before output is written. In a batch, a failed PDF rolls back the files it created and processing continues for the others. Aggregate JSON retains successful documents even when the batch exits with a failure, so check stderr and the exit status. Multi-PDF metadata, analysis, and image inventory return an ordered array of source/result objects.
+Supply one or more PDFs or directories. Directory inputs include direct PDF children in sorted order, including `.PDF`; `--recursive` includes nested PDFs. An empty directory selection fails before output is written. In a batch, a failed PDF rolls back the files it created and processing continues for the others. Aggregate JSON retains successful documents even when the batch exits with a failure, so check stderr and the exit status. Multi-PDF metadata, analysis, and image inventory return an ordered array of source/result objects. `--analyze` and `--list-images` honor `--pages`; `--metadata` inspects the full PDF.
+
+</details>
 
 Run `pypdftomd --help` (or `python -m pypdftomd --help`) for the full option list.
 
@@ -258,7 +257,9 @@ pypdftomd batch_doc.pdf --analyze
 pypdftomd batch_doc.pdf --metadata
 ```
 
-OCR replaces the page's embedded text, so native table and body structure on that page is lost. When recognition fails or times out, embedded text is retained with a warning. If the backend is unavailable, the output retains embedded text and reports `ocr_backend_unavailable`. A page that cannot be rendered gets `ocr_page_render_failed`; other pages continue. No recoverable text raises an error. When possible, an OCR fallback page image is saved in `--images-output`, or alongside the report written by `-o` or `--output-dir`, for visual inspection.
+- **Whole-page replacement:** OCR replaces the page's embedded text, so native table and body structure on that page is lost.
+- **Graceful failure handling:** Timeouts, recognition failures, or missing backends retain embedded text with an inline warning (`ocr_timeout` or `ocr_backend_unavailable`). Pages that fail to render emit `ocr_page_render_failed` while remaining pages continue; an error is raised only when no text is recoverable.
+- **Visual inspection:** When possible, OCR fallback page images are saved in `--images-output` (or alongside the report written by `-o` / `--output-dir`).
 
 ### Python API
 
@@ -266,9 +267,8 @@ OCR replaces the page's embedded text, so native table and body structure on tha
 from pathlib import Path
 from pypdftomd import ExtractionOptions, extract_text_from_pdf
 
-markdown = extract_text_from_pdf(Path("report.pdf"))
 options = ExtractionOptions(ocr_fallback=True, workers=2, include_summary=True)
-markdown_with_ocr = extract_text_from_pdf(Path("report.pdf"), options=options)
+markdown = extract_text_from_pdf(Path("report.pdf"), options=options)
 ```
 
 Preflight inspection and structured table extraction share the same page analysis and bounding boxes:
@@ -306,7 +306,9 @@ Result caching is opt-in and disabled by default when `PYPDFTOMD_CACHE_DIR` is u
 export PYPDFTOMD_CACHE_DIR=./.cache/pypdftomd
 ```
 
-`--cache-dir` overrides the environment variable; `--no-cache` disables caching. Set the environment variable before the first process-wide cache use. Entries use the `pypdftomd-` prefix, are bounded to 128 entries, and key on document bytes, selected pages, extraction options, and backend versions. Requests that write side-effect files (`images_output` or `output_file`, including CLI `-o PATH`), actually run OCR fallback, or encounter degraded OCR or page/table extraction failures bypass the cache. Explicit `-o -` writes to stdout and remains cacheable. Cache errors and corrupt entries do not fail extraction.
+- **Overrides:** `--cache-dir` overrides `PYPDFTOMD_CACHE_DIR`, and `--no-cache` disables caching; set the environment variable before the first process-wide cache use.
+- **Keys and bounds:** Entries use the `pypdftomd-` prefix, are capped at 128 entries, and key on document bytes, selected pages, extraction options, and backend versions.
+- **Bypass and resilience:** Requests that write side-effect files (`images_output`, `output_file`, or CLI `-o PATH`), execute OCR fallback, or hit degraded OCR/extraction failures bypass the cache (`-o -` writes to stdout and remains cacheable). Cache I/O errors and corrupt entries never fail extraction.
 
 ## Limitations
 
@@ -315,8 +317,16 @@ export PYPDFTOMD_CACHE_DIR=./.cache/pypdftomd
 - **Charts and dense vector drawings:** Charts are not reconstructed into structured data (grids over chart marks emit `chart_grid_table`). Dense vector figures export as rendered PNGs only when `--images-output` is set. For slow, hung, or worker-crashing PDFs, see the [hung/slow PDF troubleshooting guide](https://github.com/MattBetancourt/pypdftomd/blob/main/docs/troubleshooting-hung-pdfs.md).
 - **Non-HTTP(S) links:** Native HTTP(S) link annotations become Markdown links; internal PDF navigation links and other schemes keep readable labels without link targets.
 - **Encrypted PDFs:** Password-protected PDFs must be decrypted before extraction (`--metadata` reports `is_encrypted` and `needs_password`).
-- **Heuristic headings and reading order:** Headings and reading order remain heuristic.
+- **Unstyled headings and irregular layouts:** Heading tiers and multi-column reading order rely on font and geometry heuristics; uniform-font or non-standard layouts may need manual review or a neural layout model.
+
+## Contributing and security
+
+Bug reports, feature requests, and pull requests for documentation, the agent skill, and packaging are welcome — see [CONTRIBUTING.md](https://github.com/MattBetancourt/pypdftomd/blob/main/CONTRIBUTING.md) or open an issue via the [issue tracker](https://github.com/MattBetancourt/pypdftomd/issues/new/choose). Participation is governed by the [Code of Conduct](https://github.com/MattBetancourt/pypdftomd/blob/main/CODE_OF_CONDUCT.md).
+
+Please report suspected security vulnerabilities privately following [SECURITY.md](https://github.com/MattBetancourt/pypdftomd/blob/main/SECURITY.md) rather than opening a public issue.
 
 ## License
 
-`AGPL-3.0-or-later`. See [LICENSE](https://github.com/MattBetancourt/pypdftomd/blob/main/LICENSE) and [THIRD_PARTY_NOTICES.md](https://github.com/MattBetancourt/pypdftomd/blob/main/THIRD_PARTY_NOTICES.md). `PyMuPDF` is used under its GNU AGPL-3.0 license rather than an Artifex commercial license, so `pypdftomd` retains `AGPL-3.0-or-later` copyleft obligations for distribution and network-service use (Section 13). [THIRD_PARTY_NOTICES.md](https://github.com/MattBetancourt/pypdftomd/blob/main/THIRD_PARTY_NOTICES.md) documents adapted upstream mechanisms (`liteparse`, `pdf-inspector`, `Docling`, and the `Adobe Glyph List`) and the licenses of the runtime dependency closure. Both license files are installed in the wheel metadata's `licenses` directory. The agent skill files in [skills/pypdftomd/](https://github.com/MattBetancourt/pypdftomd/blob/main/skills/pypdftomd/SKILL.md) are separately licensed under the [MIT License](https://github.com/MattBetancourt/pypdftomd/blob/main/skills/pypdftomd/LICENSE).
+- **Library & CLI (`AGPL-3.0-or-later`):** See [LICENSE](https://github.com/MattBetancourt/pypdftomd/blob/main/LICENSE). `PyMuPDF` is used under its GNU AGPL-3.0 license rather than an Artifex commercial license, so `pypdftomd` retains `AGPL-3.0-or-later` copyleft obligations for distribution and network-service use (Section 13).
+- **Third-party notices:** [THIRD_PARTY_NOTICES.md](https://github.com/MattBetancourt/pypdftomd/blob/main/THIRD_PARTY_NOTICES.md) documents adapted upstream mechanisms (`liteparse`, `pdf-inspector`, `Docling`, and the `Adobe Glyph List`) and runtime dependency licenses. Both license files are installed in the wheel's `licenses` metadata directory.
+- **Coding agent skill (`MIT`):** The skill files in [skills/pypdftomd/](https://github.com/MattBetancourt/pypdftomd/blob/main/skills/pypdftomd/SKILL.md) are separately licensed under the [MIT License](https://github.com/MattBetancourt/pypdftomd/blob/main/skills/pypdftomd/LICENSE).
