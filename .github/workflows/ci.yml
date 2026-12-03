@@ -8,7 +8,7 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            python-version: ${{ matrix.python-version }}
+            python-version: '3.12'
           - os: ubuntu-latest
             python-version: '3.13'
           - os: windows-latest
@@ -21,7 +21,7 @@ jobs:
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: '0.13.1'
-          python-version: '3.12'
+          python-version: ${{ matrix.python-version }}
       - name: Build sdist and wheel from sdist
         shell: bash
         run: |
@@ -36,7 +36,6 @@ jobs:
           cp scripts/smoke_installed.py "$RUNNER_TEMP/pypdftomd-smoke-check.py"
           cd "$RUNNER_TEMP"
           uv run --no-project --python "$runtime" python pypdftomd-smoke-check.py
-
       - name: Test release-note generation script
         shell: bash
         run: |
