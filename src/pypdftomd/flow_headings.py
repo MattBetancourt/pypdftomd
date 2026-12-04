@@ -14,8 +14,7 @@ Classifies original visual fragments before source-block paragraph collapse.
 Neighbours are preceding/following visual fragments in the same flow leaf,
 stopping at any atomic barrier; they never cross an accepted column cut.
 Document font statistics, tier matching and the shared local veto battery
-stay as the live path defines them. Kept separate from the shared live
-heading functions so public 0.2.8 output stays identical.
+stay as the live path defines them.
 
 The staged renderer consumes tiers plus merged plain text and emits Markdown
 itself, so the fast path can skip classification while keeping every word.
@@ -98,18 +97,15 @@ _TIER_TOLERANCE_PT: Final = 0.5
 _BODY_TIER_RATIO: Final = 0.2
 _MAX_HEADING_LEVEL: Final = 6
 _MERGE_MAX_WORDS: Final = 20
-# pdf-inspector analysis.rs L774-L783: the bold-band lower bound (1.05 x body).
+# Lower bound for bold-band heading sizes relative to body size (1.05x).
 _BOLD_BAND_RATIO: Final = 1.05
-# pdf-inspector preprocess.rs L97-L128: a heading line joins its continuation
-# only while the baseline pitch stays under 1.6x the font size.
+# Maximum baseline pitch (in multiples of font size) for joining a wrapped heading continuation.
 _HEADING_JOIN_GAP_FACTOR: Final = 1.6
-# pdf-inspector analysis.rs L797-L801: four tiers at most, and an unmatched
-# line at 1.5 x body or more takes the level after the last tier.
+# At most four size tiers; an unmatched line at >= 1.5x body takes the level after the last tier.
 _PEER_MAX_TIERS: Final = 4
 _PEER_UNMATCHED_LEVEL_RATIO: Final = 1.5
 _SEQUENCE_DENSITY_CAP: Final = 0.20
-# pdf-inspector layout.rs L2962-L3080 (``group_single_column``) and L2922-L2958
-# (``should_use_y_sorting``): the line baseline window, split rules and sort test.
+# Baseline window, split thresholds, and y-sorting trigger for single-column line grouping.
 _PEER_LINE_TOLERANCE_PT: Final = 3.0
 _PEER_Y_CHANGE_PT: Final = 0.5
 _PEER_SAME_X_PT: Final = 5.0
@@ -120,8 +116,7 @@ _PEER_JUMP_PT: Final = 50.0
 _PEER_CHAOS_RATIO: Final = 0.4
 _PEER_SORT_MIN_ITEMS: Final = 5
 _PEER_SORT_MIN_JUMPS: Final = 3
-# pdf-inspector convert.rs L1150-L1160: the scored fallback skips lines below
-# this share of the body size.
+# Minimum font-size ratio relative to body size for scored fallback heading candidates.
 _PEER_BODY_FLOOR: Final = 0.95
 _STRUCT_OVERUSE_CAP: Final = 0.15
 _MIN_LINES_FOR_DENSITY: Final = 20
@@ -130,7 +125,7 @@ _RUN_IN_MIN_HYPHEN_WORDS: Final = 2
 _RUN_IN_MIN_CHARS: Final = 50
 _HEADING_MAX_TEXT_CHARS: Final = 140
 
-# liteparse ``is_caption_line`` prefixes (headings.rs L153-L171), in order.
+# Caption lead-in prefixes, checked in order.
 _CAPTION_PREFIXES: Final = (
     "Figure",
     "Figures",
@@ -151,7 +146,7 @@ _CAPTION_PREFIXES: Final = (
     "Listing",
 )
 _CAPTION_ROMAN_STARTS: Final = "IVXLC"
-# liteparse ``is_attribution_line`` prefixes (headings.rs L121-L135).
+# Attribution lead-in prefixes.
 _ATTRIBUTION_PREFIXES: Final = (
     "Source:",
     "Sources:",
@@ -168,7 +163,7 @@ _ATTRIBUTION_PREFIXES: Final = (
     "Caption:",
 )
 _BARE_MARKER_RE: Final = re.compile(r"^([•\-\*+]|(?:\d+|[A-Z]|[IVXLCDM]+)[.)]\s*$)")
-# liteparse ``is_section_number_prefix`` lead-ins, in its match order.
+# Section-number lead-in prefixes, checked in match order.
 _SECTION_LEAD_INS: Final = (
     "Sec.",
     "Sec",
@@ -179,13 +174,13 @@ _SECTION_LEAD_INS: Final = (
     "Chap",
     "Part",
 )
-# Live body-tier enumeration start (``headings._SECTION_START_RE``).
+# Body-tier section enumeration start pattern.
 _ENUMERATION_START_RE: Final = re.compile(
     r"^(?:\d+(?:\.\d+)*[.)]?|[A-Z](?:\.\d+)*[.)]?|[IVXLCDM]+[.)]?)"
     r"\s+(?=[A-Z][a-zA-Z])"
 )
 _SENTENCE_CLOSERS: Final = "\"')]»”’"
-# liteparse ``MONO_NAME_HINTS`` (projection.rs L3024-L3033), case-sensitive.
+# Case-sensitive monospace font-name hints.
 _MONOSPACE_NAME_PARTS: Final = (
     "Courier",
     "Mono",
@@ -376,14 +371,12 @@ def _caption_unit(
     *,
     allow_wrap: bool,
 ) -> tuple[CaptionUnit, tuple[tuple[int, ...], ...]]:
-    """Select the complete peer body-bold group, restricted to Diagram leads.
+    """Select a contiguous 2–3 line body-bold ``Diagram `` caption run.
 
-    pdf-inspector ef52f77 convert.rs331-405,518-545: maximal 2-3 line run,
-    <=15 words, positive pitch <= prepared-document paragraph threshold,
-    first-item displacement <=40pt and x-local isolation on both sides.
-    The numbered-lead exception cannot match this exact prefix. Native flow
-    boundaries and row eligibility restrict ``order`` before selection; no
-    backward capture or general heading premerge occurs here.
+    Requires at most 15 words, positive baseline pitch within the document's
+    paragraph threshold, first-item horizontal displacement within 40 pt, and
+    x-local vertical isolation on both sides. Native flow boundaries and row
+    eligibility restrict ``order`` before selection.
     """
     run = [start]
     first = geometry.get(start)
@@ -438,11 +431,7 @@ def _caption_unit(
 
 
 def _is_monospace(font: str, flags: int) -> bool:
-    """Port liteparse ``is_mono_item``: fixed-pitch flag or a mono name hint.
-
-    PyMuPDF's monospaced span flag (8) stands in for the PDF fixed-pitch
-    descriptor flag liteparse reads.
-    """
+    """Return whether a span is monospace by PyMuPDF fixed-pitch flag (8) or font-name hint."""
     if flags & 8:
         return True
     return any(part in font for part in _MONOSPACE_NAME_PARTS)
@@ -501,7 +490,7 @@ def _ascii_prefix(text: str, prefix: str) -> bool:
 
 
 def _is_caption(text: str) -> bool:
-    """Port liteparse ``is_caption_line`` (headings.rs L149-L193).
+    """Return whether text starts with a figure/table/box caption prefix.
 
     The first word (letters and dots) must equal a caption prefix, ASCII
     case-insensitively, and be followed by a digit, ``(`` plus a digit, or
@@ -529,7 +518,7 @@ def _is_caption(text: str) -> bool:
 
 
 def _is_attribution(text: str) -> bool:
-    """Port liteparse ``is_attribution_line`` (headings.rs L119-L143)."""
+    """Return whether text starts with an attribution prefix (e.g. Source, Credit)."""
     stripped = text.lstrip()
     return any(_ascii_prefix(stripped, prefix) for prefix in _ATTRIBUTION_PREFIXES)
 
@@ -668,7 +657,7 @@ def _is_framed_caption_companion(
 
 
 def _is_section_number_prefix(text: str) -> bool:
-    """Port liteparse ``is_section_number_prefix`` (headings.rs L67-L113).
+    """Return whether text opens with a numeric section prefix.
 
     Accepts ``1``, ``1.5``, ``A.2``, ``Sec. 2``, ``§4``; a digit is
     required, so bare letters such as ``A`` or ``II`` are not prefixes.
@@ -775,7 +764,7 @@ def _continues_enumeration_label(head: str, tail: str) -> bool:
 
 
 def _is_run_in(text: str) -> bool:
-    """Port liteparse's bold-heading run-in rejection (headings.rs L408-L440).
+    """Return whether a bold line is a run-in lead-in followed by prose.
 
     Only the segment before the first ``". "`` (else ``": "``) may exempt the
     line as a section number; word counts are taken after the break.
@@ -824,8 +813,8 @@ def _match_tier(size: float, tiers: Sequence[Sequence[float]]) -> int | None:
 def _breaks(current: _Candidate, neighbour: _Candidate | None) -> bool:
     """Whether ``current`` starts a new paragraph below ``neighbour``.
 
-    liteparse ``!continues_paragraph(prev, line)`` (headings.rs L476-L492);
-    a missing neighbour or another flow leaf always breaks.
+    Returns True for a missing neighbour, a different flow leaf, or a
+    paragraph break under :func:`continues_paragraph`.
     """
     if neighbour is None or neighbour.leaf != current.leaf:
         return True
@@ -843,13 +832,13 @@ def _bold_candidate(
     has_sized_tier: bool,
     list_member: bool = False,
 ) -> bool:
-    """Port liteparse ``looks_like_bold_heading`` (headings.rs L365-L493).
+    """Return whether a bold line qualifies as a heading candidate.
 
-    ``open_line`` is liteparse's ``prev_for_gap`` (classify.rs L979-L984):
-    the open paragraph line above, absent after a heading or barrier.
-    The enumeration guard checks ``open_line`` rather than raw ``previous`` so
-    an already-nominated parent heading or caption end does not veto a
-    following subsection heading as a body-size list enumeration.
+    ``open_line`` is the open paragraph line directly above, absent after a
+    heading or barrier. The enumeration guard checks ``open_line`` rather than
+    raw ``previous`` so an already-nominated parent heading or caption end
+    does not veto a following subsection heading as a body-size list
+    enumeration.
     """
     text = candidate.text.strip()
     if candidate.assembled_row and list_member:
@@ -897,18 +886,12 @@ def _bold_candidate(
 def _is_sub_gate_tier_heading(
     candidate: _Candidate, base_size: float, has_sized_tier: bool
 ) -> bool:
-    """Port pdf-inspector's sub-gate tier admission for a bold line.
+    """Return whether a bold line qualifies via a sub-gate bold fallback tier.
 
-    ``detect_header_level`` (analysis.rs L774-L783 at ``ef52f77``) trusts a
-    tier match below the 1.2 x gate, down to 1.05 x body, only for a bold
-    line ("honoring them for non-bold text at the same size would promote
-    captions"). Such tiers exist only through the bold fallback, which runs
-    only when no tier reaches the gate (``if tiers.is_empty()``, analysis.rs
-    L724-L746), so the admission applies only in a document without a sized
-    tier (``has_sized_tier`` false). Such a line is a heading by size
-    evidence, so the enumeration guard, which keeps body-size lists as
-    lists, does not apply. The caller has already established that the line
-    is all bold.
+    A tier match between 1.05x and 1.2x body size is trusted only for bold
+    lines in documents with no sized heading tier (``has_sized_tier`` False),
+    avoiding promotion of regular-weight captions. Because size evidence
+    supports the line, the body-size list enumeration guard does not apply.
     """
     return (
         not has_sized_tier
@@ -923,10 +906,7 @@ def _has_close_enumeration_neighbour(
     previous: _Candidate | None,
     following: _Candidate | None,
 ) -> bool:
-    """Keep consecutive body-size enumerations as lists.
-
-    No peer offers a portable equivalent without its list state machine.
-    """
+    """Keep consecutive body-size enumerations as list items rather than headings."""
     if not _ENUMERATION_START_RE.match(candidate.text.strip()):
         return False
     for neighbour in (previous, following):
@@ -981,13 +961,10 @@ def _continues_open_line(
 def _has_sub_gate_level(
     candidate: _Candidate, base_size: float, has_sized_tier: bool
 ) -> bool:
-    """Whether the sub-gate rule gives this line its tier's level.
+    """Return whether a bold line between 1.05x and 1.2x body takes its tier level.
 
-    ``effective_heading_level`` passes ``line_is_mostly_bold`` to
-    ``detect_header_level``, whose sub-gate branch (analysis.rs L774-L783 at
-    ``ef52f77``) returns the matched tier's level for a bold line at
-    1.05-1.2 x body; the admission conditions are those of
-    ``_is_sub_gate_tier_heading`` on a bold line.
+    Applies the same sub-gate admission conditions as
+    ``_is_sub_gate_tier_heading`` for documents without sized heading tiers.
     """
     return candidate.all_bold and _is_sub_gate_tier_heading(
         candidate, base_size, has_sized_tier
@@ -997,16 +974,12 @@ def _has_sub_gate_level(
 def _peer_level(
     candidate: _Candidate, base_size: float, has_sized_tier: bool
 ) -> int | None:
-    """The 0-based heading level pdf-inspector's size path gives a line, if any.
+    """Return the 0-based size-path heading level for a line, or None.
 
-    ``detect_header_level`` (analysis.rs L774-L802 at ``ef52f77``): a tier
-    match from 1.2 x body gives the tier's level, as does a bold tier match
-    in the sub-gate band (``_has_sub_gate_level``), and an unmatched line at
-    1.5 x body or more gets ``(heading_tiers.len() + 1).min(4)``, the last
-    of the four tiers. That branch is reached by a line no tier matches:
-    once more than four sizes exist, or earlier when a digit-only line, which
-    never defines a tier (analysis.rs L704), is the line at that size. Any
-    other line has no level.
+    Matches a tier at >= 1.2x body (or a bold tier in the 1.05–1.2x sub-gate
+    band). An unmatched line at >= 1.5x body takes the level after the last
+    tier, capped at level 4 (for instance when more than four sizes exist or
+    a digit-only line sits at that size without defining a tier).
     """
     if base_size <= 0:
         return None
@@ -1043,14 +1016,12 @@ def _joins_sized_heading(
     has_sized_tier: bool,
     run: str,
 ) -> bool:
-    """Whether ``tail`` continues the size-promoted heading ``head``.
+    """Return whether ``tail`` continues the size-promoted heading ``head``.
 
-    Ports the same-level branch of pdf-inspector ``merge_heading_lines``
-    (preprocess.rs L78-L90 at ``ef52f77``): ``same_level = prev_level ==
-    Some(curr_level)``, ``y_gap = prev.y - line.y``, ``close_enough = y_gap >
-    0.0 && y_gap < line_font * 2.0`` and ``not_too_long = prev_words +
-    curr_words <= 20``. Its bold-continuation branch needs both lines
-    level-less, so a sized heading never absorbs a line of another level.
+    Joins consecutive lines at the same size-path level when ``tail`` sits
+    below ``head`` by less than 2x the font size and the combined heading
+    stays within 20 words, preventing a sized heading from absorbing another
+    level.
     """
     level = _peer_level(head, base_size, has_sized_tier)
     if level is None or _peer_level(tail, base_size, has_sized_tier) != level:
@@ -1070,31 +1041,17 @@ def _joins_heading_run(
     run: str,
     sized: bool = False,
 ) -> bool:
-    """Whether ``tail`` continues the heading run ``head``.
+    """Return whether ``tail`` continues the heading run ``head``.
 
-    A size-promoted head (one with a size-path level) joins only through
-    the peer's same-level branch of ``merge_heading_lines``
-    (``_joins_sized_heading``) and only when ``sized`` is set: the peer
-    merges wrapped lines before its fragment guard runs, but the size path
-    here rejects a lowercase one- or two-word tail before this merge.
+    Size-promoted heads join only via ``_joins_sized_heading`` (when ``sized``
+    is set) and never absorb structural lines, captions, attributions, or
+    lines after a contents marker.
 
-    Otherwise this ports the bold-continuation branch (preprocess.rs
-    L97-L128): both lines bold and level-less, the tail lowercase-initial,
-    the head without terminal punctuation, a baseline pitch above zero and
-    below 1.6x the font size, and at most 20 words once joined (``run`` is
-    the joined text of the heading run ending at ``head``, which is ``head``
-    alone when only the pair is known). Departures from the peer: both lines
-    must also sit in the bold band, as the peer's whole form promotes the
-    frozen wrapped-bold control and a body-size bold sentence; row-text lines
-    never join, as the row-text model has no peer counterpart and
-    ``_merge_wrapped`` never merges rows; a sub-gate head keeps the lowercase
-    tail condition above, as the frozen wrapped-bold control holds a
-    marker-led tail ``(a) ...`` out of the heading; a sized head never
-    absorbs a tail that the size path rejects for a structural reason
-    (caption, attribution or ``is_structural_line``), nor any line after a
-    contents marker, as those local vetoes and ``toc_suppress_page`` apply
-    before this merge while the peer merges first; and ``_merge_wrapped``
-    must accept the pair, so a joined head never renders without its tail.
+    Level-less bold-band heads join a lowercase-initial bold-band tail when
+    ``head`` has no terminal punctuation, baseline pitch is positive and below
+    1.6x font size, and the joined run stays within 20 words. Row-text lines
+    never join, and ``_merge_wrapped`` must also accept the pair so a joined
+    head never renders without its tail.
     """
     if head.is_row_text or tail.is_row_text:
         return False
@@ -1128,8 +1085,7 @@ def _joins_heading_run(
         return False
     if head.text.rstrip().endswith((".", ":", ";", "!", "?")):
         return False
-    # Baseline pitch (peer ``prev.y - line.y``); the line model keeps no
-    # baseline, so equal-size bottoms stand in for it.
+    # Baseline pitch; the line model keeps no baseline, so equal-size bottoms stand in.
     pitch = tail.bbox[3] - head.bbox[3]
     if not 0 < pitch < _HEADING_JOIN_GAP_FACTOR * head.size:
         return False
@@ -1149,7 +1105,7 @@ def _absorb_continuations(
     ``_bold_candidate`` rejects lowercase lines, so a wrapped bold-band
     heading's tail is never nominated; ``_merge_wrapped`` then joins it
     because it carries the head's tier. The size path likewise rejects a
-    lowercase tail of two words or fewer (``is_heading_fragment``), so size-promoted
+    lowercase tail of two words or fewer, so size-promoted
     heads and tails join here too. The run is tracked as
     ``_merge_wrapped`` tracks it: it restarts wherever that merge would not
     join two adjacent same-tier entries.
@@ -1194,9 +1150,8 @@ def _assembled_row_eligible(
 ) -> bool:
     """Admit complete source runs forming one owned visual row.
 
-    Translate projection.rs L4828-L4905 without changing the single-source
-    predicate also used by text_flow to select structural routing. The
-    existing one-cell and provenance barriers remain stricter local guards.
+    Preserves the single-source structural routing predicate alongside the
+    stricter one-cell and provenance barriers.
     """
     if len({word.line_id for word in words}) <= 1:
         return False
@@ -1248,7 +1203,7 @@ def _assembled_row_eligible(
 
 
 def _has_list_marker(text: str) -> bool:
-    """Port liteparse lists.rs L24-L74: bullets and strict decimal markers."""
+    """Return whether text starts with a bullet or strict decimal list marker."""
     text = text.lstrip()
     return bool(_DECIMAL_LIST_RE.match(text)) or (
         len(text) > 1 and text[0] in _LIST_BULLETS and text[1].isspace()
@@ -1256,7 +1211,7 @@ def _has_list_marker(text: str) -> bool:
 
 
 def _roman_value(text: str) -> int | None:
-    """Port lists.rs L105-L132, including its permissive subtractive parse."""
+    """Parse a roman numeral (including permissive subtractive forms) to an integer."""
     total = previous = 0
     for char in reversed(text.lower()):
         value = {
@@ -1279,7 +1234,7 @@ def _roman_value(text: str) -> int | None:
 
 
 def _ordered_marker(text: str) -> list[tuple[str, int]]:
-    """Port lists.rs L134-L229 marker splitting and kind interpretations."""
+    """Split a leading ordered-list marker into its candidate ``(kind, value)`` pairs."""
     match = _ORDERED_MARKER_RE.match(text.lstrip())
     if match is None:
         return []
@@ -1304,7 +1259,7 @@ class _OrderedRun:
 
 
 def _ordered_list_rows(rows: Sequence[_Candidate]) -> set[int]:
-    """Port lists.rs L238-L294 over one atomic row-text occurrence.
+    """Identify ordered-list rows within one atomic row-text occurrence.
 
     Region-relative indent subtraction cancels within this occurrence, so
     differences of absolute x positions retain the exact 8pt tolerance.
@@ -1339,7 +1294,7 @@ def _ordered_list_rows(rows: Sequence[_Candidate]) -> set[int]:
 
 
 def _continues_list(previous: _Candidate, current: _Candidate) -> bool:
-    """LP paragraph_flow with hanging-indent tolerance in one occurrence."""
+    """Return whether a row continues a list item within hanging-indent tolerance."""
     from dataclasses import replace
 
     adjusted = replace(
@@ -1406,10 +1361,7 @@ def _fragment_candidate(
 
 @dataclass(frozen=True, slots=True)
 class _PeerItem:
-    """One text run as pdf-inspector's line grouping reads it.
-
-    ``y`` is the run's baseline, growing upward as in the peer's frame.
-    """
+    """One text run for single-column line grouping, with upward-growing baseline ``y``."""
 
     span_id: int
     x: float
@@ -1422,7 +1374,7 @@ class _PeerItem:
 
 @dataclass(frozen=True, slots=True)
 class _PeerLines:
-    """pdf-inspector's page lines: each span's line mates and its words.
+    """Grouped page lines: each span's line mates and owned word IDs.
 
     ``mates`` maps a span ID to the span IDs of its line, itself included;
     ``owners`` maps it to the word IDs drawn from it.
@@ -1433,11 +1385,9 @@ class _PeerLines:
 
 
 def _peer_items(index: FlowIndex) -> list[_PeerItem]:
-    """The page's non-blank spans in source order, as the peer's text items.
+    """Collect the page's non-blank spans in source order as line-grouping items.
 
-    A MuPDF span stands in for a pdf-inspector text run; its origin is the
-    run's baseline. The peer's super/subscript baseline snap (``line_y``) is
-    not applied: no span carries a baseline shift.
+    Uses each MuPDF span's origin as its baseline without super/subscript snapping.
     """
     return [
         _PeerItem(
@@ -1455,7 +1405,7 @@ def _peer_items(index: FlowIndex) -> list[_PeerItem]:
 
 
 def _peer_uses_y_sorting(items: Sequence[_PeerItem]) -> bool:
-    """pdf-inspector ``should_use_y_sorting`` (``layout.rs`` L2922-L2958)."""
+    """Return whether upward stream jumps require sorting runs by baseline before grouping."""
     if len(items) < _PEER_SORT_MIN_ITEMS:
         return False
     up = down = 0
@@ -1477,7 +1427,7 @@ def _peer_wordy(text: str, words: int, letters: int) -> bool:
 
 
 def _peer_joins(line: Sequence[_PeerItem], item: _PeerItem) -> bool:
-    """Whether ``item`` joins the most recent ``line``: ``layout.rs`` L3000-L3076."""
+    """Return whether ``item`` joins the most recent grouped ``line``."""
     y_diff = abs(line[0].y - item.y)
     if y_diff >= _PEER_LINE_TOLERANCE_PT:
         return False
@@ -1502,16 +1452,12 @@ def _peer_joins(line: Sequence[_PeerItem], item: _PeerItem) -> bool:
 
 
 def _peer_lines(index: FlowIndex) -> _PeerLines:
-    """Group the page's runs into lines as pdf-inspector's ``group_single_column``.
+    """Group the page's runs into single-column visual lines.
 
-    ``layout.rs`` L2962-L3080 at ``ef52f77``: in stream order (source order
-    here), or sorted by baseline then x when the stream jumps up the page,
-    an item joins the most recent line when its baseline is within 3 pt of
-    the line's first item's, unless the split rules (same x with a baseline
-    change, a leftward step, a wide void before prose) start a new line.
-    The peer groups per detected column (``order_multi_column_region``); this
-    groups the whole page, as it does on a single-column page. A line's
-    mates are every run that shares it.
+    Walks runs in stream order (or sorted by baseline then x when the stream
+    jumps upward), joining runs whose baselines stay within 3 pt of the line's
+    first run unless a split rule (same x with a baseline shift, a leftward
+    step, or a wide void before prose) starts a new line.
     """
     items = _peer_items(index)
     if _peer_uses_y_sorting(items):
@@ -1536,11 +1482,10 @@ def _peer_lines(index: FlowIndex) -> _PeerLines:
 def _rows_joined_with_outside_words(
     index: FlowIndex, rows: Sequence[Sequence[int]], peer: _PeerLines
 ) -> frozenset[int]:
-    """Row numbers whose words share a peer line with words outside the row.
+    """Row numbers whose words share a grouped visual line with outside words.
 
-    pdf-inspector's heading path reads whole lines: a row that joins another
-    row's words, or prose outside its region, is one mixed line there, never
-    a stand-alone heading line.
+    A row that joins another row's words or surrounding prose forms a mixed
+    visual line rather than a stand-alone heading line.
     """
     joined: set[int] = set()
     for row_no, row in enumerate(rows):
@@ -1569,13 +1514,10 @@ def _row_text_candidates(
 ) -> dict[tuple[int, int, int], _Candidate]:
     """Every non-empty row-text or chart row; ``eligible`` marks nominable ones.
 
-    Ineligible rows stay as neighbour evidence, as every adjacent line is
-    in liteparse. A ``chart`` region's printed rows are candidates too:
-    pdf-inspector's line-local heading path (``convert.rs`` L1155-L1200 at
-    ``ef52f77``) never consults chart regions, so decorative art typed as a
-    chart does not take the title drawn over it out of the headings. A chart
-    row whose words join words outside the row in pdf-inspector's line
-    grouping (``_peer_lines``) is one mixed line there: not nominable.
+    Ineligible rows remain as neighbour evidence. Printed rows inside a
+    ``chart`` region are also candidates so titles drawn over decorative art
+    stay eligible, except when their words join outside words on the same
+    visual line (``_peer_lines``).
     """
     positions = {
         word_id: position
@@ -1684,14 +1626,9 @@ def _in_heading_sequence(
 ) -> bool:
     """Whether a document numbering hierarchy supports this line as a heading.
 
-    pdf-inspector heading.rs L329-L504 promotes the lines
-    :func:`~pypdftomd.heading_sequences.find_heading_sequences`
-    returns; the peer's ``excluded_lines`` and paragraph state are applied
-    here as the vetoes and paragraph breaks above and below the line. A list
-    member never is one: source-built list controls falsify the numbered
-    exception for assembled rows, as on the bold path. A chart-region row
-    never is one: pdf-inspector adds lines in a chart region to
-    ``sequence_excluded_lines`` (``convert.rs`` L805-L816).
+    Checks :func:`~pypdftomd.heading_sequences.find_heading_sequences`
+    alongside local vetoes and surrounding paragraph breaks. List members and
+    chart-region rows are excluded from numbered-sequence promotion.
     """
     if not sequences or list_member or candidate.in_chart:
         return False
@@ -1745,17 +1682,12 @@ def _in_sidebar_label(
 ) -> bool:
     """Whether the document's sidebar style supports this line as a heading.
 
-    pdf-inspector heading.rs L394-L504 promotes the labels
-    :func:`~pypdftomd.heading_sequences.find_sidebar_headings`
-    returns. A label is supported by its page, collapsed text, face and
-    indent, so body or caption text beside it never joins it. A wrapped
-    label sits on two adjacent fragments of one flow leaf: the head or the
-    tail nominates its continuation only when the two fragments' joined text
-    equals the supported label, and ``_merge_wrapped`` then joins them. The
-    paragraph breaks around the whole label apply as they do for a numbered
-    line: above the head (``open_line``) and below the tail (``beyond`` after
-    a head, ``following`` after a tail). A tail is nominated only once its
-    head is, as ``open_line`` is then absent.
+    Matches :func:`~pypdftomd.heading_sequences.find_sidebar_headings`
+    by page, collapsed text, face, and indent so adjacent body or caption text
+    never joins it. A wrapped two-line label nominates its continuation when
+    the joined text equals the supported label, with paragraph breaks checked
+    above the head (``open_line``) and below the tail (``beyond`` after a
+    head, ``following`` after a tail).
     """
     if not sidebar or list_member or candidate.in_chart or candidate.is_row_text:
         return False
@@ -1819,20 +1751,14 @@ def _nominate(
     beyond: _Candidate | None = None,
     page_number: int = 0,
 ) -> tuple[int, bool] | None:
-    """Nominate a size level, else fall through to the bold path.
+    """Nominate a size level, falling through to bold, sequence, and sidebar rules.
 
-    liteparse filters a failed size level to None and continues to the
-    list and bold-heading rules (classify.rs L681-L743, L979-L991); the
-    bold level sits one below the size-promoted tiers. A line neither
-    path admits is a heading at the bold level when a document numbering
-    hierarchy supports it (pdf-inspector heading.rs L329-L504). The flag
-    marks a bold-path admission. A displaced-sidebar label (the same
-    function's sidebar branch) is the last resort and takes the flag too:
-    its own document-wide density guard replaces the page density cap, and
-    the framed-caption companion guard still applies to it. ``beyond`` is
-    the fragment after ``following``. Chart rows retain their existing early
-    0.95 x body floor (convert.rs L1150-L1160 at
-    ``ef52f77``).
+    When a size level fails its guards, falls through to the bold-heading path
+    (one level below the size-promoted tiers), then to document numbering
+    hierarchies, and finally to displaced-sidebar labels (which use their own
+    document-wide density guard and the framed-caption companion guard). The
+    returned boolean marks a bold-path or sidebar admission; ``beyond`` is the
+    fragment after ``following``, and chart rows keep a 0.95x body-size floor.
     """
     text = candidate.text.strip()
     if candidate.in_chart and candidate.size < _PEER_BODY_FLOOR * base_size:
@@ -1884,7 +1810,7 @@ def _nominate(
 
 
 def _is_contents_marker(text: str) -> bool:
-    """Port pdf-inspector ``is_toc_marker_heading`` (analysis.rs L203-L206)."""
+    """Return whether text is a ``Contents`` or ``Table of Contents`` heading."""
     return text.strip().rstrip(":").strip().lower() in {"contents", "table of contents"}
 
 
@@ -1892,7 +1818,7 @@ def _suppress_after_contents_marker(
     candidates: dict[tuple[int, ...], _Candidate],
     kept: dict[tuple[int, ...], int],
 ) -> dict[tuple[int, ...], int]:
-    """Port pdf-inspector's ``toc_suppress_page`` (convert.rs L1136, L1214-L1216).
+    """Suppress later headings on the same page after a kept contents marker.
 
     A kept heading reading ``Contents`` or ``Table of Contents`` turns off
     every later heading on its page, in flow order; it stays a heading.
@@ -1906,10 +1832,9 @@ def _suppress_after_contents_marker(
 
 
 def _size_tier_count(tiers: Sequence[Sequence[float]], base_size: float) -> int:
-    """Count liteparse ``heading_map`` entries: size-promoted tiers only.
+    """Count size-promoted heading tiers, excluding body-size bold fallback tiers.
 
-    Body-size bold tiers (the fontstats bold fallback) are not size
-    levels, so they do not push the bold path deeper.
+    Body-size bold tiers do not push the bold-heading level deeper.
     """
     return sum(
         1
@@ -1923,10 +1848,10 @@ def _size_tier_count(tiers: Sequence[Sequence[float]], base_size: float) -> int:
 
 
 def _keeps_size_level(candidate: _Candidate, open_line: _Candidate | None) -> bool:
-    """Apply liteparse's size-promotion guards (classify.rs L681-L743) in order.
+    """Apply size-promotion guards in order against the open paragraph line above.
 
     ``open_line`` is the open paragraph line directly above, absent after a
-    heading or barrier, as liteparse's ``state.paragraph`` is.
+    heading or barrier.
     """
     text = candidate.text.strip()
     if _is_caption(text):
@@ -2139,7 +2064,7 @@ def classify_flow_headings(
             caption_keys.update(unit.keys)
             caption_ends.add(unit.keys[-1])
             attempted.update(run)
-            # The peer caption branch clears paragraph state, not list state.
+            # Captions clear paragraph state without clearing list state.
             continue
         slot = order.index(candidate.row)
         before = rows.get((key[0], key[1], order[slot - 1])) if slot > 0 else None
@@ -2174,9 +2099,9 @@ def classify_flow_headings(
             nominated[key] = nomination[0]
             if nomination[1]:
                 cap_exempt.add(key)
-        # A heading flushes the peer paragraph/list state. The numbered-bold
-        # exception stays excluded for assembled rows: the source-built
-        # fragmented decimal and lettered instruction controls falsify it.
+        # A heading flushes paragraph and list state. Assembled rows stay
+        # excluded from the numbered-bold exception so fragmented decimal or
+        # lettered instructions are not promoted as headings.
         if nomination is not None or not list_member:
             list_lines.pop(group, None)
         else:
@@ -2235,9 +2160,8 @@ def _apply_density_caps(
 ) -> tuple[dict[tuple[int, ...], int], HeadingPopulations]:
     """Demote body-size nominations on a page whose heading share is too high.
 
-    ``exempt`` holds every bold-path nomination: neither pdf-inspector's
-    scored bold path nor liteparse caps bold headings, so only size-level
-    and sequence nominations stay capped.
+    ``exempt`` holds bold-path and sidebar nominations, which are not
+    page-density-capped; only size-level and sequence nominations are demoted.
     """
     denominator = frozenset(
         line_id
@@ -2360,14 +2284,13 @@ def _mergeable(
         and _peer_level(current, base_size, has_sized_tier)
         == _peer_level(previous, base_size, has_sized_tier)
     ):
-        # Two lines with the same tier level join by the peer's same-level rule
-        # (preprocess.rs L78-L90), which has no terminal-punctuation condition.
+        # Two lines at the same tier level join regardless of terminal punctuation.
         return False
     first = next((char for char in tail if char.isalpha()), "")
     if first.islower():
         return True
-    # liteparse classify.rs L758-L805: an active heading run absorbs a
-    # same-style line without a list marker or mid-sentence ". ".
+    # An active heading run absorbs a same-style continuation without a list
+    # marker or mid-sentence ". ".
     return not _has_list_marker(tail) and ". " not in tail
 
 
@@ -2394,7 +2317,7 @@ def _join_texts(first: str, second: str) -> str:
     head = first.rstrip()
     tail = second.strip()
     lead = next((char for char in tail if char.isalpha()), "")
-    # liteparse paragraphs.rs L85-L128: dehyphenate only before a lowercase tail.
+    # Dehyphenate wrapped heading joins only before a lowercase continuation.
     if head.endswith("-") and len(head) >= 2 and head[-2].isalnum() and lead.islower():
         return f"{head[:-1]}{tail}"
     return f"{head} {tail}"

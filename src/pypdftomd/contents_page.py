@@ -8,22 +8,17 @@
 # This public port also renames the Python package to pypdftomd.
 # See THIRD_PARTY_NOTICES.md for provenance and the complete license.
 
-"""Contents-page detection.
+"""Contents-page detection over visual rows.
 
-Ports liteparse ``page_is_toc`` and its helpers (``markdown_layout/headings.rs``
-L195-L355 at ``9f17a9d``) and the contents-title fallback of
-``classify_page_with_filters`` (``markdown_layout/classify.rs`` L91-L133).
-Every threshold and guard is kept. A page is a contents page when it carries
-page-number tails that form a mostly non-decreasing sequence, or opens with a
-contents title and has no body paragraphs.
+A page is classified as a contents page when it carries page-number tails that
+form a mostly non-decreasing sequence, or opens with a contents title and has
+no body paragraphs.
 
-The peer reads ``projected_lines``, whole visual rows. The input here is the
-same: the caller groups the page's decoded
+Callers group the page's decoded
 :class:`~pypdftomd.page_model.TextLine` objects into rows by vertical
-overlap, joins each row left to right and drops rotated lines through
-:func:`is_rotated_direction` (the peer's ``is_rotated_line``, ``classify.rs``
-L44-L51). A right-aligned page number is usually its own source line, so
-source-line texts alone would never show an entry with its number.
+overlap, join each row left to right, and drop rotated lines through
+:func:`is_rotated_direction`. A right-aligned page number is usually its own
+source line, so whole visual rows are required to pair entries with numbers.
 """
 
 from __future__ import annotations
@@ -36,7 +31,7 @@ if TYPE_CHECKING:
 
 _DIGITS: Final = frozenset("0123456789")
 _ROMAN: Final = frozenset("ivxlcdmIVXLCDM")
-# headings.rs L307-L320: the canonical contents titles.
+# Canonical contents-page title headings.
 _TOC_TITLES: Final = frozenset(
     {
         "contents",
@@ -52,27 +47,27 @@ _TOC_TITLES: Final = frozenset(
 _ASCII_LOWER: Final = str.maketrans(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz"
 )
-# headings.rs L242: the body of an arabic entry needs this many letters.
+# Minimum letter count for the body of an arabic-numbered contents entry.
 _MIN_ARABIC_ALPHA: Final = 8
-# headings.rs L301: the body of a roman entry needs this many letters.
+# Minimum letter count for the body of a roman-numbered contents entry.
 _MIN_ROMAN_ALPHA: Final = 5
 _MAX_ARABIC_DIGITS: Final = 4
 _ROMAN_LENGTHS: Final = range(2, 7)
-# headings.rs L344-L354: row floor, number floor and monotonic fraction.
+# Minimum entry count, arabic-numbered entry count, and monotonic pair ratio.
 _MIN_ENTRY_LINES: Final = 4
 _MIN_NUMBERED_LINES: Final = 3
 _MIN_NONDECREASING_FRACTION: Final = 0.7
-# classify.rs L98-L133: title scan limits for the fallback.
+# Scan limits for the leading contents-title fallback.
 _TITLE_SCAN_MAX_CHARS: Final = 40
 _BODY_LINE_MIN_CHARS: Final = 80
 _BODY_LINE_MIN_ALPHA_RATIO: Final = 0.3
 _BODY_LINES_BEFORE_REJECT: Final = 3
-# classify.rs L39-L44: a line off the horizontal axes by more than this is rotated.
+# Angle tolerance (degrees) off the horizontal axes before a line counts as rotated.
 _ROTATION_TOLERANCE_DEG: Final = 5.0
 
 
 def is_rotated_direction(direction: tuple[float, float]) -> bool:
-    """Port ``is_rotated_line`` (classify.rs L44-L51) for one writing direction.
+    """Return whether a writing direction is rotated off the horizontal axes.
 
     ``direction`` is the line's MuPDF writing direction. Both ``0`` and ``180``
     degrees count as horizontal.
@@ -100,11 +95,10 @@ def _separator_start(chars: str, end: int) -> tuple[int, bool]:
 
 
 def toc_entry_arabic_number(text: str) -> int | None:
-    """Port ``toc_entry_arabic_number`` (headings.rs L195-L255).
+    """Return the trailing arabic page number of a contents-shaped line, or None.
 
-    Returns the trailing page number of a line shaped like a contents entry: an
-    alphabetic body, a separator that includes whitespace (so decimals such as
-    ``94.2`` fail) and a trailing 1 to 4 digit arabic number.
+    Requires an alphabetic body, a separator containing whitespace (so decimals
+    such as ``94.2`` fail), and a trailing 1 to 4 digit arabic number.
     """
     stripped = text.strip()
     tail_start = len(stripped)
@@ -126,7 +120,7 @@ def toc_entry_arabic_number(text: str) -> int | None:
 
 
 def looks_like_toc_entry(text: str) -> bool:
-    """Port ``looks_like_toc_entry`` (headings.rs L257-L302): arabic or roman tail."""
+    """Return whether a line looks like a contents entry with an arabic or roman tail."""
     if toc_entry_arabic_number(text) is not None:
         return True
     stripped = text.strip()
@@ -142,14 +136,14 @@ def looks_like_toc_entry(text: str) -> bool:
 
 
 def is_toc_title(text: str) -> bool:
-    """Port ``is_toc_title`` (headings.rs L304-L320)."""
+    """Return whether a line matches a canonical contents-page title."""
     return text.strip().rstrip(":").translate(_ASCII_LOWER) in _TOC_TITLES
 
 
 def page_is_toc(lines: Sequence[str]) -> bool:
-    """Port ``page_is_toc`` (headings.rs L322-L355).
+    """Return whether visual rows form a numbered table of contents.
 
-    At least four contents-shaped lines, at least three of them with an arabic
+    Requires at least four contents-shaped lines, at least three with an arabic
     page number, and at least 70 percent of adjacent page-number pairs
     non-decreasing.
     """
@@ -172,7 +166,7 @@ def page_is_toc(lines: Sequence[str]) -> bool:
 
 
 def _has_contents_title(lines: Sequence[str]) -> bool:
-    """The classify.rs L91-L133 fallback: a leading contents title, no body prose."""
+    """Return whether the page opens with a contents title and has no body prose."""
     saw_title = False
     body_lines = 0
     for line in lines:

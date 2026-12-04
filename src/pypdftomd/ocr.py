@@ -512,7 +512,7 @@ def extract_rapid_pages(
 def _rapid_result_values(result: Any, field: str) -> list[Any]:
     """Read one RapidOCR result field as a list without truth-value checks.
 
-    The locked RapidOCR (3.9.2) exposes ``txts`` and ``scores`` as tuples or
+    RapidOCR exposes ``txts`` and ``scores`` as tuples or
     ``None``; a truth test would raise on ndarray containers, so the field is
     compared to ``None`` by identity and read by iteration.
     """

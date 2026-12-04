@@ -311,16 +311,7 @@ def extract_text_from_pdf(
 
 
 def _apply_summary_option(text: str, options: ExtractionOptions) -> str:
-    """Return the result text, with the summary line only when opted in.
-
-    Args:
-        text: Full result text, whose first line is the summary comment.
-        options: Request options; ``include_summary`` selects the form.
-
-    Returns:
-        str: ``text`` unchanged when ``options.include_summary`` is set, else
-        ``text`` without the summary line and its blank separator.
-    """
+    """Return ``text`` with its leading summary comment only when ``options.include_summary`` is set."""
     return text if options.include_summary else strip_extraction_summary(text)
 
 

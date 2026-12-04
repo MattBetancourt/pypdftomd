@@ -8,21 +8,12 @@
 # This public port also renames the Python package to pypdftomd.
 # See THIRD_PARTY_NOTICES.md for provenance and the complete license.
 
-"""Borderless table runs in a prose leaf, by liteparse's column-track scan.
+"""Borderless table runs in a prose leaf via column-track scanning.
 
-A port of liteparse's borderless detection loop (``detect_tables_with_pieces``,
-pinned commit ``9f17a9d979a82eaeae5ab9e8f23fb160ed5d1b8e``,
-``crates/liteparse/src/markdown_layout/tables.rs`` L1779-L1806): every row
-seeds, first through the inferred-track path (``try_detect_table_inferred``,
-L988-L1195), then through the first-row path (``try_detect_table``,
-L1245-L1455), and a found run consumes its rows. Both paths share header
-absorption (``absorb_header_lines``, L1456-L1612). The caller supplies one
-leaf's baseline rows; the result names which rows form tables. A row is
-liteparse's projected line; its pieces and cells are both its words split at
-gaps wider than its dominant font size, the mapping ``table_tracks``
-already records for the same port (liteparse's PDFium text runs have no
-counterpart in our model). The plan
-``docs/plans/2026-10-30_table-typed-as-prose.md`` records every departure.
+Each baseline row attempts to seed a borderless table run first through
+inferred column tracks, then through first-row tracks; a found run consumes
+its rows and absorbs adjacent header lines above it. Words within a row are
+split into cells at horizontal gaps wider than the row's dominant font size.
 Pure: no PyMuPDF.
 """
 
@@ -40,40 +31,34 @@ if TYPE_CHECKING:
     from pypdftomd.geometry import BBox
     from pypdftomd.page_model import Word
 
-# liteparse ``TABLE_MIN_COLUMNS`` (L8) and ``TABLE_MIN_ROWS`` (L11).
+# Minimum column and row counts for a borderless table run.
 _MIN_COLUMNS: Final = 3
 _MIN_ROWS: Final = 2
-# ``TABLE_CELL_GAP_FONT_MULTIPLIER`` (L15): a span gap above this many font
-# sizes starts a new cell.
+# A gap wider than this multiple of the dominant font size starts a new cell.
 _CELL_GAP_EM: Final = 1.0
-# ``TABLE_TRACK_TOLERANCE_PT`` (L19).
+# Horizontal alignment tolerance for clustering and matching column tracks.
 _TRACK_TOLERANCE_PT: Final = 6.0
-# ``TABLE_MIN_TRACK_GAP_FONT_MULT`` and ``TABLE_MIN_TRACK_GAP_FLOOR_PT``
-# (L25-L28): inferred tracks closer than this are inter-word positions.
+# Inferred tracks closer than this threshold are inter-word spaces, not columns.
 _MIN_TRACK_GAP_EM: Final = 1.5
 _MIN_TRACK_GAP_PT: Final = 12.0
-# ``TABLE_SPARSE_ROW_MIN_BOTTOM_GAP_FRAC`` (L46).
+# Minimum bottom-gap fraction required to admit a sparse row.
 _SPARSE_ROW_GAP: Final = 0.5
-# ``TABLE_ROW_GAP_MULTIPLIER`` (L51): the row adjacency window.
+# Maximum vertical row gap, as a multiple of row height, for adjacent rows.
 _ROW_GAP: Final = 2.5
-# ``TABLE_ROW_SPACING_MAX_CV`` (L55).
+# Maximum coefficient of variation for vertical row spacing.
 _MAX_ROW_SPACING_CV: Final = 0.5
-# ``TABLE_TRACK_INFERENCE_MAX_ROWS`` (L571).
+# Maximum number of adjacent rows scanned when inferring column tracks.
 _INFERENCE_ROWS: Final = 12
-# The wrap path's tight stack against the row above (L1328), in line heights.
+# Maximum vertical gap for a wrapped continuation line, in line heights.
 _WRAP_STACK: Final = 1.5
-# ``HEADER_MAX_CELL_CHARS`` (L1500): recovered header labels are terse.
+# Maximum character length per cell when recovering split header labels.
 _HEADER_CELL_CHARS: Final = 30
-# Slack past the last track for lines of another page column (L1063, L1261).
+# Horizontal slack past the last track before treating a line as another column.
 _RIGHT_EDGE_SLACK_PT: Final = max(_TRACK_TOLERANCE_PT, 8.0)
-# pdf-inspector (pinned ``ef52f77``) ``find_column_index``
-# (``crates/pdf-inspector/src/tables/grid.rs`` L312-L336): the nearest column
-# within half the narrowest column gap, clamped to these bounds.
+# Distance bounds for snapping a header cell to its nearest column.
 _NEAREST_COLUMN_MIN_PT: Final = 25.0
 _NEAREST_COLUMN_MAX_PT: Final = 50.0
-# ``find_first_table_row`` (``detect_heuristic.rs`` L2362-L2512): a row
-# filling this share of the columns starts the table; below the sparse share
-# it is skipped; a row looks ahead this many rows for a better header.
+# Header-row fill thresholds and lookahead depth for starting a table.
 _HEADER_FILL: Final = 0.4
 _SPARSE_FILL: Final = 0.3
 _HEADER_LOOKAHEAD: Final = 3
@@ -91,7 +76,7 @@ class _Cell:
 
 @dataclass(frozen=True, slots=True)
 class _Line:
-    """One baseline row as a liteparse ``ProjectedLine``: box, font, cells."""
+    """One baseline row with its bounding box, dominant font size, and cells."""
 
     bbox: BBox
     font: float
@@ -100,12 +85,12 @@ class _Line:
 
 @dataclass(frozen=True, slots=True)
 class TableRun:
-    """Rows ``[start, end)`` that liteparse's scan consumes as one run.
+    """Contiguous rows ``[start, end)`` consumed as one candidate table run.
 
-    ``table`` is False for a run liteparse fences as a grid fallback
-    (irregular row spacing): its rows are consumed but form no table.
+    ``table`` is False when irregular row spacing rejects the run as a table:
+    its rows are still consumed so later seeds do not re-scan them.
     ``body`` is the run's first body row; the rows above it are header
-    lines its walk absorbed.
+    lines absorbed above the body.
     """
 
     start: int
@@ -119,7 +104,7 @@ def _text(words: Sequence[Word]) -> str:
 
 
 def _line(words: Sequence[Word]) -> _Line:
-    """A row's box, dominant font size and cells (``split_cells``, L319-L382).
+    """Build a row's box, dominant font size, and gap-split cells.
 
     The dominant size is the word size carrying the most characters, ties
     to the larger, else the row height (at least 1 pt). A cell breaks where
@@ -149,14 +134,14 @@ def _line(words: Sequence[Word]) -> _Line:
 
 
 def _adjacent(prev: _Line, cur: _Line) -> bool:
-    """``table_rows_adjacent`` (L466-L476): the row gap is within the window."""
+    """Return whether the vertical gap between two rows is within the window."""
     gap = cur.bbox[1] - prev.bbox[3]
     height = max(prev.bbox[3] - prev.bbox[1], cur.bbox[3] - cur.bbox[1], 1.0)
     return -height <= gap <= height * _ROW_GAP
 
 
 def _spacing_cv(rows: Sequence[_Line]) -> float:
-    """``row_spacing_cv`` (L482-L495) over the rows' top edges."""
+    """Return the coefficient of variation of top-edge spacing across ``rows``."""
     if len(rows) < 3:
         return 0.0
     gaps = [abs(b.bbox[1] - a.bbox[1]) for a, b in zip(rows, rows[1:], strict=False)]
@@ -167,7 +152,7 @@ def _spacing_cv(rows: Sequence[_Line]) -> float:
 
 
 def _aligns(cell: _Cell, track: tuple[float, float]) -> bool:
-    """``cell_aligns_track`` (L510-L527): centre inside, or an edge matches."""
+    """Return whether ``cell``'s centre lies in ``track`` or an edge matches."""
     start, end = track
     centre = (cell.start + cell.end) / 2.0
     return (
@@ -178,7 +163,7 @@ def _aligns(cell: _Cell, track: tuple[float, float]) -> bool:
 
 
 def _match(cell: _Cell, tracks: Sequence[tuple[float, float]]) -> int | None:
-    """``match_track_idx`` (L529-L565): centre, then start, then end."""
+    """Match ``cell`` to a track index, checking centre, then start, then end."""
     tol = _TRACK_TOLERANCE_PT
     centre = (cell.start + cell.end) / 2.0
     found = [i for i, (s, e) in enumerate(tracks) if s - tol <= centre <= e + tol]
@@ -194,7 +179,7 @@ def _match(cell: _Cell, tracks: Sequence[tuple[float, float]]) -> int | None:
 
 
 def _infer_tracks(lines: Sequence[_Line], start: int) -> list[float]:
-    """``infer_tracks_from_raw_items`` (L583-L640).
+    """Infer column tracks by clustering piece starts over nearby rows.
 
     Piece starts of rows with two or more pieces, over up to
     ``_INFERENCE_ROWS`` adjacent rows from ``start``, single-link clustered
@@ -232,7 +217,7 @@ def _covered(cell: _Cell, tracks: Sequence[float]) -> list[int]:
 def _split_text(
     text: str, x0: float, width: float, anchors: Sequence[float]
 ) -> list[str] | None:
-    """``split_text_at_x_anchors`` (L840-L879): whitespace nearest each anchor.
+    """Split a cell at the whitespace nearest each x anchor.
 
     Character positions are interpolated linearly over the text's width.
     """
@@ -258,7 +243,7 @@ def _split_text(
 
 
 def _split_words(words: Sequence[Word], anchors: Sequence[float]) -> list[str] | None:
-    """``split_words_at_x_anchors`` (L806-L838): cut at word starts.
+    """Split a cell at word starts nearest each x anchor.
 
     Each anchor takes the unused word start nearest it, within
     ``_TRACK_TOLERANCE_PT``.
@@ -280,7 +265,7 @@ def _split_words(words: Sequence[Word], anchors: Sequence[float]) -> list[str] |
 
 
 def _assigned(pieces: Sequence[_Cell], tracks: Sequence[float]) -> list[bool] | None:
-    """Which tracks a row's pieces fill (``cells_from_pieces``, L670-L755).
+    """Return the track indices filled by ``line``'s pieces, or None on mismatch.
 
     None when the row has fewer than two pieces, a piece covers no track, a
     multi-track piece does not start at its first covered track, or a
@@ -309,14 +294,14 @@ def _assigned(pieces: Sequence[_Cell], tracks: Sequence[float]) -> list[bool] | 
 
 
 def _strong(line: _Line, tracks: Sequence[float]) -> bool:
-    """A strong row (L1079-L1095): a piece per track, each covering one."""
+    """Return whether ``line`` has one piece per track, each covering one."""
     return len(line.cells) >= len(tracks) and all(
         len(_covered(piece, tracks)) == 1 for piece in line.cells
     )
 
 
 def _recover(cells: Sequence[_Cell], tracks: Sequence[float]) -> list[_Cell] | None:
-    """``recover_merged_cell`` (L392-L463): split cells straddling tracks.
+    """Split cells straddling multiple tracks until there is one per track.
 
     Repeatedly splits the cell covering the most tracks (two or more) at
     interpolated whitespace until there is a cell per track; None when no
@@ -350,7 +335,7 @@ def _recover(cells: Sequence[_Cell], tracks: Sequence[float]) -> list[_Cell] | N
 
 
 def nearest_column(x: float, columns: Sequence[float]) -> int | None:
-    """pdf-inspector ``find_column_index`` (grid.rs L312-L336).
+    """Return the nearest column index to ``x`` within the clamped gap tolerance.
 
     The column whose x is nearest ``x``, when it is closer than half the
     narrowest gap between adjacent columns, clamped to
@@ -368,7 +353,7 @@ def nearest_column(x: float, columns: Sequence[float]) -> int | None:
 
 
 def _number(text: str) -> bool:
-    """pdf-inspector ``looks_like_number`` (detect_heuristic.rs L1799-L1809)."""
+    """Return whether ``text`` looks like a numeric cell value."""
     return (
         bool(text)
         and all(c.isascii() and (c.isdigit() or c in ".,-+") for c in text)
@@ -377,7 +362,7 @@ def _number(text: str) -> bool:
 
 
 def _form(text: str) -> bool:
-    """A form label cell (detect_heuristic.rs L2401-L2408, L2474-L2478)."""
+    """Return whether ``text`` looks like a form-style label cell."""
     return (text.endswith(":") and len(text) > 1) or (
         ": " in text and not _number(text)
     )
@@ -386,8 +371,8 @@ def _form(text: str) -> bool:
 def _column_texts(cells: Sequence[_Cell], columns: Sequence[float]) -> list[str]:
     """Each column's joined cell text, cells placed by ``nearest_column``.
 
-    A cell is pdf-inspector's text item, placed by its left x; one with no
-    column is left out, as pdf-inspector's grid does (L1402-L1413).
+    Each cell is placed by its left x coordinate; cells outside every column's
+    tolerance are omitted.
     """
     texts = [""] * len(columns)
     for cell in cells:
@@ -398,14 +383,12 @@ def _column_texts(cells: Sequence[_Cell], columns: Sequence[float]) -> list[str]
 
 
 def _starts_table(row: Sequence[str], below: Sequence[Sequence[str]]) -> bool:
-    """Whether ``find_first_table_row`` starts the table at ``row``.
+    """Return whether ``row`` qualifies as the first row of a table.
 
-    detect_heuristic.rs L2393-L2495: a row with form labels is skipped; a
-    duplicated-label row without data is skipped when one of the next
-    ``_HEADER_LOOKAHEAD`` rows is dense or numeric; a row with two numeric
-    cells, or filling ``_HEADER_FILL`` of the columns, starts the table; one
-    filling less than ``_SPARSE_FILL`` is skipped; otherwise it starts the
-    table when the next row is dense or numeric and has no form label.
+    Skips form-label rows, sparse rows below ``_SPARSE_FILL``, and duplicated
+    label rows when a dense or numeric row follows within ``_HEADER_LOOKAHEAD``.
+    Admits rows with at least two numeric cells, fill at least ``_HEADER_FILL``,
+    or a dense/numeric non-form successor.
     """
     count = max(len(row), 1)
     filled = [text for text in row if text]
@@ -440,12 +423,11 @@ def _peer_header(
     below: Sequence[_Line],
     tracks: Sequence[tuple[float, float]],
 ) -> bool:
-    """pdf-inspector's heuristic grid keeps ``cells`` as a header row.
+    """Return whether ``cells`` qualifies as a nearest-column header row.
 
-    The columns are the tracks' left x. Every cell must take a column
-    (``nearest_column``): a region holds all its words or none, where
-    pdf-inspector drops an unplaced item. The row must then start the table
-    by ``_starts_table``, looking ahead over the lines ``below`` it.
+    Every cell must map to a track's left x via ``nearest_column`` (so centred
+    headers over left-aligned columns still join without dropping words), and
+    the resulting row must pass ``_starts_table`` against ``below``.
     """
     columns = [track[0] for track in tracks]
     if any(nearest_column(cell.start, columns) is None for cell in cells):
@@ -462,17 +444,13 @@ def _absorb_header(
     tracks: Sequence[tuple[float, float]],
     floor: int,
 ) -> int:
-    """The run's first row after header absorption (``absorb_header_lines``).
+    """Return the first row index after absorbing header lines above ``start``.
 
     Walks up from ``start`` to ``floor``, absorbing adjacent lines of two or
-    more cells, no more than the tracks, each aligned with some track, or
-    kept as a header row by pdf-inspector's heuristic grid (``_peer_header``,
-    which places cells by nearest column, so a header centred over
-    left-aligned columns joins). The line directly above the body may first
-    recover straddling cells, kept when every recovered label has at most
-    ``_HEADER_CELL_CHARS`` characters. liteparse's single-line interstitial
-    skip is not ported (plan, divergence ledger): a one-cell line ends
-    absorption.
+    more cells aligned to ``tracks`` (or admitted by ``_peer_header``). The
+    line immediately above the body may split straddling cells if every
+    recovered label is at most ``_HEADER_CELL_CHARS`` characters. A single-cell
+    line stops absorption so unaligned titles stay outside the table.
     """
     row = start
     absorbed = False
@@ -501,15 +479,12 @@ def _absorb_header(
 
 
 def _inferred(lines: Sequence[_Line], start: int, floor: int) -> TableRun | None:
-    """``try_detect_table_inferred`` (L988-L1195) without its relaxations.
+    """Attempt to detect a table run starting at ``start`` from inferred tracks.
 
-    Guards, in order: three or more inferred tracks, more than the seed
-    row's own cells, adjacent tracks at least ``max(1.5 font, 12 pt)``
-    apart, a strong row within the adjacent window, at least three filled
-    tracks on it, body rows that stay adjacent and assignable to the tracks
-    (rows starting right of the last track are stepped over, and the run ends
-    at its last body row), two or more body rows (three when the strong row
-    is below the seed), and row-spacing CV at most ``_MAX_ROW_SPACING_CV``.
+    Requires at least three separated tracks (more than the seed row's own
+    cells), a strong anchor row within the adjacency window, at least two
+    assignable adjacent body rows (three when the anchor is below the seed),
+    and row-spacing CV at most ``_MAX_ROW_SPACING_CV``.
     """
     tracks = _infer_tracks(lines, start)
     seed = lines[start]
@@ -555,16 +530,11 @@ def _inferred(lines: Sequence[_Line], start: int, floor: int) -> TableRun | None
 
 
 def _first_row(lines: Sequence[_Line], start: int, floor: int) -> TableRun | None:
-    """``try_detect_table`` (L1245-L1455): tracks from the seed row's cells.
+    """Attempt to detect a table run using the seed row's cells as tracks.
 
-    The seed needs three or more cells. Each following adjacent line joins
-    as a full row, a sparse row (cells on distinct tracks a clear gap
-    below), a wrap of the row above (stacked tight, cells aligned), or a row
-    with extra cells wholly outside the tracks dropped; at most one cell of
-    a full row may miss its track. Rows starting right of the tracks are
-    stepped over, and the run ends at its last table row. Two or more rows
-    make a run; irregular row spacing makes it a grid fallback that is no
-    table.
+    Requires at least three seed cells and two or more matching adjacent rows
+    (full, sparse, tightly stacked wrap, or trimmed of out-of-track cells).
+    Irregular row spacing consumes the run with ``table=False``.
     """
     seed = lines[start].cells
     if len(seed) < _MIN_COLUMNS:
@@ -635,15 +605,11 @@ def header_absorbed(
     tracks: Sequence[tuple[float, float]],
     after: Sequence[Sequence[Word]] = (),
 ) -> bool:
-    """Whether liteparse's header walk absorbs every ``header`` row.
+    """Return whether the header walk absorbs every row in ``header``.
 
     ``header`` holds the baseline rows directly above a table body, top to
     bottom, ``body`` the body's first row, ``tracks`` the body's column
-    ranges and ``after`` the rows below the body, of which the walk's
-    lookahead reads the first ``_HEADER_LOOKAHEAD - 1`` as `table_runs` does.
-    The walk (``_absorb_header``, no interstitial skip: a region holds all
-    its words or none) starts at the body with the top header row as its
-    floor and must reach it.
+    ranges, and ``after`` the rows below the body used for lookahead.
     """
     if not header or not body or not tracks:
         return False
@@ -656,21 +622,19 @@ def header_start(
     body: int,
     tracks: Sequence[tuple[float, float]],
 ) -> int:
-    """The first row kept by liteparse's header walk above row ``body``.
+    """Return the first row index absorbed as a header above row ``body``.
 
     ``rows`` are a region's baseline rows, top to bottom, ``body`` the
     index of the strong body row and ``tracks`` its column ranges. The walk
-    is ``_absorb_header`` (no interstitial skip) with the first row as its
-    floor; the rows above the returned index stay outside the table. Zero
-    means every row above the body is absorbed. The lines include the
-    ``_HEADER_LOOKAHEAD`` rows from the body, as `table_runs` sees them.
+    runs from ``body`` upward to index 0; rows above the returned index stay
+    outside the table.
     """
     lines = [_line(row) for row in rows[: body + _HEADER_LOOKAHEAD]]
     return _absorb_header(lines, body, tracks, 0)
 
 
 def table_runs(rows: Sequence[Sequence[Word]]) -> list[TableRun]:
-    """The table runs liteparse's borderless scan finds in a leaf's rows.
+    """Return the borderless table runs detected in a leaf's baseline rows.
 
     ``rows`` are the leaf's baseline rows, top to bottom. Each row seeds
     the inferred-track path, else the first-row path; a run consumes its

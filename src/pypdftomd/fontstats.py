@@ -76,14 +76,11 @@ _WORD_CLAMP = 255
 
 
 class _CaptionSpacing:
-    """Port heading-prepared sampling without changing emitted heading inputs.
+    """Estimate paragraph-gap spacing over premerged heading-prepared lines.
 
-    pdf-inspector ef52f77 preprocess.rs65-147 precedes analysis.rs494-533.
-    Its font tiers (analysis.rs692-818) belong to this derived view only;
-    native heading tiers, numbered sequences and accepted wrap guards keep
-    their original input. Native structure roles are unavailable here, so the
-    source's optional tagged-heading branch has no input. Layout and drop-cap
-    preprocessing remain native, outside this heading-premerge adaptation.
+    Builds a derived view of heading tiers and premerged lines solely to
+    compute the paragraph-gap threshold without altering native heading tiers,
+    numbered sequences, or wrap guards.
 
     The tiers need the document's body size, so the premerge runs in
     :meth:`threshold`. Until then a line is a compact record: its page,
@@ -388,7 +385,7 @@ _MIN_FIRST_ITEM_SIZE = 9.0
 
 
 def _tenths(size: float) -> float:
-    """Return ``size * 10`` in single precision, as the peer's ``f32`` sizes do."""
+    """Return ``size * 10`` rounded to single precision (float32)."""
     (value,) = _SINGLE.unpack(_SINGLE.pack(size))
     (scaled,) = _SINGLE.unpack(_SINGLE.pack(value * 10.0))
     return float(scaled)
@@ -401,7 +398,7 @@ def _starts_not_upper(word: str) -> bool:
 
 
 def _dominant_axis_size(spans: Iterable[tuple[float, int]]) -> float | None:
-    """Port pdf-inspector ``dominant_font_size`` (heading.rs L65-L78).
+    """Return the character-weighted dominant axis size, breaking ties upward.
 
     Spans are ``(axis size, trimmed text length)``; weights are character
     counts (at least 1) per size bucket of a tenth of a point, and ties go
@@ -428,16 +425,14 @@ def _has_letters(text: str, count: int) -> bool:
 
 
 class _HeadingBaseAccumulator:
-    """The heading-only body size from lines, one line at a time.
+    """Accumulate heading-only body size votes one line at a time.
 
-    Ports pdf-inspector ``calculate_font_stats`` and ``correct_base_size``
-    (analysis.rs L61-L91 and L617-L690). Keeps votes per raw first-item size
-    and, per dominant larger-axis size (a multiple of a tenth of a point),
-    the text lines and the wordy ones; the tenths keys and the promotion test
-    against the mode are applied by :meth:`heading_base_size`, once the mode
-    is known. ``wordy_floor`` is the smallest dominant size whose wordiness
-    is read: the mode never falls under 9 pt, so a line under that cannot be
-    promoted to 1.2x it.
+    Keeps votes per raw first-item size and, per dominant larger-axis size (a
+    multiple of a tenth of a point), the text lines and the wordy ones; the
+    tenths keys and the promotion test against the mode are applied by
+    :meth:`heading_base_size`, once the mode is known. ``wordy_floor`` is the
+    smallest dominant size whose wordiness is read: the mode never falls under
+    9 pt, so a line under that cannot be promoted to 1.2x it.
     """
 
     __slots__ = (
@@ -476,7 +471,7 @@ class _HeadingBaseAccumulator:
                 self._wordy[size] += 1
 
     def first_item_mode(self) -> float:
-        """Port ``calculate_font_stats``: one vote per line for its first item's size.
+        """Return the modal first-item line size (>= 9.0 pt), defaulting to 12.0.
 
         Sizes are truncated to tenths and sizes under 9.0 are ignored; ties
         go to the smaller size and no vote gives 12.0.
@@ -489,7 +484,7 @@ class _HeadingBaseAccumulator:
         return max(counts.items(), key=lambda entry: (entry[1], -entry[0]))[0] / 10.0
 
     def correct(self, base_size: float) -> float:
-        """Port ``correct_base_size``.
+        """Recalibrate body size to a dominant promoted prose size when warranted.
 
         Adopts the dominant promoted size as the body size when a third of the
         text lines clear 1.2x and at least half of the lines at that size read
@@ -535,7 +530,7 @@ def _heading_base_accumulator(
 
 
 def correct_base_size(items: list[dict[str, Any]], base_size: float) -> float:
-    """Port pdf-inspector ``correct_base_size`` (analysis.rs L617-L690).
+    """Recalibrate body size to a dominant promoted prose size when warranted.
 
     Adopts the dominant promoted size as the body size when a third of the
     text lines clear 1.2x and at least half of the lines at that size read
@@ -547,7 +542,7 @@ def correct_base_size(items: list[dict[str, Any]], base_size: float) -> float:
 def discover_heading_base_size(items: list[dict[str, Any]]) -> float:
     """Return the body size heading rules compare against (heading statistics only).
 
-    The peer's line-count first-item mode over larger-axis sizes, then
+    Uses the line-count first-item mode over larger-axis sizes, then
     :func:`correct_base_size`. Unlike :func:`discover_base_font_size` this is
     not character-weighted, so a few larger long lines (dot-leader contents
     entries) do not outvote the body. Returns 0.0 (read as ``base_size``)

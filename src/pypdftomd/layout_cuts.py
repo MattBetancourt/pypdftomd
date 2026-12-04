@@ -2,11 +2,8 @@
 
 Geometry and tie ordering are shared by typing and reading order. The caller
 decides whether each side of a gap supplies enough evidence for a column.
-``bands`` merges prose slices by pdf-inspector's matching-column-set rule
-(``columns_match`` in ``try_banded_layout``, pinned commit
-``ef52f77850b29189048797a48b24862251f54fe7``, ``src/extractor/layout.rs``
-L2730-L2740, L2856-L2857); the plan records which peer guards are ported and
-which are departures.
+``bands`` merges consecutive horizontal slices whose column counts and gutter
+midpoints match within ``GUTTER_TOLERANCE_PT``.
 """
 
 from __future__ import annotations
@@ -24,7 +21,7 @@ if TYPE_CHECKING:
 #: (about 1.2 em), so on them it is about 0.72 em.
 GUTTER_EM: Final = 0.6
 
-# pdf-inspector ``GUTTER_TOLERANCE`` (layout.rs L2731), in PDF points.
+# Maximum gutter midpoint drift when merging prose bands, in PDF points.
 GUTTER_TOLERANCE_PT: Final = 25.0
 
 

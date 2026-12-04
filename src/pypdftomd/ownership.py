@@ -1,12 +1,10 @@
 """Word ownership: every word gets exactly one owning region.
 
-Stage 4 of the region-first pipeline (plan
-``docs/plans/2026-10-22_region-first-redesign.md``). The typed regions of
-``regions.type_regions`` may overlap and may leave a straddling word half in a
-box; ``assign_owners`` resolves that so each word lies inside exactly one
-word-owning region's box and no other word-owning region's box contains or
-overlaps it. A straddling word moves a boundary or merges regions; it is never
-split or copied. Pure: no PyMuPDF.
+Typed regions from ``regions.type_regions`` may overlap or leave a word
+straddling a box boundary. ``assign_owners`` resolves those conflicts so each
+word lies inside exactly one word-owning region and no other word-owning region
+contains or overlaps it. A straddling word moves a boundary or merges regions;
+it is never split or copied. Pure: no PyMuPDF.
 
 Containment and no-overlap require finite word boxes. Non-finite boxes keep
 the no-crash ownership fallback, without those geometric guarantees.
@@ -34,11 +32,11 @@ if TYPE_CHECKING:
         Word,
     )
 
-# Kinds whose top and bottom edges move past a straddling word (plan stage 4).
+# Kinds whose top and bottom edges move past a straddling word.
 _SHRINKABLE: Final = frozenset(("ruled_frame", "chart"))
-# A merge of different kinds takes the first of these present (plan stage 4).
+# A merge of different kinds takes the first of these present.
 # A merge of different text kinds (prose, equation, caption, aligned_block,
-# list_like) is prose: once merged their own evidence no longer describes the
+# list_like) is prose: once merged their own evidence does not describe the
 # region, and unclear evidence means prose.
 _MERGE_PRECEDENCE: Final[tuple[RegionKind, ...]] = ("chart", "ruled_frame")
 

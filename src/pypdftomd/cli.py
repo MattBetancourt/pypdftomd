@@ -1055,7 +1055,7 @@ def _extract_and_write(
                 temporary.write_text(text, encoding="utf-8", newline="\n")
             if not args.quiet:
                 print(f"Wrote {output_file}")
-        # Artifact-only runs with --images-output already wrote their export: no Markdown to stdout.
+        # Artifact-only runs with --images-output already wrote their export; skip Markdown on stdout.
         elif not _images_only(args, output_file):
             print(text, end="")
 
@@ -1071,7 +1071,7 @@ def _extract_and_write(
             else:
                 print("No images found for contact sheet.", file=status_stream)
 
-        # Option A: every output above is already published; only the status changes.
+        # Every output above is already published; only the exit status changes.
         return 3 if args.fail_on_warning and pages_with_warnings else 0
 
 

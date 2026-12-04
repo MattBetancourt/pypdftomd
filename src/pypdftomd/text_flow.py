@@ -80,7 +80,7 @@ _EDGE_TOLERANCE_PT: Final = 1.0
 _GUTTER_CROSS_PT: Final = 1.0
 _MIN_EXTENT_PT: Final = 1.0
 
-# pdf-inspector ef52f77, layout.rs L2623-L2918 and L558-L640.
+# Band-gap, column-gutter, and prose-density thresholds for recursive XY-cut layout.
 _BAND_MIN_GAP_PT: Final = 14.0
 _BAND_LEADING_FACTOR: Final = 1.4
 _BAND_WIDE_FRACTION: Final = 0.6
@@ -95,8 +95,7 @@ _BAND_PROSE_RUN: Final = 6
 _BAND_PROSE_MAX_ITEMS: Final = 3.5
 _BAND_PROSE_LEADING: Final = 2.5
 
-# Cross-leaf fuse-or-split gate (cross_region.rs L26-L63; classify prose gate).
-# The peer's constants are adopted, never fitted to one document.
+# Cross-leaf fuse-or-split thresholds for validating cuts through projected occurrences.
 _FUSE_MIN_OVERLAP: Final = 0.5
 _FUSE_MIN_SEPARATION_PT: Final = 8.0
 _FUSE_MIN_BASELINES: Final = 3
@@ -128,8 +127,7 @@ class _Barrier:
     """One atomic terminal occurrence, placed as a whole obstacle.
 
     ``line_tops`` holds one top per contained text line and ``text_extent``
-    the x-extent of its words, so the side guards count its text lines as
-    liteparse counts a table's own items.
+    the x-extent of its words, so side guards count its contained text lines.
     """
 
     bbox: BBox
@@ -297,7 +295,7 @@ def _is_contents_page(analysis: PageAnalysis) -> bool:
     """Return whether the page's unrotated visual rows form a contents page.
 
     A right-aligned page number is usually its own source line, so the source
-    lines are grouped into whole visual rows (the peer's ``projected_lines``)
+    lines are grouped into whole visual rows
     and each row is joined left to right before detection.
     """
     directions = {line.id: line.direction for line in analysis.geometry.lines}
@@ -323,9 +321,9 @@ def _projected_occurrences(
 
     A ``row_text`` leaf without a table enters the reading-order flow, so
     side-by-side short columns or cards read column by column rather than row
-    by row. On a contents page (liteparse ``page_is_toc``, see
-    :func:`pypdftomd.contents_page.page_is_contents`) the earlier rule
-    applies: only aligned blocks the atomic heading path does not use enter the
+    by row. On a contents page (see
+    :func:`pypdftomd.contents_page.page_is_contents`), only aligned
+    blocks the atomic heading path does not use enter the
     flow, and other rows stay atomic.
     """
     candidates = frozenset(
@@ -547,9 +545,8 @@ def _bucket_pt(length: float) -> float:
 def _bucket_span(
     origin: float, edge0: float, edge1: float, width: float, count: int
 ) -> tuple[int, int]:
-    # liteparse ``xy_find_best_cut``: b0 = floor clamped at 0; b1 = max(ceil,
-    # floor + 1) saturated at 0 and capped at the bucket count, so an extent
-    # wholly before the origin stamps nothing.
+    # Clamp start bucket at 0 and end bucket to [0, count] with at least one
+    # bucket of width, so extents wholly before the origin stamp nothing.
     first = math.floor((edge0 - origin) / width)
     last = math.ceil((edge1 - origin) / width)
     return (max(0, first), min(count, max(0, last, first + 1)))
@@ -558,8 +555,8 @@ def _bucket_span(
 def _obstacles(forest: Forest, bbox: BBox) -> list[BBox]:
     """Return every barrier box meeting ``bbox``, clipped to it.
 
-    liteparse passes the page's whole obstacle set to each node and keeps
-    those intersecting the node box, whichever side owns them.
+    Tests every page barrier against ``bbox`` regardless of which cut side
+    owns it.
     """
     x0, y0, x1, y1 = bbox
     clipped: list[BBox] = []
@@ -825,7 +822,7 @@ def _column_probe(forest: Forest, node: Node) -> tuple[_Cut | None, bool]:
 def _peak_fills(
     forest: Forest, node: Node, centers: list[float], right: float
 ) -> tuple[float, float]:
-    """Port liteparse ``xy_peak_fill_stats``: (min fill, band-weighted mean).
+    """Return ``(min_fill, band_weighted_mean)`` across column fill bands.
 
     Both are infinite when no column has a filled band.
     """
@@ -960,9 +957,8 @@ def _stacks_columns(
 
     A real banner has a run crossing every interior x. Wide bands that merely
     union side-by-side column runs leave a gap no box spans, and the band
-    across the would-be cut keeps part of that gap open too. The peer
-    (opendataloader ``XYCutPlusPlusSorter.recursiveSegment``) has no banner
-    cut and lets the vertical gutter win, so a cut here would split columns.
+    across the would-be cut keeps part of that gap open too, so a horizontal
+    banner cut here would split columns across a shared vertical gutter.
     """
     inside = _band_boxes(boxes, stack[0][0], stack[-1][1])
     beside = _line_gutters(_band_boxes(boxes, neighbour[0], neighbour[1]))
@@ -1087,8 +1083,7 @@ def _partition(
             has_left = any(forest.runs[i].bbox[0] < cut.position for i in band)
             has_right = any(forest.runs[i].bbox[0] >= cut.position for i in band)
             # A barrier beside the row occupies the side it reaches, so a figure
-            # holding one column does not dilute the census (scoped input
-            # translation of the peer's text-only census).
+            # holding one column does not dilute the line census.
             top = min(forest.runs[i].bbox[1] for i in band)
             bottom = max(forest.runs[i].bbox[3] for i in band)
             for barrier in node.barriers:
@@ -1195,9 +1190,8 @@ def _side_evidence(
 ) -> bool:
     """Return whether one cut side meets the minimum-lines guard.
 
-    liteparse counts distinct lines over the side's items, a table's own
-    text lines included; a barrier contributes its contained text lines,
-    so a wordless image adds none.
+    Counts distinct text lines over the side's runs and text-bearing barriers;
+    a wordless image adds none.
     """
     return _distinct_lines(forest, runs, barriers) >= MIN_LINES_PER_SIDE
 
@@ -1254,7 +1248,7 @@ def is_prose_side(
     runs: Sequence[int],
     line_words: Mapping[int, Sequence[int]],
 ) -> bool:
-    """Port the peer's anti-prose gate onto one cut side (SourceLine slices)."""
+    """Return whether one cut side's runs read as prose rather than a split table."""
     grouped = _side_source_lines(forest, runs)
     if len(grouped) < _PROSE_MIN_LINES or not runs:
         return False
@@ -1310,7 +1304,7 @@ def _merge_test(
     left_runs: Sequence[int],
     right_runs: Sequence[int],
 ) -> bool:
-    """Port the peer's cross-region table re-merge guards (SourceLine slices)."""
+    """Return whether two cut sides should re-merge as a split table."""
     if not left_runs or not right_runs:
         return False
     left_y0 = min(forest.runs[i].bbox[1] for i in left_runs)
@@ -1400,7 +1394,7 @@ def _accept_cut(
     depth: int,
 ) -> tuple[Node, Node] | None:
     # Density cuts already skip obstacle-crossing valleys; banner and histogram
-    # cuts are exempt from the obstacle check, as in the peer.
+    # cuts are exempt from the obstacle check.
     left_runs, right_runs, left_barriers, right_barriers = partition
     left_box, right_box = _split_bbox(node.bbox, cut)
     for occurrence in _separated_projected(forest, partition):
@@ -1473,7 +1467,7 @@ def _children(forest: Forest, node: Node, depth: int) -> tuple[Node, Node] | Non
 
 
 def _y_band_gaps(forest: Forest, node: Node) -> list[tuple[float, float]]:
-    """Find peer-sized blank strips using non-wide run boxes as em boxes."""
+    """Find significant blank horizontal strips using non-wide run boxes as em boxes."""
     boxes = [forest.runs[i].bbox for i in node.runs]
     if not boxes or any(not math.isfinite(box[3]) for box in boxes):
         return []
@@ -1503,7 +1497,7 @@ def _y_band_gaps(forest: Forest, node: Node) -> list[tuple[float, float]]:
 
 
 def _band_columns(forest: Forest, node: Node) -> list[Node] | None:
-    """Use the existing histogram as the missing peer column detector (D3)."""
+    """Detect column boundaries within a horizontal band via the x-histogram."""
     probe, _ = _column_probe(forest, node)
     if probe is None:
         return None
@@ -1530,7 +1524,7 @@ def _column_extent(forest: Forest, node: Node) -> tuple[float, float]:
 
 
 def _columns_have_prose(forest: Forest, columns: Sequence[Node]) -> bool:
-    """Port the peer's width, line-fill, leading and item-density guards."""
+    """Validate columns against width, line-fill, leading, and item-density guards."""
     for column in columns:
         x0, x1 = _column_extent(forest, column)
         width = x1 - x0
@@ -1579,7 +1573,7 @@ def _column_gutters(forest: Forest, columns: Sequence[Node]) -> list[float]:
 
 
 def _columns_match(first: Sequence[float], second: Sequence[float]) -> bool:
-    """Match nonempty gutter sets against the peer's shared tolerance."""
+    """Return whether two nonempty gutter sets match within ``GUTTER_TOLERANCE_PT``."""
     return (
         bool(first)
         and len(first) == len(second)
@@ -1591,7 +1585,7 @@ def _columns_match(first: Sequence[float], second: Sequence[float]) -> bool:
 
 
 def _band_nodes(forest: Forest, root: Node) -> list[Node] | None:
-    """Plan page-root bands, retaining peer guards and departures D1-D3."""
+    """Plan page-root horizontal bands and merged column groups."""
     if forest.has_table or forest.has_chart or len(root.runs) < _BAND_MIN_RUNS:
         return None
     gaps = _y_band_gaps(forest, root)
@@ -1628,7 +1622,7 @@ def _band_nodes(forest: Forest, root: Node) -> list[Node] | None:
         )
     page_columns = _band_columns(forest, root)
     page_gutters = _column_gutters(forest, page_columns) if page_columns else []
-    # D1: our page histogram is not PI detect_columns; compare gutter positions too.
+    # Compare gutter positions as well as column counts when comparing band plans.
     if not any(plan and not _columns_match(plan, page_gutters) for plan in plans):
         return None
     merged = [[nodes[0]]]
@@ -1646,7 +1640,7 @@ def _band_nodes(forest: Forest, root: Node) -> list[Node] | None:
         if plan and _columns_match(anchors[-1], plan) and not gap_has_content:
             merged[-1].append(nodes[index])
         elif not plan:
-            # D2: no page-level PI columns to fall back to; retain the prior group.
+            # Retain the prior column group when a band has no detected columns.
             merged[-1].append(nodes[index])
             anchors[-1] = []
         else:
@@ -1721,9 +1715,8 @@ def _leaves(forest: Forest, root: Node) -> list[Node]:
         core = Node(core_runs, group.barriers, group.bbox)
         columns = _band_columns(forest, core) if core.runs else None
         if columns is not None and _columns_have_prose(forest, columns):
-            # The peer emits spanning text above/below all column bodies.
-            # Keep wide runs out of the body envelope and column histogram;
-            # atomic text needs the same explicit ownership at either edge.
+            # Keep wide spanning runs out of the body envelope and column
+            # histogram so spanning headers/footers stay above or below columns.
             before = tuple(
                 i
                 for i in group.barriers
@@ -1830,8 +1823,8 @@ def build_flow(analysis: PageAnalysis) -> FlowLayout:
     if not forest.runs and not forest.barriers:
         return FlowLayout(())
     boxes = [run.bbox for run in forest.runs] + [item.bbox for item in forest.barriers]
-    # liteparse ``xy_root_bbox``: the item union, origin clamped at 0 and at
-    # least 1 pt on each axis; never clamped down to the page size.
+    # Root bbox is the item union with origin clamped at 0 and at least 1 pt
+    # on each axis, never clamped down to the page size.
     left, top, right, bottom = bbox_union(boxes)
     left, top = max(left, 0.0), max(top, 0.0)
     root = Node(

@@ -1,38 +1,14 @@
-"""Numbered heading sequences across the selected document.
+"""Document-wide numbered heading sequences and displaced-sidebar labels.
 
-Ports the numbering-hierarchy branch of pdf-inspector
-``classify_heading_sequences`` (``src/markdown/heading.rs`` L329-L504 at
-``ef52f77``): numbered lines of one visual style whose numbers are parent
-and child (``2.2`` and ``2.2.1``), set apart from each other, are section
-headings even when no line-local rule sees them. The evidence spans pages,
-so it is collected before page dispatch from the font-statistics read.
+Detects cross-page section-numbering hierarchies (for example ``2.2`` and
+``2.2.1`` sharing a visual style and separated across pages or lines) and
+repeated displaced-sidebar label styles before page dispatch.
 
-Departures from the peer, each recorded in ``docs/decisions.md``:
-
-- The number parser also accepts a bare decimal number of two or more
-  components (``2.2.1 Title``). This extends ``parse_numbering`` (heading.rs
-  L156-L181) as pdf-inspector's own ``starts_with_numbering_prefix``
-  (``analysis.rs`` L220-L245, which states it mirrors that parser) does.
-- The peer's ``excluded_lines`` input (wrapped bold paragraphs, chart labels
-  and tagged non-heading roles) does not exist before page analysis; the
-  page classifier applies its paragraph-break, veto and list-member guards
-  instead, and never promotes a row of a ``chart`` region (the candidate
-  side of the peer's chart-label exclusion). The peer's wrapped-bold merge pre-step
-  (``merge_wrapped_bold_heading_groups``, ``convert.rs`` L331 and
-  L787-L795) is skipped for the same reason.
-- The heading level is the bold-path level, not the peer's numbering depth
-  (``sequence_level``, heading.rs L310-L321). Levels here derive from the
-  document's size tiers, and a depth level equals or outranks a sized
-  parent (a title tier pushes ``2.2 Methods`` to the level ``2.2.1`` has by
-  depth); the source-built control is
-  ``test_numbered_subheading_ranks_below_its_sized_parents``.
-- The displaced-sidebar branch (heading.rs L394-L504) is ported by
-  :func:`find_sidebar_headings` with every guard. The peer groups the
-  document's lines by baseline across columns and premerges wrapped bold
-  lines there; that cross-column row grouping is not an input here, so the
-  same premerge runs over MuPDF's native line order (see
-  :func:`find_sidebar_headings` and the decision "Promote displaced sidebar
-  labels from a document-wide sidebar style").
+Numbered-sequence headings accept both delimited prefixes and bare multi-part
+decimals (``2.2.1 Title``) and take the bold-path heading level so numbered
+subheadings rank below sized parent tiers. Displaced-sidebar labels run
+wrapped-bold premerging over native line order and exclude wrapped bold
+paragraphs and chart regions.
 """
 
 from __future__ import annotations
@@ -50,18 +26,16 @@ from pypdftomd.text_lines import is_bold_font
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-# pdf-inspector heading.rs L18-L21.
+# Style-grouping bucket width, size floors, and density-cap bounds.
 _X_BUCKET_POINTS: Final = 24.0
 _MIN_FONT_RATIO: Final = 0.72
 _MAX_SEQUENCE_DENSITY_PERCENT: Final = 20
 _MIN_SEQUENCE_GROUP_CAP: Final = 4
-# pdf-inspector heading.rs L427: a numbered line supports a hierarchy at this
-# ratio to the body size, or in a bold non-body font.
+# Minimum ratio to body size for a non-bold numbered line to support a hierarchy.
 _SUPPORT_SIZE_RATIO: Final = 1.05
-# pdf-inspector heading.rs L204-L211: parent and child are sections, not a
-# nested list, on different pages or this many lines apart.
+# Minimum line separation on the same page so parent/child sections are not a nested list.
 _MIN_SECTION_LINE_DISTANCE: Final = 3
-# pdf-inspector heading.rs L19, L449-L477: the displaced-sidebar guards.
+# Guard thresholds for displaced-sidebar label groups.
 _BASELINE_PEER_TOLERANCE: Final = 2.0
 # Widens the baseline window one index lookup reads, so float rounding at its
 # edge cannot drop a line the exact tolerance test would keep.
@@ -70,22 +44,20 @@ _SIDEBAR_BODY_BUCKET_GAP: Final = 4
 _SIDEBAR_MIN_POSITION_GAP: Final = 4
 _SIDEBAR_SIZE_FLOOR_RATIO: Final = 0.95
 _SIDEBAR_MIN_SIZE_SPREAD_TENTHS: Final = 4
-# pdf-inspector preprocess.rs L102-L126 (the narrow wrapped-bold premerge) and
-# convert.rs L518-L543 (the 40 pt left-edge tolerance of the paragraph exclusion).
+# Pitch, word-count, and left-edge tolerances for wrapped-bold premerging and paragraph exclusion.
 _WRAP_PITCH_FACTOR: Final = 1.6
-# pdf-inspector preprocess.rs L77-L93 (the first branch, same-tier heading lines).
+# Maximum pitch multiplier for merging consecutive same-tier heading lines.
 _TIER_PITCH_FACTOR: Final = 2.0
 _WRAP_MAX_WORDS: Final = 20
 _WRAP_MAX_X_DIFFERENCE: Final = 40.0
 _WRAP_TERMINAL_PUNCTUATION: Final = (".", ":", ";", "!", "?")
-# pdf-inspector convert.rs L408-L454, L518-L543 and analysis.rs L494-L523: a
-# wrapped bold paragraph of body-size lines is excluded from the sidebar rule.
+# Thresholds for excluding body-size wrapped bold paragraphs from sidebar candidates.
 _PARAGRAPH_BOLD_MIN_RATIO: Final = 0.95
 _PARAGRAPH_BOLD_MAX_RATIO: Final = 1.2
 _PARAGRAPH_BOLD_MIN_LINES: Final = 3
 _PARAGRAPH_BOLD_MIN_WORDS: Final = 20
 _PARAGRAPH_GAP_SAMPLES: Final = 5
-# pdf-inspector heading.rs L255-L258 (``complete_sidebar_label``).
+# Trailing connector words that mark an incomplete sidebar label.
 _SIDEBAR_CONTINUATION_WORDS: Final = frozenset(
     "a an and as at by for from in of on or the to with".split()
 )
@@ -110,7 +82,7 @@ _MAX_RECORDED_WORDS: Final = 255
 _NUMBER_DELIMITERS: Final = ".):"
 _NUMBER_CHARS: Final = "0123456789."
 _ROMAN_VALUES: Final = {"I": 1, "V": 5, "X": 10, "L": 50, "C": 100}
-# pdf-inspector classify.rs L8-L27.
+# Caption prefixes rejected as heading candidates.
 _CAPTION_PREFIXES: Final = (
     "Figura ",
     "Fig. ",
@@ -133,7 +105,7 @@ _CAPTION_PREFIXES: Final = (
 )
 _BULLET_MARKERS: Final = ("• ", "● ", "○ ", "◦ ", "- ", "* ")
 _MATH_OPERATORS: Final = "=<>≤≥≪≫≈≠±∑∫√∝"
-# pdf-inspector analysis.rs L263-L266 and L384-L385.
+# Lowercase function words allowed inside title-cased headings.
 _MINOR_WORDS: Final = frozenset(
     (
         "a",
@@ -206,10 +178,7 @@ def _weight(item: SequenceItem) -> int:
 
 
 def dominant_font(items: Sequence[SequenceItem]) -> str:
-    """Character-weighted font of a line; ties go to the smaller name.
-
-    pdf-inspector heading.rs L44-L56.
-    """
+    """Character-weighted font of a line; ties go to the smaller name."""
     if len(items) == 1:
         return items[0].font
     weights: dict[str, int] = {}
@@ -223,15 +192,15 @@ def _x_bucket_of(x: float) -> int:
 
 
 def x_bucket(items: Sequence[SequenceItem]) -> int:
-    """The line's left edge in 24 pt buckets (pdf-inspector heading.rs L18)."""
+    """Return the line's left edge quantized into 24 pt buckets."""
     return _x_bucket_of(items[0].x)
 
 
 def _dominant_size(items: Sequence[SequenceItem], *, axis: bool = False) -> float:
     """Character-weighted size in tenths of a point; ties go to the larger.
 
-    pdf-inspector heading.rs L65-L78. With ``axis``, each item's larger-axis
-    size is read (the ``dict`` size where unset).
+    With ``axis``, each item's larger-axis size is read (the ``dict`` size
+    where unset).
     """
     if len(items) == 1:
         item = items[0]
@@ -246,10 +215,7 @@ def _dominant_size(items: Sequence[SequenceItem], *, axis: bool = False) -> floa
 
 
 def mostly_bold(items: Sequence[SequenceItem]) -> bool:
-    """Whether bold characters are at least half the line's characters.
-
-    pdf-inspector analysis.rs L755-L761 (``line_is_mostly_bold``).
-    """
+    """Return whether bold characters are at least half the line's characters."""
     total = bold = 0
     for item in items:
         length = len(item.text.strip())
@@ -260,7 +226,7 @@ def mostly_bold(items: Sequence[SequenceItem]) -> bool:
 
 
 class _BodyFontWeights:
-    """Non-bold character counts per font, one line at a time (heading.rs L80-L97)."""
+    """Non-bold character counts per font, accumulated one line at a time."""
 
     __slots__ = ("_weights",)
 
@@ -282,7 +248,7 @@ class _BodyFontWeights:
 
 
 class _BodyBucketWeights:
-    """Character counts per indent bucket of non-bold lines (heading.rs L99-L119)."""
+    """Character counts per indent bucket of non-bold lines."""
 
     __slots__ = ("_weights",)
 
@@ -310,7 +276,7 @@ class _BodyBucketWeights:
 
 
 def _roman_value(token: str) -> int | None:
-    """Value of an uppercase I/V/X/L/C numeral (heading.rs L132-L154)."""
+    """Return the integer value of an uppercase I/V/X/L/C numeral, or None."""
     if not token or len(token) > 8 or any(char not in _ROMAN_VALUES for char in token):
         return None
     values = [_ROMAN_VALUES[char] for char in token]
@@ -331,12 +297,9 @@ def _decimal_parts(token: str) -> tuple[int, ...] | None:
 def _parse_numbering(text: str) -> tuple[str, tuple[int, ...]] | None:
     """Parse a leading section number into its kind and components.
 
-    pdf-inspector ``parse_numbering`` (heading.rs L156-L181) requires a
-    trailing ``.``, ``)`` or ``:`` on the first word. Departure: a bare
-    decimal number of two or more components (``2.2.1 Title``) is accepted
-    too, extending the parser as ``starts_with_numbering_prefix`` does
-    (analysis.rs L220-L245, which mirrors ``parse_numbering``); a bare
-    single number stays prose.
+    Accepts numbers terminated by ``.``, ``)``, or ``:``, as well as bare
+    multi-component decimals (``2.2.1 Title``); a bare single number stays
+    prose.
     """
     words = text.split()
     if not words:
@@ -356,7 +319,7 @@ def _parse_numbering(text: str) -> tuple[str, tuple[int, ...]] | None:
 
 
 def _has_additional_decimal_numbering(text: str) -> bool:
-    """Whether a later word is another dotted number (heading.rs L183-L194)."""
+    """Return whether a later word is another dotted number."""
     for word in text.split()[1:]:
         start, end = 0, len(word)
         while start < end and word[start] not in _NUMBER_CHARS:
@@ -370,7 +333,7 @@ def _has_additional_decimal_numbering(text: str) -> bool:
 
 
 def _is_caption_line(text: str) -> bool:
-    """Port pdf-inspector ``is_caption_line`` (classify.rs L4-L65)."""
+    """Return whether text is a figure, table, or diagram caption."""
     if text.startswith(_CAPTION_PREFIXES):
         return True
     lowered = text.lower()
@@ -383,7 +346,7 @@ def _is_caption_line(text: str) -> bool:
 
 
 def _is_list_item(text: str) -> bool:
-    """Port pdf-inspector ``is_list_item`` (classify.rs L84-L122)."""
+    """Return whether text starts with a bullet or list marker."""
     if text.startswith(_BULLET_MARKERS):
         return True
     lead = text[:5]
@@ -397,7 +360,7 @@ def _is_list_item(text: str) -> bool:
 
 
 def _is_toc_entry_line(text: str) -> bool:
-    """Port pdf-inspector ``is_toc_entry_line`` (analysis.rs L181-L198)."""
+    """Return whether text looks like a table-of-contents entry."""
     trimmed = text.rstrip()
     digits = len(trimmed) - len(trimmed.rstrip("0123456789"))
     if digits == 0 or digits > 4:
@@ -414,7 +377,7 @@ def _is_equation_number(word: str) -> bool:
 
 
 def _looks_title_case(text: str) -> bool:
-    """Port pdf-inspector ``looks_title_case`` (analysis.rs L262-L284)."""
+    """Return whether text is title-cased."""
     content = capitalized = 0
     for word in text.split():
         cleaned = "".join(char for char in word if char.isalpha())
@@ -426,7 +389,7 @@ def _looks_title_case(text: str) -> bool:
 
 
 def _is_heading_fragment(text: str) -> bool:
-    """Port pdf-inspector ``is_heading_fragment`` (analysis.rs L286-L392)."""
+    """Return whether text is a mid-sentence or non-heading fragment."""
     trimmed = text.rstrip()
     words = trimmed.split()
     first_alpha = next((char for char in trimmed if char.isalpha()), "")
@@ -461,7 +424,7 @@ def _is_heading_fragment(text: str) -> bool:
 
 
 def _title_like(text: str, *, numbered: bool, bold: bool) -> bool:
-    """Port pdf-inspector ``title_like`` (heading.rs L271-L308).
+    """Return whether text passes the title-like heading candidate gates.
 
     Every test is a pure predicate that cannot raise and the result is their
     conjunction, so the cheap capitalization test of a plain line runs before
@@ -497,9 +460,8 @@ def _title_like(text: str, *, numbered: bool, bold: bool) -> bool:
 def sequence_numbering(text: str, *, bold: bool) -> tuple[str, tuple[int, ...]] | None:
     """Return a title-like numbered line's number kind and components.
 
-    The peer's text gates on a numbered candidate (heading.rs L359-L368):
-    no second dotted number later in the line (a table row) and
-    ``title_like``.
+    Rejects lines with a second dotted number (table rows) or failing
+    :func:`_title_like`.
 
     Args:
         text: The line's text.
@@ -726,15 +688,13 @@ class _TextLine(Protocol):
 
 
 class HeadingTiers:
-    """The first-item sizes that fix the peer's heading tiers, one line at a time.
+    """Accumulate first-item font sizes to build document heading tiers.
 
-    Ports pdf-inspector ``compute_heading_tiers`` and ``detect_header_level``
-    (analysis.rs L692-L751 and L763-L818 at ``ef52f77``): distinct first-item
-    sizes at 1.2x the body size or more form up to four tiers (bold lines at
-    1.05x when none do), and a line's level is its tier, a level past the last
-    tier at 1.5x, or none. Only the distinct sizes of lines with a letter (and
-    of those whose first item is bold) are kept, since the tiers are built
-    from the set of sizes.
+    Distinct first-item sizes at >= 1.2x body size form up to four tiers
+    (falling back to bold lines at >= 1.05x when none qualify), and a line's
+    level is its matched tier, a level past the last tier at >= 1.5x, or None.
+    Only distinct sizes of lines with a letter (and of bold-start lines) are
+    retained.
     """
 
     __slots__ = ("_alpha_sizes", "_bold_sizes", "_seen")
@@ -802,7 +762,7 @@ def heading_level_function(
     base_size: float,
     size_of: Callable[[SequenceItem], float],
 ) -> Callable[[_TextLine], int | None]:
-    """Return the peer's heading level of a line from the document's size tiers.
+    """Return a heading-level lookup function from the document's size tiers.
 
     The tiers are those of :class:`HeadingTiers` over ``lines``. ``size_of``
     reads an item's size (its ``dict`` size or its larger-axis size); a line is
@@ -832,11 +792,8 @@ def _continues_sidebar_label(head: SequenceLine, tail: SequenceLine) -> bool:
 
     The size-free part of the premerge: both lines are bold on one page,
     ``tail`` sits below ``head``, ``head`` has no terminal punctuation and the
-    label stays within 20 words (preprocess.rs L102-L126, which has no face or
-    left-edge test). The peer joins only a lowercase tail because its baseline
-    rows keep the next label's first line apart; without them, a tail also
-    joins when ``head`` ends in a peer ``complete_sidebar_label`` continuation
-    word (``and``, ``of``).
+    label stays within 20 words. Joins a lowercase tail or a continuation
+    after a trailing connector word (such as ``and`` or ``of``).
     """
     if head.page_number != tail.page_number or not tail.y > head.y:
         return False
@@ -883,7 +840,7 @@ def _axis_size_of(item: SequenceItem) -> float:
 
 
 def _complete_sidebar_label(text: str) -> bool:
-    """Port pdf-inspector ``complete_sidebar_label`` (heading.rs L244-L269)."""
+    """Return whether text is a complete, standalone sidebar label."""
     trimmed = text.strip()
     words = trimmed.split()
     if trimmed.endswith("-") or (
@@ -906,7 +863,7 @@ def _sidebar_face(
     """The (dominant font, boldness) of a title-like line; None for other lines.
 
     Reads no size, no left edge and no document statistic: the line's text
-    and spans decide (heading.rs L359-L368, L271-L308), so it never raises.
+    and spans decide, so it never raises.
     ``bold`` is the line's mostly-bold flag when the caller already has it.
     """
     if bold is None:
@@ -917,7 +874,7 @@ def _sidebar_face(
 
 
 def _sidebar_title_like(text: str, bold: bool) -> bool:
-    """Whether a line of ``text`` and boldness ``bold`` is title-like (heading.rs L359-L368)."""
+    """Return whether a line of ``text`` and boldness ``bold`` is title-like."""
     numbered = _parse_numbering(text) is not None
     if numbered and _has_additional_decimal_numbering(text):
         return False
@@ -938,7 +895,7 @@ def _sidebar_style(line: SequenceLine) -> tuple[str, int, bool] | None:
 
 
 def _internal_span_gap(items: Sequence[SequenceItem]) -> bool:
-    """Whether a line's own spans leave a gap of a bucket or more (heading.rs L218-L242)."""
+    """Return whether a line's own spans leave a horizontal gap of a bucket or more."""
     ordered = sorted(items, key=lambda item: item.x)
     return any(
         right.x - (left.x + max(left.width, 0.0)) >= _X_BUCKET_POINTS
@@ -1045,7 +1002,7 @@ def may_have_sidebar_headings(lines: Sequence[SequenceLine]) -> bool:
     drops every other one (size filters, spread and fixed-size test, density
     and group caps, spacing, the paragraph exclusion), and removing a guard can
     only add groups. The kept inputs read no size. The body face reads
-    non-bold items and the body anchor non-mostly-bold lines, and the peer's
+    non-bold items and the body anchor non-mostly-bold lines, and the
     second premerge branch joins all-bold lines only, so neither depends on
     that branch, sizes or the base size. A member's style (face, bucket,
     boldness, title-likeness) reads spans and text, so it does not depend on
@@ -1064,7 +1021,7 @@ def may_have_sidebar_headings(lines: Sequence[SequenceLine]) -> bool:
     characters are mostly below 0.95x the body size, and a join that moves the
     body anchor, which this test reads from the unmerged stream. Both need a
     multi-line heading at a tier and are accepted as the cost of the cheap
-    test; the corpus pre-check count in the sidebar decision measures it.
+    test.
 
     Args:
         lines: Text lines of the selected pages in reading order, as for
@@ -1084,17 +1041,15 @@ def find_sidebar_headings(
 ) -> frozenset[SidebarHeading]:
     """Return the displaced-sidebar labels a repeated sidebar style supports.
 
-    Ports the displaced-sidebar branch of pdf-inspector
-    ``classify_heading_sequences`` (heading.rs L394-L504). Candidates are
-    title-like lines of at least 0.72x the body size, grouped by visual style
-    (dominant face, majority boldness, 24 pt indent bucket); consecutive
-    same-tier heading lines and a wrapped bold label are first joined into
-    one line (the peer's premerge, preprocess.rs L77-L126).
+    Candidates are title-like lines of at least 0.72x the body size, grouped
+    by visual style (dominant face, majority boldness, 24 pt indent bucket);
+    consecutive same-tier heading lines and wrapped bold labels are first
+    premerged into single units.
     A group is a sidebar when all of these hold:
 
     - it has two to ``max(4, 20% of the lines)`` members, and all candidates
-      together are at most 20% of the lines (the lines of a wrapped bold
-      paragraph, convert.rs L408-L454, are not lines here);
+      together are at most 20% of the lines (wrapped bold paragraphs are
+      excluded from line counts);
     - it is bold in a face other than the body face;
     - its members share one page and sit at least four lines apart;
     - its indent is at least four buckets from the body indent;
@@ -1343,7 +1298,7 @@ class _UnitBaselines:
 
         True when some unit of the page has a baseline within
         ``_BASELINE_PEER_TOLERANCE`` of the unit's and a left edge at least one
-        bucket from its own (heading.rs L218-L242). The unit itself never
+        bucket from its own. The unit itself never
         qualifies: its left edge is zero from its own. A non-finite baseline
         never has a peer.
         """
@@ -1688,7 +1643,7 @@ class SidebarHeadingAccumulator:
     ) -> tuple[
         array[int], array[int], _BodyBucketWeights, ValueError | OverflowError | None
     ]:
-        """Run the peer's premerge over the records: join each wrapped label's lines.
+        """Run wrapped-label premerging over the recorded lines.
 
         Returns each unit's head line and range-table index, the body anchor's
         indent weights over the units that are not mostly bold, and the first
@@ -1751,15 +1706,14 @@ class SidebarHeadingAccumulator:
         tail: int,
         level: Callable[[float, bool], int | None],
     ) -> bool:
-        """Whether line ``tail`` joins the unit at line ``head`` in the peer's premerge.
+        """Return whether line ``tail`` joins the unit at line ``head`` during premerge.
 
-        The peer's first branch (preprocess.rs L77-L93) joins consecutive lines
-        of one page at the same tier when ``tail`` sits below the head by less
-        than twice ``tail``'s first span size and the label stays within 20
-        words. The second branch (L102-L126) is :func:`_continues_sidebar_label`
-        over the records plus a baseline pitch below 1.6x ``tail``'s first span
-        size and the tier-less condition: both are tier-less, so a tiered bold
-        heading never absorbs the bold body text that follows it.
+        First joins consecutive same-page lines at the same tier when ``tail``
+        sits below ``head`` by less than 2x ``tail``'s first span size and the
+        label stays within 20 words. Otherwise joins tier-less bold
+        continuations matching :func:`_continues_sidebar_label` with a baseline
+        pitch below 1.6x ``tail``'s first span size, so a tiered bold heading
+        never absorbs following bold body text.
         """
         pages, ys, first_axes = self._pages, self._ys, self._first_axes
         tail_words, tail_flags = self._words[tail], self._flags[tail]
@@ -1796,15 +1750,13 @@ class SidebarHeadingAccumulator:
     def _wrapped_bold_paragraphs(
         self, heads: array[int], records: array[int], base_size: float
     ) -> bytearray:
-        """Flag the units of wrapped bold paragraphs (convert.rs L408-L454).
+        """Flag units belonging to wrapped bold body-size paragraphs.
 
-        A run of body-size (0.95-1.2x, convert.rs L519-L528) uniformly bold
-        units on one page, each within the paragraph threshold below the last
-        and within 40 pt of its left edge, of at least three units and more
-        than 20 words is a paragraph, not labels. Its units support no sidebar
-        and do not count toward the density guard. The peer's other exclusions
-        (a long enclosed quotation, a chart region, a tagged non-heading role)
-        have no input before page analysis.
+        A run of body-size (0.95–1.2x) uniformly bold units on one page, each
+        within the paragraph threshold below the last and within 40 pt of its
+        left edge, of at least three units and more than 20 words is a
+        paragraph rather than sidebar labels, so its units are excluded from
+        sidebar candidates and the density guard.
         """
         pages, ys, first_xs = self._pages, self._ys, self._first_xs
         first_axes = self._first_axes
@@ -1812,8 +1764,7 @@ class SidebarHeadingAccumulator:
         threshold: float | None = None
 
         def paragraph_threshold() -> float:
-            # pdf-inspector compute_paragraph_threshold (analysis.rs L494-L523)
-            # over the units, computed at the first pair that needs it.
+            # Paragraph-gap threshold over the units, computed lazily on first use.
             gaps = array("d")
             for previous, unit in zip(heads, heads[1:], strict=False):
                 if (
@@ -1974,7 +1925,7 @@ class SidebarHeadingAccumulator:
         return frozenset(found)
 
     def _has_companion(self, head: int, record: int, peers: _UnitBaselines) -> bool:
-        """Port pdf-inspector ``has_displaced_baseline_peer`` (heading.rs L218-L242).
+        """Return whether another span or unit sits on the same baseline to the side.
 
         A unit has one when its own spans leave a gap of a bucket or more, or
         another unit of the page sits on its baseline a bucket or more to the

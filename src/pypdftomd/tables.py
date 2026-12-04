@@ -18,13 +18,21 @@ if TYPE_CHECKING:
     from pypdftomd.page_model import TableGrid
     from pypdftomd.types import ExtractionOptions, ProgressCallback
 
-#: Provenance of one extracted table: ``"vector-grid"`` for a grid built from
-#: drawn rules, ``"borderless"`` for one inferred from word alignment.
+#: Extraction source for a detected table: ``"vector-grid"`` when built from
+#: drawn rules, or ``"borderless"`` when inferred from word alignment.
 TableProvenance = Literal["vector-grid", "borderless"]
 
 
 class DetectedTable(NamedTuple):
-    """Detected table with 1-indexed page number, bounding box, cell matrix, and provenance."""
+    """A detected table with its page location, cell grid, and extraction source.
+
+    Attributes:
+        page: 1-indexed page number where the table appears.
+        bbox: Bounding box ``(x0, top, x1, bottom)`` in PDF points.
+        rows: Rectangular 2D matrix of cell strings (empty cells are ``""``).
+        provenance: ``"vector-grid"`` for rule-backed tables, ``"borderless"``
+            for alignment-inferred tables, or ``None`` if unspecified.
+    """
 
     page: int
     bbox: tuple[float, float, float, float]

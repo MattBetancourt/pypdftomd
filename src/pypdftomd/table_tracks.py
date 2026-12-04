@@ -10,11 +10,9 @@
 
 """Borderless column tracks: cell splitting, track seeding and per-row assignment.
 
-Track seeding from the first rows and per-row track assignment are ported
-from liteparse's normal and inferred passes. The module also holds the column
-extents the assigned tracks give a grid (`column_spans`, `track_column`) and the
-row-adjacency window (`adjacent`, `extents_adjacent`) that grid construction
-shares.
+Handles first-row and inferred-track seeding, per-row track assignment,
+column extents (``column_spans``, ``track_column``), and the row-adjacency
+window (``adjacent``, ``extents_adjacent``) shared with grid construction.
 """
 
 from __future__ import annotations
@@ -37,38 +35,27 @@ if TYPE_CHECKING:
 
     from pypdftomd.page_model import AbstentionReason, Word
 
-# Track match tolerance: a cell's centre, else its start-x, else its end-x
-# within this distance of a track matches it (table-structure.md S2.1;
-# liteparse 9f17a9d tables.rs L510-L565, alignment L510-L527).
+# Track match tolerance: a cell's centre, start-x, or end-x within this
+# distance of a track matches it.
 TABLE_TRACK_TOLERANCE_PT: Final = 6.0
-# Cell gap: a gap wider than this multiple of the line's dominant font size
-# is a cell boundary (table-structure.md S2.1; LP L13-L15, L346-L347).
+# Cell gap: a gap wider than this multiple of the dominant font size starts a cell.
 TABLE_CELL_GAP_FONT_MULT: Final = 1.0
-# Normal-pass column floor (prose-rejection.md S3.1; LP L7-L11, L1245-L1248).
-# Borderless regions need three columns; the ruled path keeps two.
+# Borderless regions require at least three columns; ruled grids allow two.
 TABLE_MIN_COLUMNS: Final = 3
-# Track-gap floor: visible gutters, not inter-word positions
-# (prose-rejection.md S3.1; LP L25-L28, L1049-L1057).
+# Minimum spacing between inferred tracks so inter-word gaps are not columns.
 TABLE_MIN_TRACK_GAP_FONT_MULT: Final = 1.5
 TABLE_MIN_TRACK_GAP_FLOOR_PT: Final = 12.0
-# Raw-item fallback: piece start-x clustering across at most this many
-# adjacent rows (table-structure.md S2.1; LP L573-L640).
+# Maximum adjacent rows scanned when clustering piece starts for inferred tracks.
 TABLE_RAW_TRACK_MAX_ROWS: Final = 12
-# A cluster with this many starts is a body column; once one exists, the
-# single-start phantom clusters are pruned (LP L634-L644).
+# Support count defining a body column; once present, single-start clusters drop.
 _RAW_TRACK_BODY_SUPPORT: Final = 3
-# A body seeded below the first row by the strong-row scan needs this many
-# rows (table-structure.md S2.1; LP L1182-L1191).
+# Minimum adjacent rows required when the strong body row lies below row 0.
 _ADVANCED_BODY_MIN_ROWS: Final = 3
-# A one-piece row is not an inferred-pass table row; it ends the run
-# (`allow_single_piece` off; table-structure.md S2.1; LP L664-L677).
+# Reject one-piece rows in the inferred pass so prose lines end the run.
 ALLOW_SINGLE_PIECE: Final = False
-# A line starting this far right of the tracks' right edge belongs to another
-# page column (LP L1060, L1257-L1277: `TABLE_TRACK_TOLERANCE_PT.max(8.0)`).
+# Slack past the last track's right edge before treating a line as another column.
 _TRACKS_RIGHT_SLACK_PT: Final = max(TABLE_TRACK_TOLERANCE_PT, 8.0)
-# A header line directly above an inferred body may split at the tracks it
-# straddles only into labels of at most this many characters: header labels
-# are terse, shredded prose is not (LP `HEADER_MAX_CELL_CHARS`, L1488-L1508).
+# Maximum label length when splitting a straddling header line above the body.
 _HEADER_MAX_CELL_CHARS: Final = 30
 
 
@@ -84,10 +71,9 @@ class _Tracks:
     """Borderless column tracks from the first-row seed or the raw fallback.
 
     ``ranges`` are the seed cells' extents on the normal pass and the track
-    points on the inferred pass (LP L1253-L1255, L1058-L1059). ``body`` is
-    the strong row's visual-row index (0 on the normal pass), and
-    ``right_edge`` the x past which a line lies wholly right of the tracks
-    (LP L1060, L1262-L1266).
+    points on the inferred pass. ``body`` is the strong row's visual-row index
+    (0 on the normal pass), and ``right_edge`` is the x past which a line lies
+    wholly right of the tracks.
     """
 
     tracks: tuple[float, ...]
@@ -97,18 +83,16 @@ class _Tracks:
     right_edge: float
 
 
-# A cell: its words in x order, then its start-x and end-x. Recovered cells
-# take synthesized extents at their tracks (LP L432-L451).
+# A cell: its words in x order, start-x, and end-x (recovered cells use track extents).
 _Cell = tuple[tuple["Word", ...], float, float]
 
 
 def _dominant_size(row: Sequence[Word]) -> float:
     """The row's font size carried by the most characters.
 
-    Liteparse reads its projected line's ``dominant_font_size``, falling back
-    to the line height (at least 1 pt) when that is not positive (LP L331-L335,
-    L1043-L1048). Its projection is not in the pinned file, so the character
-    weighting is [INFERENCE]; ties take the larger size.
+    Weights font sizes by character count (ties favour the larger size) and
+    falls back to the row height (at least 1 pt) when no positive font size
+    is present.
     """
     weights: dict[float, int] = {}
     for word in row:
@@ -122,11 +106,9 @@ def _dominant_size(row: Sequence[Word]) -> float:
 def split_row_cells(row: Sequence[Word]) -> tuple[tuple[Word, ...], ...]:
     """Split a visual row into cells at gaps wider than its dominant font size.
 
-    Ports liteparse's `split_cells` (table-structure.md S2.1; LP L13-L15,
-    L316-L382): a cell breaks where the gap from the previous item's right
-    edge exceeds `TABLE_CELL_GAP_FONT_MULT` times the line's dominant font
-    size (`_dominant_size`). LP's items are PDFium text runs; ours are words,
-    so a split falls between words, never mid-word.
+    Starts a new cell wherever the gap from the previous word's right edge
+    exceeds ``TABLE_CELL_GAP_FONT_MULT`` times ``_dominant_size``. Splits fall
+    strictly between words.
     """
     ordered = sorted(row, key=lambda w: (w.bbox[0], w.bbox[2], w.id))
     threshold = TABLE_CELL_GAP_FONT_MULT * _dominant_size(ordered)
@@ -141,14 +123,9 @@ def split_row_cells(row: Sequence[Word]) -> tuple[tuple[Word, ...], ...]:
 def _gutter_starts(row: Sequence[Word]) -> set[int]:
     """Ids of the words that open a gutter piece inside their MuPDF span.
 
-    Liteparse splits each PDFium run at its internal gutters before it reads
-    the run's column evidence (`banded_tables.split_span_at_gutters`, ported
-    whole with its guards; LP L100-L207). The nearest run in our model is the
-    MuPDF span (`Word.span_runs`), which can hold several text operators, and
-    so several cells, of one font. A span's words are those wholly inside it;
-    its text is the run text of every word touching it, so a word that
-    crosses into another span fails the verified-words guard and the span
-    stays whole. A word without recorded runs is in no span.
+    A single MuPDF span may hold multiple cells of one font separated by narrow
+    internal gutters. Splits each span whose words all lie wholly inside it at
+    those internal gutters, leaving spans with cross-span words whole.
     """
     touching: dict[int, list[tuple[Word, str]]] = {}
     for word in row:
@@ -185,17 +162,10 @@ def _gutter_starts(row: Sequence[Word]) -> set[int]:
 def _row_pieces(row: Sequence[Word]) -> tuple[tuple[Word, ...], ...]:
     """A borderless row's pieces: its cells, split again at in-span gutters.
 
-    Each `split_row_cells` cell breaks once more before every word that opens
-    a gutter piece of its MuPDF span (`_gutter_starts`), so a span holding
-    several cells behind gutters narrower than the cell gap still gives one
-    piece per cell. Pieces only split cells; they never join them. Only track
-    assignment (`assign_tracks`) reads them: track seeding keeps
-    `split_row_cells`, so the pieces place cells on tracks the rows already
-    witness and never add a column (a departure from liteparse, whose raw
-    track pass also reads gutter pieces; the source-built control is a
-    numbered contents list whose number-to-title gutter would otherwise seed
-    a third column). Ruled grids keep `split_row_cells`: a drawn cell is its
-    own boundary.
+    Further splits ``split_row_cells`` cells before words opening an in-span
+    gutter (``_gutter_starts``) so tightly spaced same-font cells still map
+    individually during track assignment. Track seeding continues to use
+    ``split_row_cells`` so internal gutters never invent extra columns.
     """
     starts = _gutter_starts(row)
     pieces: list[list[Word]] = []
@@ -215,17 +185,10 @@ def cell_span(cell: Sequence[Word]) -> tuple[float, float]:
 def _raw_item_tracks(visual_rows: Sequence[Sequence[Word]]) -> tuple[float, ...]:
     """Track centroids from piece start-x positions across adjacent rows.
 
-    Ports liteparse's `infer_tracks_from_raw_items` whole (table-structure.md
-    S2.1; LP L573-L640). It collects the start-x of every piece, not every
-    word, from up to `TABLE_RAW_TRACK_MAX_ROWS` adjacent rows. Rows with fewer
-    than two pieces carry no column evidence and are skipped. Sorted starts
-    join a cluster within `TABLE_TRACK_TOLERANCE_PT` of its running mean.
-    When some cluster has the body support `_RAW_TRACK_BODY_SUPPORT`, the
-    single-item phantom clusters are pruned. LP's pieces are PDFium text
-    runs split at their internal gutters (L137-L247). Our model has no
-    text-object boundaries: MuPDF spans (`Word.span_runs`) break only where
-    the font changes, so a same-font run of tight-kerned values stays one
-    span. A piece is therefore a `split_row_cells` cell. The centroids ascend.
+    Collects cell start-x positions from rows with at least two cells over up
+    to ``TABLE_RAW_TRACK_MAX_ROWS`` adjacent rows, clusters them within
+    ``TABLE_TRACK_TOLERANCE_PT`` of a running mean, and prunes single-start
+    clusters once any cluster reaches ``_RAW_TRACK_BODY_SUPPORT``.
     """
     starts: list[float] = []
     previous: Sequence[Word] | None = None
@@ -257,10 +220,7 @@ def _raw_item_tracks(visual_rows: Sequence[Sequence[Word]]) -> tuple[float, ...]
 def _is_strong_seed(
     spans: Sequence[tuple[float, float]], tracks: Sequence[float]
 ) -> bool:
-    """Whether the seed row single-covers every track exactly once.
-
-    (prose-rejection.md S3.1; LP L1079-L1095.)
-    """
+    """Return whether the seed row single-covers every track exactly once."""
     if len(spans) < len(tracks):
         return False
     tol = TABLE_TRACK_TOLERANCE_PT
@@ -274,15 +234,10 @@ def _strong_body(
 ) -> int | None:
     """Index of the inferred tracks' body row, or None when the guards fail.
 
-    Ports liteparse's strong-row scan in the inferred-track pass whole, with
-    its guards (table-structure.md S2.1; LP L1065-L1116, L1182-L1191). The
-    scan walks forward up to `TABLE_RAW_TRACK_MAX_ROWS` adjacent rows for the
-    first strong row (`_is_strong_seed`), since a stacked or partial header
-    may lead the table. With none in the window the pass bails. The strong
-    row must populate at least `TABLE_MIN_COLUMNS` tracks. A body seeded
-    below the first row needs `_ADVANCED_BODY_MIN_ROWS` adjacent rows, so a
-    strong row inside a header band cannot anchor a two-row pseudo-table;
-    the two-row last-resort pass lifts that floor (``two_row``, L1162).
+    Scans up to ``TABLE_RAW_TRACK_MAX_ROWS`` adjacent rows for the first strong
+    row populating at least ``TABLE_MIN_COLUMNS`` tracks. When seeded below row
+    0, requires ``_ADVANCED_BODY_MIN_ROWS`` adjacent rows unless ``two_row`` is
+    enabled, preventing a header band from anchoring a two-row pseudo-table.
     """
     tol = TABLE_TRACK_TOLERANCE_PT
     for index, row in enumerate(visual_rows[:TABLE_RAW_TRACK_MAX_ROWS]):
@@ -334,18 +289,12 @@ def _inferred_seed(
 
 
 def _absorbed_lead(visual_rows: Sequence[Sequence[Word]], two_row: bool) -> int:
-    """Rows above the seed that liteparse's scan absorbs as a header.
+    """Return the body-row index when leading rows are absorbed as a header.
 
-    Liteparse's scan tries each line as a seed, inferred pass then normal
-    pass, and only a run of two or more rows stands (LP L1786-L1806,
-    L1452-L1455); a run seeded below the first line absorbs the lines above
-    it by its header walk. When the scan (`track_runs.table_runs`) seeds the
-    region's first run below the first row and absorbs every row above it,
-    those rows lead the table and the run's body row is the seed. This
-    applies only where the normal pass would otherwise seed its tracks from
-    that absorbed first row (one of `TABLE_MIN_COLUMNS` or more cells); a
-    region whose first row cannot seed keeps its result. Zero otherwise, and
-    on the two-row pass, which runs the inferred pass alone.
+    When ``track_runs.table_runs`` seeds below row 0 and absorbs every row
+    above it, the run's body row becomes the seed so an absorbed multi-cell
+    header does not hijack track seeding. Returns 0 otherwise or when
+    ``two_row`` is enabled.
     """
     if (
         two_row
@@ -364,23 +313,11 @@ def seed_tracks(
 ) -> _Tracks | None:
     """Borderless tracks and ranges, inferred pass first, then the normal pass.
 
-    Liteparse tries its inferred pass before its normal pass at each line
-    (LP L1786-L1795). With ``inferred`` set, the raw fallback clusters piece
-    start-x positions across adjacent rows (`_raw_item_tracks`; LP
-    L583-L646), so a header row with a blank corner cell still witnesses the
-    body's tracks; its ranges are the track points (L1058-L1059). It needs at
-    least `TABLE_MIN_COLUMNS` tracks, more tracks than the seed row has cells
-    (L1028-L1038), adjacent tracks at least the track-gap floor apart
-    (L1039-L1057; the floor reads the seed line's dominant font size,
-    `_dominant_size` of the first row) and a strong body row
-    (`_strong_body`). The two-row last-resort pass (``two_row``, LP
-    L1831-L1895) runs the inferred pass alone, so it returns None when one
-    of these fails. When any of these fails, or ``inferred`` is
-    off, the normal pass seeds tracks from the first row's cell start-x
-    positions, with the seed cells' spans as ranges (table-structure.md S2.1;
-    LP L1245-L1259). Its only gate is the seed's `TABLE_MIN_COLUMNS` cells
-    (L1246-L1249): the strong-row test and the track-gap floor belong to the
-    inferred pass alone.
+    With ``inferred`` enabled, clusters piece start-x positions across adjacent
+    rows (requiring at least ``TABLE_MIN_COLUMNS`` separated tracks, more than
+    the seed row's own cells, and a strong body row). If that fails and
+    ``two_row`` is false, falls back to the normal pass, seeding tracks from
+    the first row's cells when it has at least ``TABLE_MIN_COLUMNS`` cells.
     """
     seed = split_row_cells(visual_rows[0])
     if inferred:
@@ -403,8 +340,7 @@ def match_track(
 ) -> int | None:
     """Match a cell span to a track: centre, then start-x, then end-x.
 
-    (table-structure.md S2.1; LP L529-L565; alignment L510-L527.) Ties take
-    the nearest range midpoint / edge.
+    Ties resolve to the nearest range midpoint or edge.
     """
     tol = TABLE_TRACK_TOLERANCE_PT
     centre = (x0 + x1) / 2
@@ -431,7 +367,7 @@ def match_track(
 
 
 def _aligns(cell: _Cell, track_range: tuple[float, float]) -> bool:
-    """LP `cell_aligns_track` (L510-L524): centre in range, or an edge matches."""
+    """Return whether a cell's centre lies in ``track`` or an edge matches."""
     start, end = track_range
     tol = TABLE_TRACK_TOLERANCE_PT
     centre = (cell[1] + cell[2]) / 2
@@ -445,7 +381,7 @@ def _aligns(cell: _Cell, track_range: tuple[float, float]) -> bool:
 def _split_words_at_anchors(
     words: Sequence[Word], anchors: Sequence[float]
 ) -> list[tuple[Word, ...]] | None:
-    """LP `split_words_at_x_anchors` (L806-L838) on real word boxes.
+    """Split ``words`` at inter-word boundaries nearest each x anchor.
 
     Each anchor takes the unused inter-word boundary whose following word
     starts nearest it; a miss past `TABLE_TRACK_TOLERANCE_PT` fails.
@@ -469,12 +405,10 @@ def _split_words_at_anchors(
 def _split_text_at_anchors(
     words: Sequence[Word], x0: float, width: float, anchors: Sequence[float]
 ) -> list[tuple[Word, ...]] | None:
-    """LP `split_text_at_x_anchors` (L840-L877) on the words' joined text.
+    """Split ``words`` at interpolated whitespace nearest each x anchor.
 
-    LP interpolates each whitespace character's x from its index in the
-    run's text. The text here is the words joined by single spaces, so each
-    whitespace character is a boundary between two words, and the split
-    keeps words whole.
+    Interpolates character x positions across the single-space-joined text so
+    every cut lands on a word boundary and keeps words whole.
     """
     if not words or not anchors:
         return None
@@ -504,7 +438,7 @@ def _split_text_at_anchors(
 def _recover_merged(
     cells: Sequence[_Cell], tracks: Sequence[float]
 ) -> list[_Cell] | None:
-    """LP `recover_merged_cell` (L392-L462): split cells straddling tracks.
+    """Split cells straddling multiple tracks until there is one per track.
 
     While the row has fewer cells than tracks, the cell containing the most
     tracks (at least two, within `TABLE_TRACK_TOLERANCE_PT`) splits at each
@@ -541,13 +475,12 @@ def _recover_merged(
 def _pieces_to_tracks(
     cells: Sequence[_Cell], tracks: Sequence[float]
 ) -> list[tuple[int, tuple[Word, ...]]] | None:
-    """LP `cells_from_pieces` (L670-L753): an inferred-pass row's cells.
+    """Assign an inferred-pass row's pieces to column tracks, or return None.
 
-    A row needs two pieces (`ALLOW_SINGLE_PIECE` off). Each piece covers the
-    tracks within `TABLE_TRACK_TOLERANCE_PT` of its extent. A piece covering
-    none is unassignable. A piece covering several must start at the first
-    of them, and splits at the others: at word starts first, else at
-    interpolated whitespace. None means the row is unassignable.
+    Requires at least two pieces unless ``ALLOW_SINGLE_PIECE`` is set. Each
+    piece covers the tracks within ``TABLE_TRACK_TOLERANCE_PT``; multi-track
+    pieces must start at their first covered track and split at word starts or
+    interpolated whitespace.
     """
     if len(cells) < 2 and not (ALLOW_SINGLE_PIECE and len(cells) == 1):
         return None
@@ -573,18 +506,12 @@ def _pieces_to_tracks(
 def _normal_row(
     cells: Sequence[_Cell], seed: _Tracks
 ) -> list[tuple[int, tuple[Word, ...]]] | AbstentionReason:
-    """One normal-pass row's cells on the seed's tracks (LP L1281-L1407).
+    """Assign one normal-pass row's cells to the seed's tracks.
 
-    A row with at least `TABLE_MIN_COLUMNS` cells but fewer than the tracks
-    first tries merged-run recovery (L1282-L1291). A partial row's cells go
-    to their matched tracks (`match_track`); one with an unmatched cell
-    ends the run (L1312-L1316, L1391-L1393). A wider row whose extra cells
-    all lie outside the tracks would drop them as foreign page-column bleed
-    (L1366-L1390); a region-local table cannot drop owned words, so those
-    are unconsumed (`split_word`). Any other wider row ends the run. A full
-    row's cells go to the tracks by position, with at most one cell out of
-    alignment (L1394-L1406). A run end abstains as `row_overlap`, like an
-    adjacency break.
+    Attempts merged-cell recovery when a row has at least ``TABLE_MIN_COLUMNS``
+    cells but fewer than the tracks. Partial rows match by track; wider rows
+    with out-of-track bleed abstain as ``split_word`` (since owned words cannot
+    be dropped); unaligned rows end the run as ``row_overlap``.
     """
     count = len(seed.tracks)
     if TABLE_MIN_COLUMNS <= len(cells) < count:
@@ -618,9 +545,9 @@ def _normal_row(
 def _recovered_header(cells: list[_Cell], tracks: Sequence[float]) -> list[_Cell]:
     """The row directly above the strong row with straddling cells split.
 
-    As in liteparse's absorption (L1486-L1509), a row with fewer cells than
-    tracks first splits its straddling cells at the tracks (`_recover_merged`),
-    kept when every label has at most `_HEADER_MAX_CELL_CHARS` characters.
+    Splits straddling cells at the tracks via ``_recover_merged`` and keeps the
+    result only when every recovered label is at most ``_HEADER_MAX_CELL_CHARS``
+    characters.
     """
     if len(cells) >= len(tracks):
         return cells
@@ -656,8 +583,7 @@ def _place_row(
             None in mapping
             and header_start(visual_rows, seed.body, seed.ranges) <= index
         ):
-            # The header walk kept this row by pdf-inspector's nearest
-            # column (`track_runs.nearest_column`); its cells go there.
+            # Place cells via nearest column when the header walk admitted this row.
             mapping = [nearest_column(x0, seed.tracks) for _, x0, _x1 in cells]
         if None in mapping:
             return HeaderMisaligned(index)
@@ -677,31 +603,14 @@ def assign_tracks(
 ) -> tuple[dict[int, int], set[int]] | AbstentionReason | HeaderMisaligned:
     """Each word's track, and the words of rows that must wrap or end the run.
 
-    A line wholly right of the tracks after the body row is another page
-    column, which liteparse steps over (LP L1123-L1127, L1270-L1277); a
-    region-local table cannot leave it out, so it is unconsumed
-    (`split_word`). Rows above the body row (the inferred pass's strong row,
-    or a seed below absorbed header rows) stay grid rows; each of their
-    cells goes to its matched track, as liteparse's absorption maps them
-    (L1554-L1588). When a cell is unmatched but the header walk keeps the
-    row by pdf-inspector's nearest column (`track_runs.header_start`), every
-    cell goes to its `nearest_column`; otherwise the row is unconsumed
-    (`HeaderMisaligned`, which the caller may resolve by a header stop). As in
-    that absorption (L1488-L1508), the row directly above the strong row, with
-    fewer cells than tracks, first splits its straddling cells at the tracks
-    (`_recover_merged`), kept when every label has at most
-    `_HEADER_MAX_CELL_CHARS` characters. Body rows take `_pieces_to_tracks` on
-    the inferred pass, where an unassignable row ends the run (L1131-L1143;
-    `row_overlap`), and `_normal_row` on the normal pass. On the normal
-    pass a one-cell row covering two or more tracks (LP L701-L706) can only
-    wrap: liteparse ends the run at any one-cell line past wrap pitch
-    (L1349-L1393), and the frozen control
-    `test_sparse_borderless_table_of_single_span_rows_yields_a_grid` keeps
-    only a one-column cell as its own row. Every row's cells are its gutter
-    pieces (`_row_pieces`), so a span holding several cells places one piece
-    per track. A row whose pieces cannot be placed, or outnumber the tracks,
-    is placed again with plain `split_row_cells` cells, as before the pieces
-    existed: pieces only re-place cells onto tracks the rows witness.
+    Maps each row's words to column tracks using in-span gutter pieces first
+    (falling back to ``split_row_cells`` if pieces cannot be placed). Header
+    rows above the body match tracks or use nearest-column placement when
+    admitted by ``track_runs.header_start``, raising ``HeaderMisaligned`` on
+    unmatched cells. Body rows use ``_pieces_to_tracks`` (inferred pass) or
+    ``_normal_row`` (normal pass); lines wholly right of the tracks abstain as
+    ``split_word``, and single-cell multi-track rows in the normal pass are
+    only admitted as wrapped continuations.
     """
     tol = TABLE_TRACK_TOLERANCE_PT
     col_of: dict[int, int] = {}
@@ -751,10 +660,9 @@ def column_spans(
 ) -> list[tuple[float, float]]:
     """Horizontal cell extents for borderless track columns.
 
-    Output geometry only: liteparse locates a cell by its own extent. The
-    columns tile from ``left`` to ``right``, cut midway between one column's
-    rightmost word and the next column's leftmost, and each still widens to
-    hold its own words. A column with no words uses its track range.
+    Tiles ``left`` to ``right`` midway between adjacent columns' word extents,
+    widening each column to hold its own words and falling back to its track
+    range when empty.
     """
     lefts = [
         min((w.bbox[0] for w in words if col_of[w.id] == k), default=start)
@@ -778,8 +686,8 @@ def column_spans(
 def adjacent(above: Sequence[Word], row: Sequence[Word]) -> bool:
     """Whether two visual rows are close enough to belong to one table run.
 
-    Gap in [-1.0, +2.5] line heights; overlap to one line height is allowed
-    (table-rows.md S1; LP L466-L477). Distance, not overlap, ends the run.
+    Allows vertical gaps in ``[-1.0, +2.5]`` line heights (up to one line
+    height of overlap); vertical distance, not overlap, ends the run.
     """
     return extents_adjacent(
         (min(word.bbox[1] for word in above), max(word.bbox[3] for word in above)),
@@ -788,7 +696,7 @@ def adjacent(above: Sequence[Word], row: Sequence[Word]) -> bool:
 
 
 def extents_adjacent(above: tuple[float, float], below: tuple[float, float]) -> bool:
-    """LP `table_rows_adjacent` (L466-L477) on two (top, bottom) extents."""
+    """Return whether two ``(top, bottom)`` row extents are adjacent."""
     line_height = max(above[1] - above[0], below[1] - below[0], 1.0)
     gap = below[0] - above[1]
     return -1.0 * line_height <= gap <= 2.5 * line_height

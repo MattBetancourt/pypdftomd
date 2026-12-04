@@ -79,9 +79,8 @@ _OLDSTYLE_FIGURES = "".join(chr(value) for value in range(0xF730, 0xF73A))
 _SYMBOL_PRIVATE_USE_BASE = 0xF000
 _SYMBOL_PRIVATE_USE_VALUES = re.compile("[\uf000-\uf0ff]")
 _SYMBOL_PRIVATE_USE = "".join(chr(value) for value in range(0xF000, 0xF100))
-# The Adobe Symbol built-in encoding (PDF 32000-1:2008 Annex D.5): the glyph name
-# at each code from 0x20 to 0xFF, "-" where none is encoded. pdf-inspector's
-# SYMBOL_ENCODING table gives the same text for every code.
+# Adobe Symbol built-in encoding (PDF 32000-1:2008 Annex D.5): glyph name at
+# each code from 0x20 to 0xFF, or "-" where none is encoded.
 _SYMBOL_ENCODING = (
     "space exclam universal numbersign existential percent ampersand suchthat "
     "parenleft parenright asteriskmath plus comma minus period slash zero one "
@@ -128,9 +127,8 @@ _NORMALIZED_VALUES = _OLDSTYLE_FIGURES + _SYMBOL_PRIVATE_USE
 _REPLACEMENT_CHARACTER = 0xFFFD
 _AGL_BMP_NAME = re.compile(r"uni(?:[0-9A-F]{4})+")
 _AGL_SCALAR_NAME = re.compile(r"u[0-9A-F]{4,6}")
-# Glyph names the Adobe Glyph List lacks but pdf-inspector's glyph_names.rs
-# (commit ef52f77) maps: the CMMI10 hook arrows at codes 2C and 2D. The peer
-# entries are taken as written, including their direction.
+# CMMI10 hook-arrow glyph names (codes 2C and 2D) not covered by the Adobe
+# Glyph List.
 _PEER_GLYPH_NAMES = {"arrowhookleft": "↪", "arrowhookright": "↩"}
 
 # A character origin rounded to 0.001pt; a glyph key adds its code point.
@@ -701,7 +699,7 @@ def _symbol_source(
     /Encoding. These also qualify, by exact name and with no /Encoding:
 
     - unembedded SymbolMT (TrueType or Type1), which MuPDF draws with its Symbol
-      face ("face"), as pdf-inspector's built-in encoding reads SymbolMT;
+      face ("face");
     - unembedded StandardSymL and AdobeSymbol, which MuPDF does not know and
       draws with a substitute face ("encoding");
     - an embedded simple TrueType SymbolMT, its subset tag allowed, whose
@@ -783,8 +781,8 @@ def _letter_replacements(
                 # An authored character with this value may share the key.
                 if glyph.unicode not in shifted_values:
                     replacement = _oldstyle_digit(glyph, cmap, mupdf) or original
-            # A present map may contain multi-codepoint sequences. Phase 1
-            # preserves every entry rather than interpreting a scalar lookup.
+            # A present map may contain multi-codepoint sequences; preserve
+            # every entry rather than interpreting a scalar lookup.
             elif glyph.glyph_name == original and not cmap:
                 replacement = _LETTER_STYLES[family].get(glyph.glyph_name, original)
         elif (

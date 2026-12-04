@@ -32,19 +32,13 @@ if TYPE_CHECKING:
     )
 
 
-# Chart-mark thresholds for the chart-grid table warning, set from the
-# 200-document OpenDataLoader corpus (2026-10-16): every table whose region
-# the ground truth labels Chart trips at least one signal, and no ruled or
-# shaded table the ground truth labels Table trips one; only grids rebuilt
-# from invisible shapes are flagged regardless of their label.
-# Non-axis-aligned segments shorter than this are bevels and outlined
-# glyphs (ground-truth tables carry 1.1pt ones).
+# Chart-mark thresholds separating chart grids from ruled or shaded data tables.
+# Non-axis-aligned segments shorter than this are bevels or outlined glyphs.
 _MIN_CHART_SEGMENT_PT: Final = 5.0
 # A line segment is non-axis-aligned only when both sides reach this length.
 _MIN_DIAGONAL_SIDE_PT: Final = 0.5
-# Curves narrower than this are rounded corners, legend dots, and glyph
-# outlines (corpus chart frames reach 14pt); pie, donut, and smoothed-line
-# arcs are wider.
+# Curves narrower than this are rounded corners, legend dots, or glyph outlines;
+# pie, donut, and smoothed-line chart arcs are wider.
 _MIN_CHART_CURVE_PT: Final = 20.0
 _MIN_CHART_STROKES: Final = 2
 # A filled rectangle thinner than this is a rule, not a bar or cell shading.
@@ -57,8 +51,7 @@ _WHITE_CHANNEL: Final = 0.95
 _MIN_BARS: Final = 3
 _BAR_TOLERANCE_PT: Final = 1.0
 _MAX_BAR_GAP_RATIO: Final = 3.0
-# Drawn edges shorter than this are not rules: pdfplumber's default
-# ``edge_min_length``.
+# Minimum axis-aligned segment length treated as a drawn rule, in PDF points.
 _MIN_RULE_LENGTH_PT: Final = 3.0
 
 

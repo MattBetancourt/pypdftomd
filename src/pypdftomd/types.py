@@ -39,37 +39,36 @@ DEFAULT_CACHE_SENTINEL = "..."
 
 
 def require_positive_int(value: object, name: str) -> None:
-    """Validate that an option value is a positive integer.
-
-    Args:
-        value: The value passed by the caller.
-        name: The option or parameter name used in the error message.
-
-    Raises:
-        ValueError: If ``value`` is not an ``int`` (a ``bool`` is rejected)
-            or is not positive.
-    """
+    """Raise ``ValueError`` unless ``value`` is a positive ``int`` (rejecting ``bool``)."""
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         raise ValueError(f"{name} must be a positive integer")
 
 
 def require_positive_int_dpi(value: object, name: str) -> None:
-    """Validate a resolution option.
-
-    Args:
-        value: The resolution passed by the caller.
-        name: The option name used in the error message.
-
-    Raises:
-        ValueError: If ``value`` is not an ``int`` (a ``bool`` is not one here)
-            or is not positive.
-    """
+    """Raise ``ValueError`` unless resolution ``value`` is a positive ``int``."""
     require_positive_int(value, name)
 
 
 @dataclass(frozen=True)
 class ExtractionOptions:
-    """Options governing PDF extraction behavior, caching, and OCR fallback."""
+    """Options governing PDF extraction behavior, caching, and OCR fallback.
+
+    Non-obvious fields:
+        pages: 1-indexed page selector (e.g. ``"1-3,5"``), or ``None`` for all pages.
+        workers: Explicit worker process count, or ``None`` for RAM-capped auto sizing.
+        no_heuristics: Disable heuristic corruption and wordless OCR routing
+            while keeping deterministic font warnings.
+        fast: Skip heading-tier clustering and paragraph reflow while keeping
+            reading order, tables, and embedded text.
+        include_summary: Prepend ``<!-- extraction-summary: ... -->`` on line 1;
+            applied on return so it does not split cache keys.
+        images_output: Directory for exported images; setting it bypasses the result cache.
+        output_file: Destination path for Markdown output; setting it bypasses the
+            result cache, and OCR fallback images write beside it.
+        cache_dir: Defaults to ``DEFAULT_CACHE_SENTINEL``, which resolves lazily via
+            ``PYPDFTOMD_CACHE_DIR`` (or disabled if unset); pass ``None`` to
+            explicitly disable caching.
+    """
 
     page_breaks: bool = True
     ocr_fallback: bool = False
@@ -89,7 +88,19 @@ class ExtractionOptions:
 
 @dataclass
 class PageResult:
-    """Result of extracting a single page, supporting 2-tuple unpacking."""
+    """Result of extracting a single page, supporting 2-tuple ``(page_number, text)`` unpacking.
+
+    Non-obvious fields:
+        page_number: 1-indexed document page number.
+        warnings: Per-page diagnostic flags (e.g. ``type3``, ``unmapped_glyphs``,
+            ``ocr_timeout``, ``embedded_extraction_failed``) that feed document-level
+            warnings and ``failed_pages`` reporting.
+        is_corrupted: True when text-corruption detection flags the page for OCR fallback.
+        has_meaningful_text: False when extracted text is empty or below minimum signal.
+        has_readable_words: False when extracted text lacks readable words.
+        provenance: Origin of ``text`` (``"embedded"`` or ``"ocr"`` during extraction;
+            defaults to ``"native"`` on a bare dataclass instance).
+    """
 
     page_number: int
     text: str
