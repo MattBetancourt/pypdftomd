@@ -10,9 +10,8 @@
 
 """Guarded horizontal-rule interruptions of the shared visual prose sequence.
 
-Adapted from liteparse 2.16.0 (Apache-2.0), commit 9f17a9d979a8:
-markdown_layout/hr.rs and classify.rs. Rules are non-emitting barriers here;
-table interpretation and word ownership remain unchanged.
+Rules are non-emitting barriers here; table interpretation and word ownership
+remain unchanged.
 """
 
 from __future__ import annotations

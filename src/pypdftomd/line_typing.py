@@ -1,11 +1,9 @@
 """Line typing: the text-line evidence region typing reads.
 
-Part of stage 3 of the region-first pipeline (plan
-``docs/plans/2026-10-22_region-first-redesign.md``), used by ``regions``:
-which words carry math evidence or are prose words, which lines start a
-caption, how a leaf's lines split into caption candidates, equations and
-prose, when a caption candidate is a caption, and how a caption leaves a
-ruled frame. Pure: no PyMuPDF.
+Used by ``regions`` to determine which words carry math evidence or are prose
+words, which lines start a caption, how a leaf's lines split into caption
+candidates, equations, and prose, when a caption candidate is a caption, and
+how a caption leaves a ruled frame. Pure: no PyMuPDF.
 """
 
 from __future__ import annotations
@@ -50,8 +48,7 @@ _NUMBER: Final = re.compile(r"\d+(?:[.,]\d*)?(?:[eE][+−\-]?\d+)?")
 _OPERATOR_NAMES: Final = frozenset(
     ("sin", "cos", "tan", "log", "ln", "exp", "lim", "max", "min", "sup", "inf", "det")
 )
-# Caption vocabulary: a line starting ``Table N``, ``Figure N`` or ``Fig. N``
-# (the vocabulary of the 0.2.x pdfplumber caption veto).
+# Caption vocabulary: a line starting ``Table N``, ``Figure N``, or ``Fig. N``.
 _CAPTION_START: Final = re.compile(r"(?:Table|Figure|Fig\.)\s+\d+")
 # A ``Table N`` title: the one caption a drawn frame can enclose.
 _TABLE_START: Final = re.compile(r"Table\s+\d+")

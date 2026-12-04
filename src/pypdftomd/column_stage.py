@@ -216,7 +216,7 @@ def column_splits(
 ) -> dict[int, tuple[tuple[Region, list[Word]], ...]]:
     """Replace aligned blocks with flat ordered bands and validated columns.
 
-    Preserve every decomposition admitted by the original page-global PI
+    Preserve every decomposition admitted by the page-global column cut
     route before trying a local forest. An unsplit non-table aligned block's
     fallback forest uses its owned words and drawn obstacles in its vertical
     span, so unrelated prose cannot suppress a newly supported gutter. Intersect
@@ -299,9 +299,9 @@ def column_splits(
         original = originals.get(region.id) if originals is not None else None
         if original is None:
             original = interpret_region(region, owned, text.lines, geometry)
-        # An admitted table may use only the original page-global PI path,
+        # An admitted table may use only the page-global column cut path,
         # including its membership veto. This preserves existing prose cuts
-        # without expanding them through the new local/short-column route.
+        # without expanding them through the local short-column route.
         admitted_table = any(
             result.table is not None for result in terminal_results((original,))
         )
@@ -373,8 +373,7 @@ def column_splits(
     return edge
 
 
-# Complete pdf-inspector prose evidence (ef52f77 layout.rs L478-L641).
-# Applying it before table typing to LP cuts is a local hybrid departure.
+# Prose-column validation thresholds applied to candidate column cuts.
 _PI_LINE_TOL_PT: Final = 3.0
 _PI_MIN_COLUMN_WIDTH_PT: Final = 120.0
 _PI_MIN_PROSE_LINES: Final = 8
@@ -395,18 +394,15 @@ def column_cut_validator(
     allow_lp_prose: bool = True,
     legacy_membership: bool = False,
 ) -> Callable[[Forest, Sequence[Node], Sequence[float], Sequence[ColumnCut]], bool]:
-    """Translate PI's complete prose gate and list-marker veto onto LP runs.
+    """Validate candidate column cuts using prose-evidence and list-marker guards.
 
-    PI source: ef52f77 ``layout.rs`` L478-L641, L798-L818. Items are our
-    same-source-line runs; baseline and script status come from their words.
-    A mixed base/script run counts as one item, a script-only run as zero.
-    Slot edges are gutters with the participating items' outer x extent.
-    Membership is the actual LP partition, including histogram band voting.
-    PI's original eight-line/120 pt path stays available. When no original
-    terminal table was admitted, short/narrow columns on clean density cuts
-    may instead use LP's complete anti-prose gate, including its three-line
-    minimum and relative width/fill guards. Histogram cuts keep the PI path.
-    This is a conservative pre-table hybrid, not PI's post-table pipeline.
+    Items are same-source-line runs; a mixed base/script run counts as one
+    item and a script-only run as zero. Slot edges derive from the gutters and
+    outer x extent of participating items. List-marker columns are rejected
+    first; standard eight-line/120 pt columns must also satisfy the prose
+    fill-ratio and items-per-line gates. When ``allow_lp_prose`` is enabled on
+    clean density cuts, shorter or narrower columns may qualify under the
+    three-line minimum and relative width/fill guards.
     """
 
     def run_y(run: Run) -> float:

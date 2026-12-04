@@ -48,11 +48,11 @@ def _is_title_cased(words: list[str]) -> bool:
 
 
 def _is_lowercase_fragment(stripped: str, words: list[str]) -> bool:
-    """Port pdf-inspector's lowercase clause of ``is_heading_fragment``.
+    """Return True for a lowercase-initial fragment of two words or fewer.
 
     A lowercase-initial line of two words or fewer is a mid-sentence
-    fragment, whatever its punctuation (analysis.rs L286-L302 at
-    ``ef52f77``; applied to the size path at convert.rs L1135).
+    fragment regardless of punctuation, and is rejected even on the
+    size-promoted heading path.
     """
     if len(words) > 2:
         return False
@@ -78,7 +78,7 @@ def _is_punctuated_label(stripped: str, words: list[str]) -> bool:
 
 
 def is_diagram_caption(text: str) -> bool:
-    """Recognize the selected exact pdf-inspector caption prefix after trim."""
+    """Return True when trimmed text starts with the exact ``Diagram `` prefix."""
     return text.strip().startswith("Diagram ")
 
 
@@ -105,10 +105,8 @@ def is_vetoed_heading(
     and the body-tier gate; short capitalised '.'/':' headings are then
     exempt (see ``_is_punctuated_label``). Callers set ``size_promoted``
     when the line already holds a heading size tier (at least 1.2 x body):
-    pdf-inspector's size path (convert.rs L1126-L1137, analysis.rs
-    ``detect_header_level`` L766-L815) has no terminal-punctuation veto, so
-    a terminal '.' or ':' no longer vetoes it. Its ``is_heading_fragment``
-    (analysis.rs L286-L302, applied at convert.rs L1135) still rejects a
+    a terminal '.' or ':' no longer vetoes it, while the lowercase-fragment
+    guard still rejects a
     lowercase-initial line of two words or fewer, whatever its punctuation.
     Every other veto (math, length, caption, list, table, TOC) and the ';'
     veto still apply.
@@ -118,7 +116,7 @@ def is_vetoed_heading(
         typography_gated: True when the caller emits a heading only after
             typographic evidence (heading tier and body-tier gate) passes.
         size_promoted: True when the line holds a size-promoted heading
-            tier; skips the terminal '.' / ':' veto and adds the peer's
+            tier; skips the terminal '.' / ':' veto and enforces
             lowercase-fragment rejection.
 
     Returns:
@@ -177,7 +175,7 @@ def is_structural_line(text: str) -> bool:
         return True
 
     # Figure / Table captions veto: regex ^(Figure|Fig\.|Table)\s+\d+
-    # pdf-inspector classify.rs L8-L29: Diagram is an unconditional prefix.
+    # ``Diagram `` is an unconditional case-sensitive caption prefix.
     if _CAPTION_PATTERN.match(stripped) or is_diagram_caption(stripped):
         return True
 

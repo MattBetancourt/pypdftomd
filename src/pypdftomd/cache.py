@@ -29,11 +29,9 @@ from pypdftomd.types import DEFAULT_CACHE_SENTINEL, ExtractionOptions
 #   images written beside output_file) and timeout/failure requests.
 
 
-# Default on-disk cache directory. The cache is **opt-in**: the default
-# is ``None`` (disabled) so existing callers and tests see no behavior
-# change. Pass an explicit ``cache_dir`` to ``extract_text_from_pdf``
-# to enable on-disk caching, or set the ``PYPDFTOMD_CACHE_DIR``
-# environment variable for a process-wide default.
+# Default on-disk cache directory. Caching is opt-in (default ``None``);
+# pass ``cache_dir`` to ``extract_text_from_pdf`` or set
+# ``PYPDFTOMD_CACHE_DIR`` for a process-wide default.
 def get_default_cache_dir() -> Path | None:
     """Return the default cache directory, read lazily from environment."""
     env_dir = os.environ.get("PYPDFTOMD_CACHE_DIR")
@@ -51,7 +49,7 @@ _CACHE_MAX_ENTRIES: int = 128
 # ``*.md`` only) would otherwise never clean up.
 _CACHE_TMP_MAX_AGE_SECONDS: int = 24 * 3600
 
-# Maximum age of pre-namespacing legacy ``<key>.md`` files before the
+# Maximum age of legacy ``<key>.md`` files before the
 # prune sweep removes them. Only hex-digest names are swept so unrelated
 # user ``.md`` files sharing the directory are never deleted.
 _CACHE_LEGACY_MAX_AGE_SECONDS: int = 7 * 24 * 3600
@@ -117,18 +115,6 @@ def _implementation_fingerprint(ocr_engine: str | None = None) -> str:
     inactive-backend import or subprocess side effects. Missing optional
     dependencies contribute a ``missing`` marker so the fingerprint degrades
     gracefully.
-
-    Args:
-        ocr_engine: The selected OCR engine (``"tesseract"`` or ``"rapid"``),
-            or ``None`` to fingerprint only the embedded extraction backends.
-
-    Returns:
-        str: A short hex digest summarizing the implementation/backend/model
-        state.
-
-    Raises:
-        ValueError: If ``ocr_engine`` is neither ``None``, ``"tesseract"``,
-            nor ``"rapid"``.
     """
     global _EMBEDDED_FINGERPRINT_MEMO
     if ocr_engine is None:
@@ -301,12 +287,7 @@ class ResultCache:
         return self.is_enabled()
 
     def _ensure_dir(self) -> bool:
-        """Create the cache directory if needed; return whether writes are possible.
-
-        Returns:
-            bool: True if the cache directory exists and is writable, False
-            if it cannot be created or is not writable.
-        """
+        """Create the cache directory if needed; return whether writes are possible."""
         if self.cache_dir is None:
             return False
         try:
@@ -316,39 +297,17 @@ class ResultCache:
             return False
 
     def _entry_path(self, key: str) -> Path:
-        """Return the cache file path for a key.
-
-        Args:
-            key: The cache key hex string.
-
-        Returns:
-            Path: Path to the ``pypdftomd-<key>.md`` cache file.
-        """
+        """Return the ``pypdftomd-<key>.md`` cache file path for ``key``."""
         assert self.cache_dir is not None  # noqa: S101 unreachable when callers guard with _enabled()
         return self.cache_dir / f"pypdftomd-{key}.md"
 
     def _legacy_entry_path(self, key: str) -> Path:
-        """Return the pre-namespacing cache file path for a key.
-
-        Args:
-            key: The cache key hex string.
-
-        Returns:
-            Path: Path to the legacy ``<key>.md`` cache file, checked as
-            a read fallback for one release after namespacing.
-        """
+        """Return the legacy ``<key>.md`` cache file path for read-fallback lookups."""
         assert self.cache_dir is not None  # noqa: S101 unreachable when callers guard with _enabled()
         return self.cache_dir / f"{key}.md"
 
     def _meta_path(self, key: str) -> Path:
-        """Return the cache metadata sidecar path for a key.
-
-        Args:
-            key: The cache key hex string.
-
-        Returns:
-            Path: Path to the ``pypdftomd-<key>.meta`` metadata file.
-        """
+        """Return the ``pypdftomd-<key>.meta`` metadata sidecar path for ``key``."""
         assert self.cache_dir is not None  # noqa: S101 unreachable when callers guard with _enabled()
         return self.cache_dir / f"pypdftomd-{key}.meta"
 
@@ -360,7 +319,7 @@ class ResultCache:
         modified UTF-8 content is rejected too. Unverifiable old payloads are
         cache misses. The metadata sidecar is only used for pruning. Namespaced
         entries (``pypdftomd-<key>.md``) are checked first, with a fallback to
-        legacy ``<key>.md`` files for one release after namespacing.
+        legacy ``<key>.md`` files.
 
         Args:
             key: The cache key hex string.
@@ -373,7 +332,7 @@ class ResultCache:
         try:
             entry_path = self._entry_path(key)
             if not entry_path.is_file():
-                # One-release tolerant read of pre-namespacing entries.
+                # Fallback read for legacy un-namespaced entries.
                 entry_path = self._legacy_entry_path(key)
                 if not entry_path.is_file():
                     return None
@@ -488,7 +447,7 @@ class ResultCache:
         are never deleted.
 
         Also sweeps crash-orphaned ``put`` temp files (``<key>_*.tmp``
-        older than 24h) and pre-namespacing legacy hex-digest ``<key>.md``
+        older than 24h) and legacy hex-digest ``<key>.md``
         files (older than 7 days). Both sweeps are name-pattern gated and
         best-effort. Errors during pruning are swallowed.
         """

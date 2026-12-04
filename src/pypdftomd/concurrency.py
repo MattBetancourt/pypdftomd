@@ -30,13 +30,9 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from pathlib import Path
 
-# Conservative per-worker PSS/RSS budget (MiB) for the memory-aware auto cap.
-# Calibrated against Kaggle v3 4-worker PSS measurements across real-world PDFs:
-# ~114-457 MiB/worker across OpenStax, FAA p200, ERP, ACL2022, ACL2020, and
-# budget-2025-app (~282 MiB/worker for 4-worker OCR on 568-page scans;
-# ~386 MiB marginal / ~589 MiB total per worker on ipcc-ar6-wg3 before the
-# pre-pass streaming cut). 500 MiB plus RESERVED_MB headroom keeps multi-worker
-# extraction and OCR pixmaps under budget on typical machines.
+# Conservative per-worker memory budget (MiB) for the memory-aware auto cap.
+# Combined with RESERVED_MB headroom, keeps multi-worker extraction and OCR
+# pixmaps within typical host RAM limits.
 PER_WORKER_MB = 500
 # RAM headroom (MiB) reserved for the OS, parent process, and page cache
 # before dividing the remainder among workers.
@@ -195,8 +191,7 @@ def resolve_worker_count(requested_workers: int | None, num_items: int) -> int:
         Effective worker count resolved within bounds [1, min(cpu_count, num_items, 8)],
         further capped by available RAM for the auto (None) path (or by
         UNKNOWN_MEMORY_WORKER_CAP when available RAM cannot be measured). Explicit
-        --workers requests are honored as-is: callers who measured their box
-        keep control, and tests pinning exact counts stay deterministic.
+        --workers requests are honored as-is so callers retain deterministic control.
     """
     if requested_workers is not None:
         return max(1, min(requested_workers, num_items))

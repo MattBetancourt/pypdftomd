@@ -68,61 +68,50 @@ if TYPE_CHECKING:
 # Same baseline grouping and rule snapping definitions as region typing.
 _ROW_TOLERANCE: Final = 0.5
 _RULE_JOIN_PT: Final = 3.0
-# Partial-row spacing, ported from Liteparse (run-llama/liteparse commit
-# 9f17a9d979a82eaeae5ab9e8f23fb160ed5d1b8e, crates/liteparse/src/markdown_layout/
-# tables.rs L1296-1349). Both are multiples of the row line height, which is
-# the larger of the two physical row heights and 1.0 pt.
+# Partial-row spacing thresholds, in multiples of the row line height
+# (max of the two physical row heights and 1.0 pt).
 # A multi-cell row at least this far below the previous row's bottom is sparse.
 _SPARSE_ROW_GAP: Final = 0.5
 # A partial row within this top-to-top pitch of the previous row wraps into it.
 _WRAP_PITCH: Final = 1.5
-# Row floor (prose-rejection.md S3.1-S3.2; LP L7-L11, L1411-L1415).
+# Minimum logical rows required for a table hypothesis.
 TABLE_MIN_ROWS: Final = 2
-# Row-spacing regularity cap (table-rows.md S2; LP L55, L1415-L1435).
+# Maximum coefficient of variation for borderless row spacing.
 TABLE_ROW_SPACING_MAX_CV: Final = 0.5
 # Straddle census: a span crossing an interior boundary by this margin on both
-# sides counts; the grid is rejected past the sample size and fraction
-# (table-structure.md S2.2; prose-rejection.md S3.3; LP L3657-L3661, L3814-L3819).
+# sides counts; the grid is rejected past the sample size and fraction.
 STRADDLE_MARGIN_PT: Final = 3.0
 STRADDLE_MIN_SPANS: Final = 6
 STRADDLE_MAX_FRAC: Final = 0.45
-# Fill/density gate base threshold (prose-rejection.md S3.3; LP L4083-L4085;
-# density semantics L4066-L4085).
+# Base empty-cell fraction ceiling for ruled grids.
 TABLE_MAX_EMPTY_CELL_FRACTION: Final = 0.30
 # First-column spine relaxation: a label column (>=70% filled, each cell
-# <=60 UTF-8 bytes, as liteparse's `str::len` counts) lifts the
-# empty-fraction ceiling to 0.75 (prose-rejection S3.3; LP L3162-L3180,
-# L4087-L4135).
+# <=60 UTF-8 bytes) lifts the empty-cell fraction ceiling to 0.75.
 TABLE_SPINE_MIN_FILL: Final = 0.70
 TABLE_SPINE_MAX_CHARS: Final = 60
 TABLE_MAX_EMPTY_CELL_FRACTION_WITH_SPINE: Final = 0.75
 # Long-prose-table relaxation: at least this many rows and columns, a header
 # band of the first rows covering this many columns, all bold, and one inner
-# column at the spine fill (LP L4095-L4121, L4133).
+# column at the spine fill.
 _LONG_PROSE_MIN_ROWS: Final = 5
 _LONG_PROSE_MIN_COLUMNS: Final = 3
 _LONG_PROSE_HEADER_ROWS: Final = 4
 _LONG_PROSE_MIN_HEADER_COLUMNS: Final = 3
-# Phantom collapse (table-structure.md S7.2; LP `collapse_phantom_cols`
-# L3602-L3637, `collapse_phantom_rows` L3573-L3600): a text-less column is a
-# border strip when narrower than this fraction of the median text-bearing
-# column; a text-less row when shorter than `_PHANTOM_ROW_FRACTION` of the
-# median text-bearing row.
+# Phantom border-strip thresholds: a text-less column narrower than this
+# fraction of the median text-bearing column (or text-less row shorter than
+# `_PHANTOM_ROW_FRACTION` of the median text-bearing row) is a border strip.
 _PHANTOM_COLUMN_FRACTION: Final = 0.3
 _PHANTOM_ROW_FRACTION: Final = 0.8
-# Ruled grid tolerances (LP L3143, L3184, L3656). A line reaching past the
-# grid's outer edges by more than the slack is not consumed; the rowspan mask
-# matches rules at a boundary within the cluster tolerance; a grid covering
-# more of the page than the coverage cap is a page border, not a table.
+# Ruled grid tolerances: outer x overhang slack, rule clustering tolerance,
+# and maximum page-coverage ratio before treating a frame as a page border.
 TABLE_GRID_X_SLACK_PT: Final = 6.0
 TABLE_GRID_CLUSTER_PT: Final = 2.0
-# LP column-boundary clustering floor, also the strict minimum extension
-# (LP L3154, L4267-L4310). Existing boundary clustering stays unchanged.
+# Minimum column-boundary clustering and perpendicular extension distance.
 TABLE_COL_BOUNDARY_CLUSTER_PT: Final = 6.0
 TABLE_MAX_PAGE_COVERAGE: Final = 0.95
 # Ruled grid vertical rule floor: a vertical segment or collinear cluster covering
 # less than this fraction of the table extent is a stub or icon box, not a column
-# divider (LP tables.rs L3205, L4222-L4243).
+# divider.
 RULED_VLINE_MIN_COVERAGE: Final = 0.20
 # Evidence kinds that carry drawn rules, which license row relaxations.
 _RULE_EVIDENCE: Final = ("rule_frame", "rule_band", "filled_cells")
@@ -166,12 +155,9 @@ def baseline_rows(
 def aligned_columns(rows: Sequence[Sequence[Word]]) -> tuple[float, ...]:
     """Maximal common gutters supported by at least two visual rows.
 
-    These cuts are the columns of the two-column rule-band path only
-    (liteparse's rule-band floor of two, LP L1674-L1771). A spanning
-    heading must not erase a column boundary: a word crossing a cut on both
-    sides has no column home, and the abstention allows the one bounded gap
-    split. Seeded borderless grids take liteparse's tracks instead
-    (`assign_tracks`).
+    Used for the two-column rule-band path only; wider borderless grids use
+    track assignment (``assign_tracks``). A word crossing a cut on both sides
+    has no column home so a spanning heading cannot erase a column boundary.
     """
     starts: dict[float, int] = {}
     ends: dict[float, int] = {}
@@ -277,15 +263,8 @@ def _coordinates(
 def _distinct_coordinates(values: Sequence[float]) -> int:
     """Count coordinate clusters, each within ``TABLE_GRID_CLUSTER_PT`` of its first.
 
-    Mirrors liteparse ``cluster_v_segments`` (tables.rs, pinned 9f17a9d), which
-    compares each value against the first coordinate of the current cluster
+    Compares each sorted coordinate against the first coordinate of its cluster
     rather than chaining against the previous value.
-
-    Args:
-        values: Coordinates along one axis, in any order.
-
-    Returns:
-        The number of clusters.
     """
     count = 0
     first: float | None = None
@@ -494,14 +473,10 @@ def _horizontal_barriers(
 def _column(word: Word, xs: Sequence[float]) -> int | None:
     """Column whose half-open interval holds the word's horizontal centroid.
 
-    Liteparse does not consume a line reaching past the grid's outer edges by
-    more than `TABLE_GRID_X_SLACK_PT` (LP L3656, L3693-L3706). A line overhangs
-    exactly when one of its words does, so such a word has no column, and the
-    caller abstains: an unconsumed line cannot stay outside a region-local
-    table. A word within the slack goes to the outer column, as liteparse
-    clamps a span to the grid. A word overhanging an interior divider within
-    the straddle clearance goes to the column holding its centre; the caller
-    vetoes a word crossing it further (`_straddles`).
+    Words overhanging the grid's outer edges by more than
+    ``TABLE_GRID_X_SLACK_PT`` return None so the caller abstains rather than
+    dropping owned words; words within the slack clamp to the outer column.
+    Words near an interior divider take the column holding their centroid.
     """
     slack = TABLE_GRID_X_SLACK_PT
     if word.bbox[0] < xs[0] - slack or word.bbox[2] > xs[-1] + slack:
@@ -513,13 +488,9 @@ def _column(word: Word, xs: Sequence[float]) -> int | None:
 def _has_sole_text_column(xs: Sequence[float], words: Sequence[Word]) -> bool:
     """Whether phantom border strips leave exactly one column.
 
-    Liteparse drops a column that holds no text and is narrower than
-    `_PHANTOM_COLUMN_FRACTION` of the median text-bearing column (LP
-    `collapse_phantom_cols`, L3602-L3637; the median is the upper middle,
-    falling back to all columns when none holds text). A doubled frame border
-    draws an outer rule and an inset fill rect, so a one-column table shows
-    as three or more columns around thin empty strips. Callers pass only the
-    words inside the frame's vertical extent, as LP counts only grid text.
+    Drops empty columns narrower than ``_PHANTOM_COLUMN_FRACTION`` of the
+    upper-middle text-bearing column width (such as doubled frame borders),
+    returning True when only one text-bearing column remains.
     """
     count = len(xs) - 1
     widths = [xs[i + 1] - xs[i] for i in range(count)]
@@ -585,16 +556,10 @@ def _merged_homes(
 ) -> dict[int, int]:
     """Column homes for words a divider would split out of one piece.
 
-    This is a local departure from Liteparse, whose ruled assignment first
-    buckets verified words, then splits at whitespace, and uses a whole-span
-    centre only as fallback (table-structure.md S2.1; LP L3767-L3790).
-    Frozen source-built caption controls require the phrase to stay intact
-    when a divider is not drawn through its row and the row has no geometric
-    gutter at that cut: a word crosses it or the inter-word gap is below the
-    existing gutter floor. The merged unit, within one piece, takes the column holding
-    its centre. A drawn divider and a row's real gutter keep their cut, so a
-    short header divider does not collapse the body rows below it. Only words
-    of merged units are returned; every other word keeps `_column`.
+    Keeps an unsplit phrase intact when no vertical rule is drawn through its
+    row and no geometric gutter exists at the cut, assigning the merged unit to
+    the column holding its centre. Drawn dividers and real gutters still split
+    normally. Returns overrides only for words in merged units.
     """
     homes: dict[int, int] = {}
     interior_xs = xs[1:-1]
@@ -687,17 +652,10 @@ def _wraps(
 ) -> bool:
     """Whether a borderless single-column row wraps into the row above it.
 
-    Uses liteparse's wrap test (table-rows.md S3; LP L1292-L1361). Every
-    cell aligns to a track (`table_tracks._normal_row`), and the top-to-top pitch is
-    within `_WRAP_PITCH` line heights. Liteparse measures both from the line
-    that opened the row above (``head``; `rows.last()`, L1300-L1304), not
-    from a wrapped line. Only a row
-    on one column folds here. A row on two or more columns stays a data row
-    whatever its blank cells, which is the frozen borderless blank-cell
-    control. Liteparse states that geometry cannot tell a wrap from a new
-    row, and settles multi-column continuations from text once the grid
-    exists (table-rows.md S4; LP L5032-L5055). `merge_continuations` runs
-    that pass on this path.
+    True when the row occupies a single column whose cell aligns to the track
+    and its top-to-top pitch from ``head`` (the line that opened the row above)
+    is within ``_WRAP_PITCH`` line heights. Multi-column continuations stay
+    separate here and are resolved later by ``merge_continuations``.
     """
     if len(columns) != 1 or None in columns:
         return False
@@ -714,12 +672,9 @@ def _track_overlap(
 ) -> bool:
     """Whether a column's consecutive occupied cells overlap vertically.
 
-    Main's per-track order check on ruled grids (`_track_edges` returned
-    None on `main`). Liteparse makes a ruled band one row (LP L3673-L3686)
-    and has no such test; the band subdivision is ours (docs/decisions.md,
-    track-admission departures), and the frozen
-    control `test_same_column_vertical_overlap_abstains_as_row_overlap`
-    requires two rows that overlap within one column to abstain.
+    Prevents two subdivided rows within a ruled band from overlapping vertically
+    in the same column; overlapping cells cause the caller to abstain as
+    ``row_overlap``.
     """
     return any(
         before[1] > after[0]
@@ -736,21 +691,17 @@ def _logical_rows(
 ) -> tuple[list[list[Word]], int]:
     """Group visual rows into logical rows under the adjacency window.
 
-    A non-adjacent row ends the run (LP L1278-L1280; the caller abstains as
-    `row_overlap`). Only a single-column wrap (`_wraps`) merges upward.
-    Without ``wraps`` (liteparse's inferred pass, which pushes every
-    assigned line as a row, LP L1131-L1149) nothing wraps. A row in
-    ``wrap_only`` that does not wrap ends the run. Every other row starts a
-    new logical row. Returns the groups plus the number of visual rows
-    consumed; a short count means the run broke early.
+    Ends the run at the first non-adjacent row or unwrappable ``wrap_only``
+    row (so the caller abstains as ``row_overlap``). When ``wraps`` is true,
+    only single-column wraps (``_wraps``) merge upward; every other row starts
+    a new logical row. Returns ``(groups, consumed_count)``.
     """
     logical: list[list[Word]] = []
     head: Sequence[Word] = ()
     consumed = 0
     for row in rows:
         columns = {column(word) for word in row}
-        # Liteparse measures adjacency from the line that opened the row above
-        # (`rows.last()`, LP L1278-L1280).
+        # Measure adjacency from the line that opened the previous logical row.
         if logical and not adjacent(head, row):
             break
         if logical and wraps and _wraps(head, row, columns):
@@ -793,8 +744,7 @@ def _track_edges(
     Between two occupied rows the edge is the midpoint of the track's own
     gap. Beside an empty cell the shared reference edge is clamped into the
     gap between the nearest occupied rows, or the band edge, so the column's
-    cells stay contiguous and disjoint. Distance ends runs upstream; overlap
-    within a track no longer vetoes (table-rows.md S1).
+    cells stay contiguous and disjoint.
     """
     edges = [top]
     for k, guide in enumerate(reference):
@@ -820,11 +770,8 @@ def _row_boxes(
 ) -> tuple[tuple[tuple[float, float], ...], ...]:
     """Per-row, per-column vertical cell extents within one band.
 
-    Distance decides runs upstream (`adjacent` breaks non-adjacent rows
-    into separate bands, and the caller abstains as `row_overlap`). Within
-    a band every row gets midpoint edges; rule evidence licenses per-track
-    edges, otherwise every column shares the row midpoints. Interleaving
-    rows no longer veto (table-rows.md S1).
+    Within a band every row gets midpoint edges; rule evidence licenses
+    per-track edges, otherwise every column shares the row midpoints.
     """
     interleaved = any(
         max(w.bbox[3] for w in before) > min(w.bbox[1] for w in after)
@@ -862,64 +809,18 @@ def _subdivide_runs(
 ) -> list[tuple[list[list[Word]], float, float]]:
     """Split a ruled band's visual rows into runs, one per logical row.
 
-    Each visual row's pieces (`split_row_cells`, split again where consecutive
-    words sit in different drawn columns) map to the drawn columns
-    (`match_track`), which are liteparse's ruled cells (LP L3745-L3795).
-
-    ``occupied`` is the set of columns holding a word in the grid, or None
-    when the grid has no inner row rule. A band is a drawn row when it holds
-    at most one complete line: every piece aligned to a drawn column and every
-    occupied column covered. An open outer band, whose lower edge comes from
-    the vertical rules alone, is a row like any other: liteparse extends its
-    row boundaries to the perpendicular rules' extent and buckets every line
-    by those boundaries (LP L4267-L4300, L4439-L4447, L3675-L3686). Liteparse
-    makes every band one row (LP L3673-L3686) and requires TABLE_MIN_COLUMNS = 3
-    for normal tables. A band with fewer than TABLE_MIN_COLUMNS occupied columns
-    holds parallel wrapped text or lists (control R8) rather than multi-track
-    records and is always a drawn row. In grids with at least TABLE_MIN_COLUMNS
-    occupied columns, two complete lines in one band are independently labelled
-    records (the counterexample class of control R4), so such a band keeps the
-    subdivision below.
-
-    In a drawn row every line joins the run above, as liteparse's and
-    pdf-inspector's ruled assignment put every line between two drawn row
-    edges in one row (table-rows.md S7; LP L3673-L3686). In-band partial
-    rules and the value and sparse-row tests below do not apply. Only a far
-    line, whose top lies more than `_WRAP_PITCH` line heights below the top
-    of the line above, can start a run, and only when it is a second record
-    in a cell the run already holds: a piece is unaligned, or maps to a
-    column that holds a word in the run (a local guard the frozen control
-    ``inside`` in `scripts/evaluate_ruled_row_cell_semantics.py` requires: a
-    lone line far below a record, landing in a filled cell, is its own row).
-    A far line that lands only in columns still empty in the run is another
-    vertical alignment of the same record (a middle-aligned value) and joins
-    it. A far line in a filled cell also joins when it reads as that cell's
-    wrapped tail (`_far_wrap`): it lies within liteparse's row adjacency
-    window of the line above, and each piece in a filled column passes
-    liteparse's text continuation terms against that column's last line.
-
-    Otherwise bands are row groups, not rows: rules under-specify rows when
-    horizontal strokes do not span the full width. Liteparse's line order
-    applies (table-rows.md S3; LP L1292-L1406). A row on every track is
-    always a new row (LP L1391-L1407). A partial on two or more distinct
-    tracks starts a new row past the sparse gap. A partial folds into the row
-    above only within wrap pitch with every piece aligned (LP L1349-L1360);
-    where liteparse would end the run (L1361, L1391-L1393) the line starts a
-    row, since a ruled grid consumes every line in its band (L3673-L3686). A
-    fold is also blocked when one of its cells is value-like: numbers never
-    soft-wrap, so a partial carrying a value is a data row (liteparse's
-    continuation value veto, table-rows.md S4; LP L5119-L5126; a local
-    guard the control `test_frame_only_partial_row_at_normal_pitch_stays_
-    its_own_row` requires). A horizontal rule between the rows in the row's
-    own columns is a row boundary (a local guard main's frozen control
-    `test_sparse_row_below_a_row_rule_is_not_a_continuation` requires).
-    Returns per-run rows plus tight top/bottom edges.
+    Treats a band as a single drawn row when it has fewer than
+    ``TABLE_MIN_COLUMNS`` occupied columns or at most one complete line,
+    splitting only on a far line (> ``_WRAP_PITCH``) landing in an already
+    filled column that is not a wrapped tail (``_far_wrap``). Otherwise
+    subdivides row groups on complete lines, sparse multi-track gaps, value-like
+    partials, or partial horizontal rules between rows. Returns per-run rows
+    and tight ``(top, bottom)`` edges.
     """
     ranges = [(xs[i], xs[i + 1]) for i in range(len(xs) - 1)]
     analysed = []
     for row in band:
-        # A piece spanning a drawn divider splits by each word's own column,
-        # as liteparse buckets a span crossing ruled columns (LP L3763-L3777).
+        # Split pieces that cross a drawn column divider by each word's column.
         pieces = tuple(
             tuple(group)
             for piece in split_row_cells(row)
@@ -959,9 +860,8 @@ def _subdivide_runs(
                 and not _far_wrap(above, row, pieces, mapping, last_text, line_tracks)
             )
         elif runs:
-            # Liteparse's partial-line terms read the line that opened the
-            # row above (`rows.last()`, LP L1300-L1305); the local rule split
-            # below reads the line just above.
+            # Pitch/gap checks compare against the run's opening line; rule
+            # separation below checks the immediately preceding line.
             head = runs[-1][0]
             head_bottom = max(w.bbox[3] for w in head)
             prev_bottom = max(w.bbox[3] for w in runs[-1][-1])
@@ -1015,9 +915,8 @@ def _subdivide_runs(
 def _row_spacing_cv(tops: Sequence[float]) -> float:
     """Coefficient of variation of top-to-top pitches; 0 under three rows.
 
-    Ports liteparse's `row_spacing_cv` (table-rows.md S2; LP L479-L496): the
-    population deviation over the mean, and infinity, which rejects, when the
-    mean pitch is not positive (L490-L493).
+    Returns population standard deviation divided by mean pitch, or ``inf``
+    when the mean pitch is non-positive.
     """
     if len(tops) < 3:
         return 0.0
@@ -1038,27 +937,11 @@ def _far_wrap(
 ) -> bool:
     """Whether a far line in a drawn row's filled cell is that cell's wrapped tail.
 
-    Liteparse settles wrap against new row from text once the cells exist
-    (table-rows.md S4; LP L5032-L5055), and its ruled grid keeps every line
-    of a band in one row (LP L3673-L3686). The far line must stay within
-    liteparse's row adjacency window of the line above (`adjacent`; LP
-    L466-L477): a line beyond it is not part of the same run, which keeps a
-    lone line set well below a complete record its own row (frozen control
-    ``inside``). Every piece must be aligned.
-
-    Ports these terms of liteparse's `is_continuation_row` (LP L5101-L5130)
-    for the far line: its filled columns are a subset of the columns filled
-    in the line above; no piece is value-like (numbers and ``1.2`` style
-    labels never soft-wrap, LP L767-L786); no piece is a bare integer under
-    a cell with no letters (`bare_integer_under_no_letters`); and each
-    piece reads as a soft wrap of its column's last line (`soft_wrap`, LP
-    L5136-L5143).
-
-    One departure: liteparse requires the first cell to be blank, which would
-    keep the lowercase wrapped lines of document 120 in column 0 as rows. A
-    piece in the first column joins only when it starts with a lowercase
-    letter, so a second record there (``Beta`` under ``Alpha``, ``2. Beta``)
-    stays a row. Pieces in later columns carry only the terms above.
+    Requires the line to stay within the row adjacency window of the line above,
+    align every piece to a subset of the preceding line's columns, contain no
+    value-like cell or bare integer under a non-lettered cell, and soft-wrap
+    each column's text. A first-column piece joins only if it starts lowercase
+    so a new record label starts its own row.
     """
     if None in mapping or not adjacent(above, row):
         return False
@@ -1081,10 +964,8 @@ def _far_wrap(
 def _has_spine(rows: Sequence[Sequence[Sequence[Word]]]) -> bool:
     """Whether the first column is a label spine licensing sparse cells.
 
-    (prose-rejection.md S3.3; LP L4087-L4094.) ≥70% of first-column cells
-    filled, each ≤60 UTF-8 bytes: liteparse measures the cell text with
-    Rust's `str::len`, which counts bytes. The cell text is its words joined
-    by single spaces.
+    True when at least 70% of first-column cells are filled and each joined
+    cell text is at most 60 UTF-8 bytes.
     """
     if not rows:
         return False
@@ -1101,11 +982,8 @@ def _has_spine(rows: Sequence[Sequence[Sequence[Word]]]) -> bool:
 def _span_extents(words: Sequence[Word]) -> list[tuple[float, float]]:
     """Horizontal extent of each MuPDF span holding the words' visible glyphs.
 
-    Liteparse's census counts PDFium text spans (LP L3707-L3743). The nearest
-    input in our model is the MuPDF span, a same-font run of one line, read
-    through ``Word.span_runs``. Whitespace glyphs are not in any word, as
-    liteparse skips whitespace-only spans. A word without recorded runs adds
-    no span, as liteparse's span-less lines skip the census (L3714-L3726).
+    Reads visible non-whitespace runs via ``Word.span_runs``; words without
+    recorded span runs contribute no span to the straddle census.
     """
     extents: dict[int, tuple[float, float]] = {}
     for word in words:
@@ -1131,13 +1009,11 @@ def _extend_ruled_columns(
     top: float,
     bottom: float,
 ) -> tuple[float, ...]:
-    """LP perpendicular column extension (L4267-L4310, L4387-L4399).
+    """Extend ruled columns outward to horizontal stroke endpoints.
 
-    Our region-local frame replaces LP's connected rule component: horizontal
-    strokes overlap the existing columns, lie within the vertical extent and
-    are clipped to the owned region. Both endpoint medians use this same pool.
-    Owned MuPDF span extents replace PDFium spans. Existing snapped boundaries
-    remain intact; LP's later mean clustering and gutter collapse are deferred.
+    Uses horizontal strokes overlapping the existing columns within the
+    region's vertical extent (clipped to the region) and owned span extents to
+    extend outer edges while keeping existing snapped boundaries intact.
     """
     horizontal = [
         (max(region[0], rule.bbox[0]), min(region[2], rule.bbox[2]))
@@ -1172,8 +1048,8 @@ def _straddle_frac(
 ) -> float:
     """Fraction of spans crossing an interior boundary by the census margin.
 
-    (table-structure.md S2.2; LP L3737-L3743.) A span counts when its extent,
-    inset by the margin at both ends, still reaches across a divider.
+    A span counts when its extent, inset by the margin at both ends, still
+    reaches across a divider.
     """
     if not dividers or not spans:
         return 0.0
@@ -1190,11 +1066,9 @@ def _long_prose_table(
 ) -> bool:
     """Whether a sparse ruled grid is a long-prose table under a bold header.
 
-    Ports liteparse's `long_prose_table` (LP L4095-L4121): at least five rows
-    and three columns, the first four rows together fill at least three
-    columns with every filled cell bold, and some inner column is at the
-    spine fill. A cell is bold when every line feeding it is all bold, as
-    liteparse clears a cell's flag for any line that is not (L3720-L3792).
+    True when the grid has at least five rows and three columns, the first four
+    rows fill at least three columns with all-bold cells, and at least one
+    inner column meets the spine fill threshold.
     """
     if len(rows) < _LONG_PROSE_MIN_ROWS or len(rows[0]) < _LONG_PROSE_MIN_COLUMNS:
         return False
@@ -1216,16 +1090,9 @@ def _rowspan_mask(
     """Per-cell 'merged with the cell above' mask, read from the rules.
 
     A boundary with no horizontal stroke across the column continues a
-    rowspan only while a vertical rule runs through it (table-structure.md
-    S2.2; LP L4011-L4052). Liteparse tests the drawn row boundaries of its
-    grid, never text positions. Each row's top boundary is a ``(upper,
-    lower)`` span: a band's drawn top edge is a single y. A run that
-    subdivides a band has no drawn edge, so its boundary is the gap between
-    the runs, where a partial-width rule may stroke some columns. Rules match
-    within ``TABLE_GRID_CLUSTER_PT`` (LP L3143). A stroke counts when it covers
-    the column's centre, not the whole column, so a cell rule inset by its
-    padding still closes the cell (LP L4041-L4050). Used ONLY as a density
-    excuse, never to merge rows or emit spans.
+    rowspan only while a vertical rule runs through it. Rules match within
+    ``TABLE_GRID_CLUSTER_PT`` and close a cell when covering its horizontal
+    centre. Used only as a density excuse, never to merge rows or emit spans.
     """
     tol = TABLE_GRID_CLUSTER_PT
     mask = [[False] * (len(edges) - 1) for _ in range(len(boundaries))]
@@ -1270,19 +1137,12 @@ def _two_row_plausible(
     region: BBox,
     lines: Sequence[TextLine],
 ) -> bool:
-    """Liteparse's plausibility gates for a header over one body row.
+    """Validate plausibility of a two-row borderless run (header + one body row).
 
-    Ports `two_row_run_plausible` (LP L1207-L1238) whole. The run needs a
-    header (L1208-L1214): the rows above the strong row stand in for
-    liteparse's absorbed header lines, each column's cells joined top to
-    bottom by single spaces (L1576-L1587). The run must be isolated: the
-    page line just above its first row and the one just below its last row
-    are not table-adjacent to it (L1216-L1221). A region-local run is the
-    whole region, so these are the nearest page lines (``lines``, every
-    decoded line of the page) outside the region, in baseline order, that
-    overlap the region horizontally. At least `TABLE_MIN_COLUMNS` header
-    cells are filled, and each starts with a capital or an ASCII digit and
-    does not end in ``,`` or ``;`` (L1223-L1238).
+    Requires at least one header row above the body, vertical isolation from
+    neighbouring page lines outside the region, and at least
+    ``TABLE_MIN_COLUMNS`` filled header cells starting with an uppercase letter
+    or ASCII digit and not ending in ``,`` or ``;``.
     """
     by_line = {line.id: line for line in lines}
     owned = {word.line_id for row in rows for word in row}
@@ -1332,8 +1192,7 @@ def _without_header_frame(rules: Sequence[Rule], frame: BBox) -> tuple[Rule, ...
 
     A frame rule lies inside the frame's box grown by ``_RULE_JOIN_PT``, the
     tolerance region typing joined it with; any rule outside, a body rule
-    included, stays. Liteparse sees no frame here: the header lines join the
-    borderless run.
+    included, stays.
     """
     grown = (
         frame[0] - _RULE_JOIN_PT,
@@ -1364,21 +1223,11 @@ def build_table_hypothesis(
     Drawn vertical separators take precedence over inferred ones. On the
     ruled path a word past the grid's outer slack has no column, and a word
     crossing an interior divider by more than `_RULE_JOIN_PT` on both sides
-    vetoes the grid, as on `main`. With no vertical divider the columns are
-    liteparse's borderless tracks: its inferred pass runs first, and when it
-    bails the normal pass seeds them from the first row (LP L1786-L1795).
-    Each row's cells take liteparse's track assignment. Only the two-column
-    path uses common-gutter cuts, where a word crossing a cut vetoes the
-    grid. On ruled grids the span straddle census also rejects systematic
-    crossing (table-structure.md S2.2; LP L3657-L3661, L3737-L3743). A
-    region with ``rule_band`` evidence keeps its full-width horizontal rules
-    as row separators. When neither pass yields a table, liteparse's two-row
-    last-resort pass retries the inferred pass with its two body-length
-    gates lifted (LP L1831-L1895); a header over one body row must then pass
-    `_two_row_plausible`. Liteparse runs it only in the gaps where no table
-    was found and keeps only a run inside the gap: here the gap is the
-    region, and a run that does not hold the whole region leaves the first
-    abstention in place.
+    vetoes the grid. Without vertical dividers, columns come from borderless
+    tracks (inferred pass first, then first-row normal pass), except for
+    two-column ``rule_band`` regions which use common-gutter cuts. If neither
+    pass succeeds, a two-row fallback retries inferred tracks with body-length
+    floors lifted, subject to ``_two_row_plausible``.
     """
     hypothesis = _hypothesis(region, words, lines, geometry, True, False)
     if hypothesis is None:
@@ -1401,10 +1250,9 @@ def _painted_phantom_bands(
 ) -> set[int]:
     """Interior empty paint strips, guarded against authored blank cells.
 
-    Liteparse's empty/short physical-row test uses the upper-middle populated
-    height. A strip must additionally be below the distinct-line median in
-    *each* nearest populated band. Full fill-edge coverage licenses deletion;
-    explicit boundaries, including a bounded cell beside a rowspan, veto it.
+    A strip is phantom padding only if shorter than the upper-middle populated
+    height and below the distinct-line median in each nearest populated band,
+    with full fill-edge coverage and no explicit cell boundary vetoing it.
     Outer bands retain the frame's geometry even when they contain no words.
     """
     populated = [i for i, band in enumerate(bands) if band]
@@ -1473,12 +1321,9 @@ def _hypothesis(
 ) -> TableHypothesis | None:
     """`build_table_hypothesis` with or without the inferred pass.
 
-    None means the inferred pass bailed after assignment (LP L1151-L1168),
-    so the caller runs the normal pass. With ``two_row`` (the two-row
-    last-resort pass, LP L1831-L1895) None also means that pass found no
-    inferred tracks or a header over one body row failed its plausibility
-    gates (L1186-L1188). ``single_column_ok`` off forces a borderless
-    evaluation; only the track-count check below turns it off.
+    Returns None when the inferred pass bails so the caller can fall back to
+    the normal pass, or when ``two_row`` fails track inference or plausibility.
+    Setting ``single_column_ok=False`` forces borderless evaluation.
     """
 
     def failed(reason: AbstentionReason) -> TableHypothesis:
@@ -1495,15 +1340,9 @@ def _hypothesis(
         region, words, geometry, rules, vertical, xs, x0, y0, x1, y1, single_column_ok
     )
     visual_rows = baseline_rows(words, by_line)
-    # Departure from liteparse, which builds a one-column ruled grid whenever
-    # it has three rows: when a framed region's text seeds three or more
-    # column tracks and the borderless pass reads it as a table of at least
-    # `TABLE_MIN_COLUMNS` columns, that multi-column table wins over the
-    # one-column frame. The cited counterexample control is the frozen
-    # `callout-label-value-faithful` (0.2.8 keeps a multi-column table;
-    # docs/decisions.md, "Prefer a multi-column track table over a one-column
-    # frame"). Otherwise, including when the borderless pass declines, the
-    # one-column result stands.
+    # When a one-column ruled frame contains text that seeds a valid
+    # multi-column borderless table (>= TABLE_MIN_COLUMNS), prefer that
+    # multi-column table; otherwise keep the one-column frame.
     if not single_column_ok:
         ruled = False
         single_column = False
@@ -1519,18 +1358,13 @@ def _hypothesis(
                 and len(tracked.table.rows[0]) >= TABLE_MIN_COLUMNS
             ):
                 return tracked
-    # Two-column path: liteparse relaxes its column floor to two only inside a
-    # rule band (tables.rs L1674-L1771; prose-versus-table-rejection.md S3.1,
-    # S3.5). Elsewhere its normal pass needs three seed cells and its inferred
-    # pass three tracks, so a borderless two-column region is not a table. When
-    # a `rule_band` region has no track seed and the common gutters give
-    # exactly two columns, they are the columns, with no spacing-CV gate.
+    # Inside a rule band with no track seed, allow a two-column common-gutter
+    # cut without a spacing-CV gate; borderless regions require three columns.
     two_column = False
     banded_inferred = False
     seeded = None if ruled else seed_tracks(visual_rows, inferred, two_row)
     if two_row and seeded is None:
-        # The two-row pass is liteparse's inferred pass alone (LP L1856);
-        # with no inferred tracks it finds nothing.
+        # The two-row fallback runs only on inferred tracks.
         return None
     if not ruled and seeded is None:
         if "rule_band" not in region.evidence:
@@ -1560,14 +1394,11 @@ def _hypothesis(
         _homed_column, xs=xs, homes=homes
     )
     if seeded is not None:
-        # The columns are the tracks (LP L1253-L1255, L1058-L1059), and each
-        # row's cells take liteparse's assignment (`assign_tracks`).
+        # Borderless columns come from track seeding and per-row assignment.
         assigned = assign_tracks(visual_rows, seeded)
         if isinstance(assigned, HeaderMisaligned):
-            # A header row that fails alignment is not part of the table:
-            # liteparse's absorption stops at the first such line
-            # (`track_runs.header_start`). The rows below it are the table, so
-            # the caller cuts at the gap under the stop and interprets each part.
+            # Stop header absorption at the first misaligned header row and
+            # split at the gap below it so the body rows below stay a table.
             kept = header_start(visual_rows, seeded.body, seeded.ranges)
             above = [w for row in visual_rows[:kept] for w in row]
             below = [w for row in visual_rows[kept:] for w in row]
@@ -1590,16 +1421,9 @@ def _hypothesis(
             return failed("too_few_columns")
         if any(_column(word, xs) is None for word in words):
             return failed("split_word")
-        # A word reaching past an interior divider on both sides has no
-        # column home. On a drawn divider this is main's split-word veto at
-        # `_RULE_JOIN_PT` (frozen controls `test_split_word_abstains_and_
-        # returns_each_word_as_ordered_text`, `test_padded_grid_divider_
-        # still_vetoes_a_split_word`, `test_word_straddling_a_divider_by_
-        # more_than_the_clearance_abstains`). Liteparse instead assigns an
-        # unsplittable piece by its centre and leaves systematic crossing to
-        # the straddle census (table-structure.md S2.1-S2.2; LP L3767-L3790,
-        # L3657-L3661); the controls are the recorded counterexample. The
-        # two-column path's gutter cuts keep the track tolerance.
+        # Veto grids where a word reaches past an interior divider on both
+        # sides beyond clearance (`_RULE_JOIN_PT` for drawn dividers,
+        # `TABLE_TRACK_TOLERANCE_PT` for two-column gutter cuts).
         if ruled:
             if any(_ruled_straddles(word, xs, rules) for word in words):
                 return failed("split_word")
@@ -1650,14 +1474,10 @@ def _hypothesis(
     bounds: list[tuple[float, float]] = []
     # Per row: whether it starts a drawn band, a horizontal rule above it.
     drawn_starts: list[bool] = []
-    # Single-column route only: a blank band shorter than this is a phantom
-    # row (LP `collapse_phantom_rows`) and leaves the output.
+    # Single-column route: blank bands shorter than this are phantom padding.
     thin_limit = 0.0
-    # Liteparse's row assignment (LP L3673-L3686, L3729-L3732): a line whose
-    # centre-y lies outside the grid is not consumed, so its words stay
-    # homeless and the conservation check below abstains. Each word (our
-    # span) then goes to the band holding its own centre-y, clamped to the
-    # grid. Intervals are closed and the first match wins (`find_bucket`).
+    # Assign each line whose centre-y lies inside the grid to the first
+    # band covering each word's clamped centre-y; out-of-grid lines abstain.
     bands: list[list[tuple[Word, ...]]] = [[] for _ in range(len(ys) - 1)]
     for row in visual_rows:
         middle = (min(w.bbox[1] for w in row) + max(w.bbox[3] for w in row)) / 2
@@ -1672,15 +1492,9 @@ def _hypothesis(
             by_band.setdefault(index, []).append(word)
         for index, band_words in by_band.items():
             bands[index].append(tuple(band_words))
-    # Liteparse's ruled grid needs at least three row boundaries (LP
-    # L4468-L4478) and, after it drops text-less border strips, at least two
-    # rows (LP L4506-L4518); only then is each drawn band a row (LP
-    # L3673-L3686). Our path keeps blank bands, so the second gate counts
-    # bands with words. An open outer band holding words is liteparse's
-    # extended boundary row (`extend_to_perpendicular_extent`, LP
-    # L4267-L4300, called at L4408-L4436 before the L4468 gate) and counts;
-    # text-less border strips are its phantom rows and do not, so a doubled
-    # frame border has three boundaries but one text band.
+    # A ruled grid treats each drawn band as a row only when it has at least
+    # three row boundaries and at least two text-bearing bands (open outer
+    # bands with words count; empty border strips do not).
     boundaries = sum(
         1 for y in horizontal if y0 - _RULE_JOIN_PT <= y <= y1 + _RULE_JOIN_PT
     )
@@ -1734,10 +1548,8 @@ def _hypothesis(
             if _track_overlap(runs, column, count):
                 return failed("row_overlap")
             logical.extend(runs)
-            # The runs tile the band from its top edge to its bottom edge,
-            # as on `main`: cell boxes are geometry, not tight word boxes
-            # (frozen control `test_ruled_padding_is_not_a_column_but_
-            # bounded_outer_blanks_survive`).
+            # Tile subdivided runs across the full band height so cell boxes
+            # reflect drawn band geometry rather than tight word bounds.
             boxes.extend(_row_boxes(runs, column, count, top, bottom, True))
         else:
             grouped, consumed = _logical_rows(
@@ -1756,8 +1568,7 @@ def _hypothesis(
     if {word.id for row in logical for word in row} != ids:
         return failed("split_word")
     if single_column:
-        # LP's phantom eligibility applies to physical bands, before our
-        # baseline subdivisions; the row floor counts the bands that survive.
+        # Evaluate phantom-row eligibility on physical bands before subdivision.
         heights = [b - a for a, b in itertools.pairwise(ys)]
         populated = [
             height for height, band in zip(heights, bands, strict=True) if band
@@ -1780,8 +1591,8 @@ def _hypothesis(
         > TABLE_ROW_SPACING_MAX_CV
     )
     if seeded is not None and seeded.inferred and (len(logical) < 2 or irregular):
-        # The inferred pass bails to the normal pass on too few rows or
-        # irregular spacing (LP L1151-L1154, L1165-L1168).
+        # Bail from the inferred pass to the normal pass on too few rows or
+        # irregular row spacing.
         return None
     if (
         two_row
@@ -1791,16 +1602,14 @@ def _hypothesis(
             visual_rows, seeded.body, column, count, region.bbox, lines
         )
     ):
-        # Only a run that exists because the two-row relaxation fired, one
-        # body row under a header, meets the plausibility gates (LP L1186).
+        # A two-row fallback run with one body row under a header must pass
+        # the plausibility gates.
         return None
     if len(logical) < 2:
         return failed("too_few_rows")
     if irregular:
-        # GridFallback equivalent: fall through to downstream prose handling
-        # (table-rows.md S2; LP L1415-L1435). Borderless-only: liteparse's
-        # ruled path (`build_ruled_table_from`, L4375-L4633) has no CV test;
-        # the inferred pass's CV bail (L1165-L1168) is borderless too.
+        # Reject borderless grids with irregular row spacing; ruled grids rely
+        # on drawn boundaries rather than spacing CV.
         return failed("row_overlap")
     cell_words = tuple(
         tuple(
@@ -1809,10 +1618,8 @@ def _hypothesis(
         for row in logical
     )
     if not ruled:
-        # Text-level continuation folds wrapped rows into their predecessor
-        # after the grid exists (table-rows.md S4; LP L5032-L5055). Liteparse
-        # merges every finished table (L5024-L5028); the ruled grid merges
-        # after its gates, below.
+        # Fold borderless text-continuation rows into their predecessor; ruled
+        # grids run the same merge after density and straddle gates below.
         merged, groups = merge_continuations(
             [[cell for cell in row] for row in cell_words]
         )
@@ -1832,18 +1639,12 @@ def _hypothesis(
         len(census) >= STRADDLE_MIN_SPANS
         and _straddle_frac(census, xs[1:-1]) > STRADDLE_MAX_FRAC
     ):
-        # Straddle census, ruled grids only (LP L4502 is its only caller):
-        # past the 6-span sample floor, a >45% fraction of spans crossing
-        # interior boundaries by 3pt on both sides rejects the grid
-        # (table-structure.md S2.2; LP L3657-L3661, L3737-L3743, L3806-L3819).
+        # Straddle census (ruled grids only): past the 6-span sample floor,
+        # reject when >45% of spans cross interior dividers by 3 pt on both sides.
         return failed("split_word")
-    # Index compaction, column side: drop all-empty bands and renumber the
-    # surviving offsets (table-structure.md §1.5; DM tf_predictor.py
-    # L468-L480; Arm B table_cells_2d.py:564-579). `kept` is the used_cols
-    # survivor list: a borderless strip survives only with words, while a
-    # ruled column also survives on two physical boundaries across the row
-    # extent. A divider alone does not make the region padding a bounded
-    # blank cell.
+    # Column compaction: drop empty borderless strips and unbounded ruled
+    # padding; keep ruled empty columns only when bounded by two physical
+    # vertical rules across the row extent.
     # Take the widest track extent across the band edges.
     extent_top = min(box[0] for box in boxes[0])
     extent_bottom = max(box[1] for box in boxes[-1])
@@ -1864,17 +1665,9 @@ def _hypothesis(
         1 if single_column else 2 if ruled or two_column else TABLE_MIN_COLUMNS
     ):
         return failed("too_few_columns")
-    # Index compaction, row side: drop all-empty logical rows — no words in
-    # any kept column — except ruled geometry-backed blank bands, which stay
-    # as grid structure unless they are guarded interior paint padding
-    # (table-structure.md §1.5; DM tf_predictor.py
-    # L468-L480; Arm B table_cells_2d.py:564-579). Word conservation means a
-    # row with words always lands in a kept column, so only wordless rows
-    # compact away; retained geometry-backed blanks stay in the output but out of
-    # the fill/spine denominators (see stat_rows below). The xs/ys rebuild
-    # has no further 1D counterpart: boxes already carry the row edges, and
-    # xs stays full with kept-indexed selection (coordinates, not offsets,
-    # so no stale-offset hazard).
+    # Row compaction: drop wordless logical rows except geometry-backed blank
+    # bands (unless guarded interior paint padding). Retained blank bands stay
+    # in the output grid but are excluded from density/spine denominators.
     kept_rows = [
         r
         for r in range(len(cell_words))
@@ -1893,17 +1686,10 @@ def _hypothesis(
     if ruled:
         bounds = [bounds[r] for r in kept_rows]
         drawn_starts = [drawn_starts[r] for r in kept_rows]
-    # Density gate, ruled grids only (LP L4575 is its only caller): past the
-    # empty-fraction ceiling the grid is prose, not a table (prose-rejection.md
-    # S3.3; LP L4056-L4135). A first-column spine (>=70% filled, each cell
-    # <=60 chars) lifts the ceiling to 0.75; a long-prose table under a bold
-    # header passes at any fraction. Counted over non-padding cells only:
-    # rule-bounded outer blank columns and fully empty bands stay in the
-    # output (geometry-backed blanks) but out of the denominator, as Docling
-    # compacts all-empty rows and columns before its statistics (§1.5,
-    # tf_predictor L468-L480). Liteparse counts every row and column left by
-    # its phantom collapse (L4066); the frozen blank-geometry controls are the
-    # recorded reason (docs/decisions.md, track-admission departures).
+    # Density gate (ruled grids only): reject sparse frames above the empty-cell
+    # ceiling (lifted to 0.75 with a dense first-column label spine, or bypassed
+    # for bold-headed long-prose tables). Excludes geometry-backed blank outer
+    # columns and empty bands from the denominator.
     if ruled:
         stat_cols = list(kept)
         while (
@@ -1920,10 +1706,8 @@ def _hypothesis(
             and v_index.covers(xs[stat_cols[-1] + 1], extent_top, extent_bottom)
         ):
             stat_cols.pop()
-        # A spanned cell excuses itself only when the head of its merged run
-        # carries text (table-structure.md S2.2; LP L4066-L4085). The mask
-        # reads the drawn row boundaries, not the runs' word tops (LP
-        # L4011-L4052).
+        # Excuse empty spanned cells only when the head of their vertical merge
+        # carries text, using drawn row boundaries rather than word tops.
         mask_full = _rowspan_mask(rules, xs, bounds)
         mask = [[row[c] for c in stat_cols] for row in mask_full]
         stat_rows = [
@@ -1956,19 +1740,13 @@ def _hypothesis(
     )
     selected = tuple(tuple(row[col] for col in kept) for row in cell_words)
     if ruled:
-        # Liteparse folds continuation rows in every finished table, after
-        # its gates (LP L5024-L5028); the borderless path merged above.
+        # Fold continuation rows in finished ruled tables after density gates.
         merged, groups = merge_continuations(
             [list(row) for row in selected],
             header_rule_below=len(drawn_starts) > 1 and drawn_starts[1],
         )
-        # Liteparse's `ys.len() < 3` gate calls a grid with no inner row
-        # boundary "just a callout box" (LP L4463-L4478), and its row floor
-        # (L4506-L4518) wants two rows. Its raw gate fails frozen
-        # frame-only controls, so the rule is counted on our subdivided,
-        # merged rows: a frame with fewer than three row boundaries and one
-        # final row is a callout (docs/decisions.md, "Reject one-row frames
-        # with two row boundaries as callout boxes").
+        # Reject single-row frames with no inner horizontal boundary (< 3 row
+        # edges and 1 final row) as callout boxes rather than tables.
         if len(merged) < 2 and boundaries < 3:
             return failed("too_few_rows")
         cell_boxes = tuple(
@@ -2038,11 +1816,9 @@ def _vertical_rule_columns(
 ) -> tuple[tuple[Rule, ...], list[float], tuple[float, ...]]:
     """Phase 2 of `_hypothesis`: (rules, vertical, xs), decorative stubs dropped."""
     v_rules = [r for r in rules if r.orientation == "v"]
-    # Liteparse cluster_v_segments (L3313) and filter_short_vlines (L4222-L4243):
-    # Collinear vertical segments within TABLE_GRID_CLUSTER_PT (2.0 pt) merge
-    # into contiguous spans. Clusters covering less than RULED_VLINE_MIN_COVERAGE
-    # (20%) of the region height are decorative stubs when at least three
-    # multi-column boundaries survive (two boundaries is one column, not a grid).
+    # Merge collinear vertical segments within TABLE_GRID_CLUSTER_PT into
+    # contiguous spans; drop decorative stubs covering < RULED_VLINE_MIN_COVERAGE
+    # of region height whenever at least three column boundaries survive.
     v_clusters: list[tuple[float, list[tuple[float, float]], list[Rule]]] = []
     for r in sorted(v_rules, key=lambda r: (r.bbox[0] + r.bbox[2]) / 2):
         mid_x = (r.bbox[0] + r.bbox[2]) / 2
@@ -2143,10 +1919,9 @@ def _ruled_frame(
                     covered = all(
                         _covers_rule(rules, x, edges[0], edges[-1]) for x in frame
                     )
-                    # Sides that do not span the edges (intermittent fill
-                    # edges) are not a frame: as for a phantom collapse, the
-                    # region goes on to the borderless tracks, which is
-                    # liteparse's fall-through to its borderless pass.
+                    # Sides that do not span the full vertical edges (e.g.
+                    # intermittent fill edges) are not a frame; fall through
+                    # to borderless tracks.
                     if covered:
                         xs = frame
                         x0, x1 = frame
@@ -2171,31 +1946,19 @@ def _ruled_frame(
                 bounded[0] <= (w.bbox[0] + w.bbox[2]) / 2 <= bounded[1] for w in words
             )
         ):
-            # A lone pair of side rules that did not admit a one-column frame
-            # leaves one text column. Region padding beyond them with no word
-            # in it is not a column (liteparse collapses text-less columns),
-            # so the grid is not ruled and the track pass runs.
+            # A lone pair of side rules without a valid one-column frame leaves
+            # only empty region padding outside it; fall back to borderless tracks.
             xs = bounded
     ruled = len(xs) >= 3 or single_column
-    # Liteparse forms a ruled grid only from a component with at least two
-    # horizontal and two vertical segments (`find_grid_components`, LP L3395 and
-    # L4899). Only the vertical half is ported: a region whose drawn vertical
-    # rules form fewer than two distinct clusters is not ruled, so a shaded box
-    # showing one edge no longer reads as a grid. The horizontal half is not
-    # ported: with liteparse's fall-through it regresses chart labels (failure
-    # type B, cut-first layout) and with abstention it breaks the frozen
-    # frame-only controls (docs/decisions.md, "Require two vertical rule
-    # clusters before reading a region as ruled").
+    # Require at least two distinct vertical rule clusters before treating a
+    # region as ruled, so a shaded box with a single vertical edge falls back
+    # to borderless tracks.
     if ruled and _distinct_coordinates(vertical) < 2:
         ruled = False
         single_column = False
-    # Liteparse rejects a ruled grid covering nearly the whole page as a page
-    # border (LP L3184, L4484-L4494); its lines go on to the borderless pass.
-    # Liteparse also needs an inner horizontal rule (L4468-L4478); that gate is
-    # not ported whole, because ruled frames with no inner rule are frozen
-    # ruled controls (docs/decisions.md, track-admission departures). Its
-    # narrowing is applied after the continuation merge below: a frame with
-    # two row boundaries whose rows fold into one is a callout box.
+    # Treat a ruled frame covering nearly the whole page as a page border and
+    # fall back to borderless tracks; single-row callout frames without inner
+    # horizontal rules are filtered after the continuation merge.
     if (
         ruled
         and geometry.width > 0

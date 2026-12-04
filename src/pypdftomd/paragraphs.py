@@ -30,8 +30,7 @@ _WORD = re.compile(r"\b\w+\b")
 # Local guard: vertically overlapping fragments never join.
 _FLOW_OVERLAP_FACTOR: Final = 0.25
 SIZE_MISMATCH_PT: Final = 0.5
-# liteparse ``paragraphs.rs`` INDENT_TOLERANCE; the centre tolerance is
-# ``projection.rs`` MERGE_TOLERANCE (8 quarter-points).
+# Indentation and horizontal-centre tolerances (pt) for paragraph continuation.
 _INDENT_TOLERANCE_PT: Final = 6.0
 _CENTRE_TOLERANCE_PT: Final = 2.0
 _BREAK_GAP_FACTOR: Final = 1.5
@@ -39,14 +38,13 @@ _BREAK_GAP_FACTOR: Final = 1.5
 
 @dataclass(frozen=True, slots=True)
 class ParagraphLine:
-    """One fragment's liteparse ``continues_paragraph`` evidence.
+    """Paragraph-continuation evidence for one visual fragment.
 
     ``size`` is the character-weighted dominant word size (ties go to the
-    larger size); ``all_bold`` is liteparse ``line_all_bold`` (every
-    non-blank span bold and not monospace); ``uniform_bold`` is the bold
-    flag of the single (bold, italic, monospace) style every non-blank span
-    shares, else None (``line_uniform_style``); ``centred`` approximates
-    ``Anchor::Center`` within the fragment's extent.
+    larger size); ``all_bold`` is True when every non-blank span is bold and
+    not monospace; ``uniform_bold`` is the shared bold flag when all non-blank
+    spans share one ``(bold, italic, monospace)`` style, else None; ``centred``
+    marks lines horizontally centred within their extent.
     """
 
     bbox: BBox
@@ -66,12 +64,11 @@ def _dominant_size(words: Sequence[Word]) -> float:
 
 
 def flow_centred(box: BBox, extent: BBox | None) -> bool:
-    """Approximate liteparse's ``Anchor::Center`` within one extent.
+    """Return whether a line is horizontally centred within one extent.
 
-    liteparse votes left/right/centre anchors across a block; lacking that
-    projection, a line counts as centred when both edges sit inside the
-    extent by more than the indent tolerance and its centre is within the
-    anchor tolerance of the extent centre.
+    A line counts as centred when both edges sit inside the extent by more than
+    the indent tolerance and its midpoint is within the centre tolerance of the
+    extent midpoint.
     """
     if extent is None:
         return False
@@ -101,12 +98,11 @@ def word_paragraph_line(words: Sequence[Word], extent: BBox | None) -> Paragraph
 
 
 def continues_paragraph(previous: ParagraphLine, current: ParagraphLine) -> bool:
-    """Port liteparse ``continues_paragraph`` (paragraphs.rs L178-L248).
+    """Return whether ``current`` continues the paragraph of ``previous``.
 
     Breaks on a centred mismatch, a dominant-size difference over 0.5 pt,
     a uniform-style bold switch, an all-bold switch, a rightward indent
     over 6 pt on a non-centred line, or a gap over 1.5x the taller line.
-    Flow leaves are regions, so the cross-region rule never applies.
     """
     if previous.centred != current.centred:
         return False
@@ -178,7 +174,7 @@ def visual_paragraph_line(line: VisualLine, extent: BBox | None) -> ParagraphLin
 def join_wrapped_lines(first: str, second: str) -> str:
     """Join two lines of one paragraph, closing up a hyphenated word break.
 
-    Follows Docling's ``sanitize_text`` (``page_assemble_model.py``): a trailing
+    A trailing
     hyphen directly after a letter or digit is dropped when the last word of
     ``first`` and the first word of ``second`` are both alphanumeric, so
     ``exam-`` / ``ple`` becomes ``example``. A hyphen that follows whitespace
@@ -207,10 +203,10 @@ def join_wrapped_lines(first: str, second: str) -> str:
 
 
 def flow_joinable(previous: ParagraphLine, current: ParagraphLine) -> bool:
-    """Join with liteparse ``continues_paragraph`` plus a local overlap guard.
+    """Return whether two flow fragments join into one paragraph.
 
-    Leaves are regions, so paragraphs never cross them; vertically
-    overlapping fragments are never joined (local guard).
+    Applies :func:`continues_paragraph` and rejects vertically overlapping
+    fragments.
     """
     prev_height = previous.bbox[3] - previous.bbox[1]
     cur_height = current.bbox[3] - current.bbox[1]

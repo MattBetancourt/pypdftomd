@@ -10,12 +10,11 @@
 
 """Region typing: a page's words, images and drawings as typed regions.
 
-Stage 3 of the region-first pipeline (plan
-``docs/plans/2026-10-22_region-first-redesign.md``). ``type_regions`` decides,
-before any table exists, which parts of a page are figures, drawn frames,
-charts, aligned blocks, lists, equations, captions and prose, and records the
-evidence for each kind. Unclear evidence means ``prose``. Line evidence (math,
-prose words, captions) comes from ``line_typing``. Pure: no PyMuPDF.
+``type_regions`` classifies page geometry into figures, drawn frames, charts,
+aligned blocks, lists, equations, captions, and prose before table grid
+construction, recording the supporting evidence for each region. Unclear
+evidence defaults to ``prose``. Line-level evidence comes from
+``line_typing``. Pure: no PyMuPDF.
 """
 
 from __future__ import annotations
@@ -75,33 +74,26 @@ if TYPE_CHECKING:
     )
 
 # Two baselines share a row when they differ by at most this fraction of the
-# smaller line height: the accepted clipped-grid line grouping
-# (decisions.md, "Reject fallback grids only when an inferred column splits
-# a word").
+# smaller line height.
 _ROW_TOLERANCE: Final = 0.5
-# Drawn items this close join one component, a component's words may sit
-# this far outside it, and a divider lies more than this inside it:
-# pdfplumber's default snap, join and intersection tolerance.
+# Snap, join, and interior-divider tolerance for drawn rules, in PDF points.
 _RULE_JOIN_PT: Final = 3.0
-# Every bounding rule of a rule band (booktabs) spans at least this fraction
-# of the band's widest rule: decisions.md, "Run step 6 as table repair, then
-# the switch", item 2.
+# Minimum width fraction of the widest rule required for a bounding band rule.
 _BAND_RULE_SPAN: Final = 0.60
 # Words that are list bullets on their own (definitional).
 _BULLET_MARKERS: Final = frozenset(
     ("•", "◦", "▪", "‣", "⁃", "∙", "·", "–", "—", "*", "-")
 )
-# Bounded table run merging (Liteparse tables.rs L1770-L1816, L2939-L3103).
-# Table rows within this multiple of median word height are adjacent (LP L46, L1297).
+# Maximum vertical row gap (in median word heights) for adjacent table rows.
 _TABLE_ROW_GAP_MULT: Final = 2.5
-# Minimum columns for borderless table runs (LP L7-L11, L1245-L1248).
+# Minimum columns required for borderless table runs.
 _TABLE_MIN_COLUMNS: Final = 3
-# Maximum passes for the bounded fixed-point merge (LP L1770-L1816).
+# Maximum passes for bounded fixed-point merging of consecutive table runs.
 _MAX_TABLE_RUN_MERGE_PASSES: Final = 4
-# Liteparse subset track alignment tolerance and ratio (LP L2406-L2433, L2838-L2861).
+# Tolerance and minimum match ratio for aligning subset column tracks.
 _TABLE_SUBSET_TRACK_TOLERANCE_PT: Final = 12.0
 _TABLE_SUBSET_MATCH_MIN_RATIO: Final = 0.75
-# Liteparse XY-cut stop bounds (projection.rs xy_cut_rec).
+# Recursion depth and item-count stop bounds for XY-cut layout splitting.
 _MAX_DEPTH: Final = 12
 _STOP_ITEMS: Final = 4
 
@@ -961,19 +953,10 @@ def _continued(
 ) -> tuple[BBox, list[Word]]:
     """The band's box grown down over the rows its text table run continues into.
 
-    liteparse finds a table of three or more columns by its text-alignment
-    scan, which reads no drawn rule or fill (LP L988-L1190, L1778-L1817): a
-    row joins the run while it is adjacent to the run's last row,
-    assignable to the tracks and not empty. The band's baseline rows,
-    followed by the rows of the free words below the middle of its bottom
-    rule that overlap its x-range, go to that scan (``table_runs``). When a
-    run's body rows (its growth, not its header walk) hold the band's last
-    row and go on past it, the band takes the run's rows below, up to the
-    first one that would carry the grown box into ``obstacles``. A band
-    absorbed as the header of a table below is the header walk's case,
-    ported with its own guard in ``_absorb_header_frames``. The run needs
-    the scan's three tracks; liteparse's two-column band pass stays inside
-    its rules (LP L1621-L1725).
+    Feeds the band's baseline rows plus free words below its bottom rule into
+    ``table_runs``. When a detected three-or-more-column body run contains the
+    band's last row and continues below it, grows the band down over those
+    continuation rows until hitting ``obstacles``.
 
     Returns:
         The grown box and the words it took, none when the run ends in the
@@ -1266,20 +1249,12 @@ def _drawn_regions(
 ) -> tuple[list[tuple[Region, list[Word]]], set[int]]:
     """Charts, ruled frames and rule bands from drawings, and the words they claim.
 
-    Components come from visible rules and bar, stroke and curve marks. A
-    component's words are those inside its box grown by ``_RULE_JOIN_PT``; a
-    component with none is dropped. The region box is the component box
-    united with its words. Lone horizontal rules, which never join one
-    another as components, are joined where collinear (``_joined_rules``)
-    and may then bound rule bands (``find_rule_bands``) over the words no
-    component claims; each band is a ``ruled_frame`` with ``rule_band``
-    evidence. The horizontal rules of a multi-member component with words
-    that types to nothing (a filled header bar fused with a thin rule, or a
-    plain box) join the lone rules, as every horizontal rule is a band
-    candidate for liteparse; its vertical rules stay obstacles to the bands.
-    A caption at a ruled frame's top or bottom member line leaves it as a
-    ``caption`` region (``carve_captions``). Each region comes with its own
-    words (a carved caption's words go with the caption).
+    Groups visible rules and chart marks into connected components, classifying
+    occupied ones as ``chart`` or ``ruled_frame``. Remaining horizontal rules
+    (including those from untyped multi-member components) join where collinear
+    to form ``rule_band`` regions over unclaimed words, while vertical rules
+    remain obstacles. Captions at a frame's top or bottom edge are carved out
+    into separate ``caption`` regions.
     """
     if not geometry.drawings_ok or not geometry.paths:
         return [], set()
@@ -1530,8 +1505,8 @@ def _run_typing(page: Page, words: Sequence[Word]) -> Typing | None:
 def _seeded_runs(page: Page, run: list[Word]) -> list[tuple[Typing | None, list[Word]]]:
     """Split a leaf run at the borderless tables ``track_runs`` finds in it.
 
-    The run's baseline rows go to liteparse's borderless scan. A caption at
-    a table run's top or bottom line leaves it as a ``caption``
+    Runs ``table_runs`` over the leaf's baseline rows. A caption at a table
+    run's top or bottom line leaves it as a ``caption``
     (``carve_captions``); the rest is typed by ``_run_typing``. Rows outside
     the table runs, and runs typed None, stay untyped (None). Words keep the
     run's order.
@@ -1645,7 +1620,7 @@ def _gutters(columns: Sequence[Sequence[_Item]]) -> list[tuple[float, float]]:
 
 
 def _subset_match(ta: tuple[float, float], tb: tuple[float, float]) -> bool:
-    """Whether track ta matches tb within Liteparse tolerance or interior half."""
+    """Return whether track ``ta`` matches ``tb`` within tolerance or interior half."""
     if min(abs(ta[0] - tb[0]), abs(ta[1] - tb[1])) <= _TABLE_SUBSET_TRACK_TOLERANCE_PT:
         return True
     ca = (ta[0] + ta[1]) * 0.5
@@ -1656,7 +1631,7 @@ def _subset_match(ta: tuple[float, float], tb: tuple[float, float]) -> bool:
 def _tracks_compatible(
     cols1: Sequence[Sequence[_Item]], cols2: Sequence[Sequence[_Item]]
 ) -> bool:
-    """Require >= 75% of narrower run's tracks to align to wider run's tracks (LP L2406-L2433)."""
+    """Require >= 75% of the narrower run's tracks to align with the wider run's."""
     t1 = _extents(cols1)
     t2 = _extents(cols2)
     if not t1 or not t2:
@@ -1672,7 +1647,7 @@ def _can_merge_aligned_blocks(
     next_words: list[Word],
     anchors: Sequence[BBox],
 ) -> Typing | None:
-    """Check if two consecutive aligned_block runs satisfy Liteparse merge criteria."""
+    """Return whether two consecutive ``aligned_block`` runs can merge into one."""
     if not prev_words or not next_words:
         return None
     box1 = bbox_union(w.bbox for w in prev_words)
@@ -1718,7 +1693,7 @@ def merge_consecutive_aligned_blocks(
     pieces: list[tuple[Typing | None, list[Word]]],
     anchors: Sequence[BBox],
 ) -> list[tuple[Typing | None, list[Word]]]:
-    """Merge consecutive aligned_block runs with compatible column tracks (LP L1770-L1816)."""
+    """Merge consecutive ``aligned_block`` runs with compatible column tracks."""
     current = pieces
     for _ in range(_MAX_TABLE_RUN_MERGE_PASSES):
         merged: list[tuple[Typing | None, list[Word]]] = []
@@ -1924,18 +1899,10 @@ def _join_across_frames(
 ) -> dict[int, int]:
     """Merge each frame-joined block into the aligned block directly above.
 
-    liteparse sees no one-band frame, so a frame row between two aligned
-    blocks is a body row of one run; the consecutive-run merge
-    (``_can_merge_aligned_blocks``, LP L1770-L1816) then decides whether
-    the blocks are one table. Here the block above the frame
-    (``_region_above``) merges with the joined region below it when that
-    test holds with the absorbed frames removed from ``anchors`` and the
-    merged box overlaps no other region or figure. The merged region keeps the
-    upper id, takes the merge's typing evidence and every absorbed frame box.
-    ``current`` and ``words`` are updated in place.
-
-    Returns:
-        Each joined block's id mapped to the id of the region now holding it.
+    When a one-band header frame sits between two aligned blocks that satisfy
+    ``_can_merge_aligned_blocks`` without overlapping other regions or figures,
+    merges them in place under the upper region's id and returns a map from
+    each joined block's id to its resulting region id.
     """
     holder = {join.block: join.block for join in joins}
     absorbed = {join.frame.bbox for join in joins}
@@ -1977,47 +1944,12 @@ def _absorb_header_frames(
 ) -> tuple[list[Region], list[Region]]:
     """Fold one-band drawn header frames into the borderless table below them.
 
-    liteparse has no frame typing: a drawn frame with fewer than two ruled
-    text bands is no ruled grid (LP L4468-L4518), so its lines reach the
-    borderless pass, whose header walk (``absorb_header_lines``) takes them
-    into the table run below. Here such a ``ruled_frame`` (not a rule band)
-    joins the region directly below it (``_region_below``) when that region
-    is an ``aligned_block`` of at least ``_TABLE_MIN_COLUMNS`` columns, the
-    walk from the block's first row absorbs every frame row against the
-    block's column extents (``track_runs.header_absorbed``), the block takes
-    no other frame, and the joined box overlaps no other non-figure region.
-    The joined region keeps the block's id and kind and stores the frame's
-    box in ``Region.frames``; the frame region is dropped. A frame joins
-    only when the walk absorbs all its rows: a region holds all its words
-    or none, so no frame line is left to the prose around the table.
-
-    Then a joined block merges with the aligned block directly above its
-    frame (``_join_across_frames``). Last, the walk continues past each
-    frame: the text region directly above it (``_region_above``), when not
-    an ``aligned_block`` (a run, which bounds the peer's walk), joins too
-    if the walk from the same body row reaches its top row and the grown
-    box overlaps no other region. Both steps also keep clear of ``figures``,
-    which the first join (S4a) does not check.
-
-    Then unframed prose directly above a divider-free rule band joins that
-    body (``ruled_frame`` kind with ``rule_band`` evidence). liteparse has
-    no rule-band typing for three or more columns: its borderless detector
-    ignores rules, so the labels and the body are one run and the same
-    header walk absorbs them. Here the band claims only the words inside
-    its rules, leaving the labels in a separate prose region. The prose
-    joins when the body cuts to at least ``_TABLE_MIN_COLUMNS`` columns
-    and the walk from the body's first row absorbs every prose row
-    against the body's column extents. Only ``prose`` joins: a caption,
-    list, equation, chart, figure or framed region above is never a
-    header, and an ``aligned_block`` above bounds the walk at the previous
-    run's end, as in the peer. A body takes at most one header, the grown
-    box overlaps no other region or figure, and a region joins whole or
-    not at all (the interstitial single-line skip stays unported: a region
-    holds all its words or none). The joined region keeps the body's id,
-    kind and evidence; the prose region is dropped.
-
-    Returns:
-        The kept drawn regions and the text regions, joined ones replaced.
+    Absorbs a single-band ``ruled_frame`` into an ``aligned_block`` of at least
+    ``_TABLE_MIN_COLUMNS`` columns directly below it when ``header_absorbed``
+    accepts all frame rows without overlapping other regions, then merges across
+    the frame (``_join_across_frames``) and absorbs any qualifying non-table text
+    region above it. Also folds unframed prose directly above a divider-free
+    ``rule_band`` when all prose rows are absorbed cleanly.
     """
     rules = [
         rule.bbox
@@ -2148,7 +2080,7 @@ def type_regions(text: PageText, geometry: PageGeometry) -> tuple[Region, ...]:
       ``caption`` (evidence ``caption_line``) beside a non-prose region,
       ``equation`` (its math evidence) or ``prose``;
     - header frames: a ruled frame with fewer than two ruled text bands
-      whose rows liteparse's header walk absorbs into the aligned block
+      whose rows the header walk absorbs into the aligned block
       directly below joins that block (``_absorb_header_frames``), which
       keeps its id and records the frame's box in ``Region.frames``; the
       block then merges with an aligned block directly above the frame, and

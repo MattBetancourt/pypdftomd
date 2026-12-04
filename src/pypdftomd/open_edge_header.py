@@ -1,36 +1,15 @@
 """Join a column-label row printed above a ruled table's top rule to its header.
 
-Region typing claims only the words inside a drawn frame, so a row of column
-labels set just above the top rule reaches interpretation as prose and the
-ruled table has no header row. This ports pdf-inspector's open-edge grid rule
-whole, with its guards (``ef52f77``):
+Region typing claims only the words inside a drawn frame, so a column-label
+row set just above the top rule reaches interpretation as prose. This module
+reconstructs open-edge ruled bands from axis-aligned drawn rules (outer x from
+horizontal rules, 1-24 interior vertical dividers spanning 80% of the band,
+and at least two occupied body bands) and attaches matching header baselines
+0-32 pt above the top rule to the full accepted table body.
 
-- rule intake: segments of at least 20 pt (``detect_lines.rs`` L1749-L1775);
-  ``drawn_rules`` already supplies only axis-aligned rules, so the peer's 2
-  degree test is not repeated, and a thin filled rectangle's thickness is
-  never read as slope;
-- ``merge_horizontal_segments``, ``group_rules_by_span``,
-  ``split_independent_rule_runs`` and ``collect_anchored_rows``
-  (``detect_lines.rs`` L61-L269);
-- ``build_open_edge_grid_table_for_rules`` (``detect_lines.rs`` L922-L1061):
-  outer x from the horizontal rules, 1-24 interior dividers spanning 80% of
-  the band, at least two occupied body bands with every column occupied, and
-  a header of every text baseline 0-32 pt above the top rule whose items all
-  fall in a column, every non-stub column filled, and a filled stub only when
-  no foreign rule crosses the band;
-- body assignment ``assign_items_to_grid`` (``detect_rects.rs`` L1703-L1742)
-  with ``crosses_other_rows`` (``tables/mod.rs`` L16-L30).
-
-Peer text items are PyMuPDF spans. The recorded decisions add exclusions the
-peer lacks: caption-owned text, an item spanning a column divider and a
-baseline confined to one column stay outside the header ("Keep single-cell
-lines above a table header outside the table", "Keep 132's spanning table
-title outside its table"). The header rows are re-checked with the peer's
-guards after these exclusions.
-
-Recorded departure: the peer table holds only the bands between drawn rules;
-the header is applied here to our full accepted body, an open-bottom band row
-included.
+Caption-owned text, items spanning a column divider, and baselines confined to
+a single column stay outside the header so titles and captions are never
+absorbed.
 """
 
 from __future__ import annotations
@@ -58,7 +37,7 @@ if TYPE_CHECKING:
         Word,
     )
 
-# Peer constants (detect_lines.rs L15-L18, L947, L962-L963, L992-L995).
+# Geometry tolerances and thresholds for open-edge rule band detection.
 _RULE_Y_TOLERANCE: Final = 2.0
 _RULE_JOIN_GAP: Final = 6.0
 _RULE_SPAN_TOLERANCE: Final = 8.0
@@ -81,7 +60,7 @@ type _VRule = tuple[float, float, float]
 
 @dataclass(frozen=True, slots=True)
 class _Item:
-    """One nonblank span: the peer's text item, with the words it holds."""
+    """One nonblank text span with its geometry and member word ids."""
 
     text: str
     x0: float
@@ -109,7 +88,7 @@ class _Band:
 
 
 def _items(geometry: PageGeometry, text: PageText) -> list[_Item]:
-    """Peer text items from spans; a vertical item's y is its foot."""
+    """Build text items from spans; a vertical item's y is its foot."""
     span_chars: dict[int, list[str]] = {}
     for char in geometry.chars:
         span_chars.setdefault(char.span_id, []).append(char.text)
@@ -136,7 +115,7 @@ def _items(geometry: PageGeometry, text: PageText) -> list[_Item]:
         script = bool(span.flags & _SUPERSCRIPT_FLAG) or (
             bool(scripts) and scripts <= {"sub", "super"}
         )
-        # Peer `line_y()`: a script run is placed by its line's body baseline.
+        # Place superscript/subscript runs at their parent line's body baseline.
         body_y = baselines.get(span.line_id, y) if script else y
         words = frozenset(span_words.get(span.id, ()))
         items.append(_Item(content, x0, x1, y, body_y, y1 - y0, horizontal, words))
@@ -165,7 +144,7 @@ def _page_rules(geometry: PageGeometry) -> tuple[list[_HRule], list[_VRule]]:
 
 
 def _merge_rules(rules: Iterable[_HRule]) -> list[_HRule]:
-    """Join touching same-y segments into logical rules (L61-L100)."""
+    """Join touching same-y segments into logical horizontal rules."""
     groups: list[list[_HRule]] = []
     for rule in sorted(rules):
         if groups and rule[0] - groups[-1][0][0] <= _RULE_Y_TOLERANCE:
@@ -188,7 +167,7 @@ def _merge_rules(rules: Iterable[_HRule]) -> list[_HRule]:
 
 
 def _snap(values: Iterable[float], tolerance: float) -> tuple[float, ...]:
-    """Peer ``snap_edges``/``dedup_by``: keep the first of each close run."""
+    """Deduplicate sorted coordinates by keeping the first value of each close run."""
     kept: list[float] = []
     for value in sorted(values):
         if not kept or value - kept[-1] > tolerance:
@@ -197,7 +176,7 @@ def _snap(values: Iterable[float], tolerance: float) -> tuple[float, ...]:
 
 
 def _numbered_caption(text: str) -> bool:
-    """Peer ``numbered_table_caption`` (L129-L140)."""
+    """Return whether ``text`` starts with a numbered table caption."""
     lower = text.strip().lower()
     if not lower.startswith("table "):
         return False
@@ -211,7 +190,7 @@ def _numbered_caption(text: str) -> bool:
 def _rule_runs(
     rules: Sequence[_HRule], items: Sequence[_Item]
 ) -> Iterator[list[_HRule]]:
-    """Group rules by span (L102-L127), then split independent runs (L142-L205)."""
+    """Group horizontal rules by x-span and split independent vertical runs."""
     groups: list[list[_HRule]] = []
     for rule in rules:
         _, left, right = rule
@@ -245,7 +224,7 @@ def _rule_runs(
                     for item in items
                     if top < item.y < bottom and item.x1 >= left and item.x0 <= right
                 ]
-                # The peer deduplicates in bottom-up PDF y, hence the negation.
+                # Deduplicate in bottom-up y order so the lower rule edge anchors each band.
                 levels = _snap((-y for y in (*inner, top, bottom)), _TEXT_ROW_TOLERANCE)
                 largest = max((b - a for a, b in _pairs(levels)), default=0.0)
                 separate = largest >= max(_SEPARATOR_GAP, _SEPARATOR_SHARE * gap)
@@ -293,7 +272,7 @@ def _bands(geometry: PageGeometry, items: Sequence[_Item]) -> Iterator[_Band]:
         )
         if len(edges) < 3:
             continue
-        # A rule of another span crossing the band (L1015-L1021).
+        # Detect whether a rule from another horizontal span crosses this band.
         foreign = any(
             top - _RULE_Y_TOLERANCE <= rule[0] <= bottom + _RULE_Y_TOLERANCE
             and rule[2] >= left - _RULE_JOIN_GAP
@@ -316,7 +295,7 @@ def _locate(edges: Sequence[float], point: float, slack: float = 0.0) -> int | N
 
 
 def _body_grid(band: _Band, items: Sequence[_Item]) -> list[list[set[int]]]:
-    """Each body cell's word ids (detect_rects.rs L1703-L1742)."""
+    """Assign body items to cells and return each body cell's word ids."""
     grid: list[list[set[int]]] = [
         [set() for _ in band.columns[1:]] for _ in band.edges[1:]
     ]
@@ -336,7 +315,7 @@ def _body_grid(band: _Band, items: Sequence[_Item]) -> list[list[set[int]]]:
         )
         if row is None or column is None or crosses:
             continue
-        # A wordless item still occupies its cell, as a peer item does.
+        # A wordless span still marks its cell occupied for band coverage checks.
         grid[row][column].update(item.words or {-1})
     return grid
 
@@ -442,7 +421,7 @@ def _matches(band: _Band, table: TableGrid, grid: Sequence[Sequence[set[int]]]) 
 def _header_words(
     band: _Band, items: Sequence[_Item], excluded: set[int]
 ) -> list[set[int]] | None:
-    """Each column's header word ids, or None when the peer rule rejects."""
+    """Return each column's header word ids, or None if header guards reject."""
     rows = _header_rows(band, items)
     if not rows or not _filled(band, rows):
         return None
@@ -455,8 +434,7 @@ def _header_words(
     for row in decided:
         for column, item in row:
             cells[column].update(item.words)
-    # Our guard, not the peer's: one word whose spans fall on both sides of a
-    # divider would sit in two header cells.
+    # Reject words whose spans cross a column divider and would enter two cells.
     if sum(map(len, cells)) != len(set().union(*cells)):
         return None
     return cells
@@ -500,7 +478,7 @@ def _with_header(
     """``leaf``'s table with a header row of ``cells`` above its accepted body.
 
     The header covers the whole accepted body, an open-bottom band row
-    included, where the peer's table stops at its last drawn rule.
+    included, even when the body extends past the last drawn rule.
     """
     table = leaf.table
     if table is None:
@@ -600,7 +578,7 @@ def join_open_edge_headers(
     """Join each ruled table's open-edge column-label row to its header.
 
     A ruled table (a vector grid, or a table from a ruled frame) takes the
-    header when a peer open-edge band matches its columns and first body row
+    header when an open-edge band matches its columns and first body row
     and the band's header guards pass. The header's words must all belong to
     top-level prose or row-text results; they move from there into the
     table's first row. Every other result is returned unchanged.

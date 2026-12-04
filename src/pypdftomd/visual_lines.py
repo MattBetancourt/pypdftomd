@@ -10,7 +10,7 @@
 
 """Immutable owned visual lines inside the staged cutter's leaf boundaries.
 
-Original glyphs supply typography; source runs supply the peer's y bands. This
+Original glyphs supply typography; source runs supply the y bands. This
 module neither transfers ownership nor reconstructs Unicode bidirectional text.
 """
 
@@ -213,7 +213,7 @@ def eligible_prose(result: RegionResult) -> bool:
 
 
 def direction_vote(pieces: Sequence[str]) -> DirectionVote:
-    """Port bidi.rs L15-L70: inclusive ranges, ASCII shortcut, strict majority."""
+    """Classify whole-piece text direction by inclusive Unicode ranges, ASCII shortcut, and strict majority."""
     ascii_only = all(piece.isascii() for piece in pieces)
     if ascii_only:
         return DirectionVote(
@@ -581,7 +581,7 @@ def _group(
     segment: int,
     start: int,
 ) -> list[VisualEntry]:
-    """Complete running-top/height predicate, projection.rs L4828-L4905."""
+    """Group items into visual lines by running top edge and height overlap."""
     out: list[VisualEntry] = []
     current: list[_Item] = []
     box: BBox = (0.0, 0.0, 0.0, 0.0)

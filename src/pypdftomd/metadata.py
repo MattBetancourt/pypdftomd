@@ -74,10 +74,9 @@ def format_pages(
     Page markers are 1-indexed HTML comments (``<!-- Page 1 -->`` is the
     first page), so an agent can map ``<!-- Page N -->`` markers and
     ``*_page_NNN_*`` fallback filenames back to the 1-indexed ``--pages``
-    selector. Comments are invisible in rendered Markdown and — unlike the
-    former ``# Page N`` headings — are not matched by the evaluator
-    ``_HEADING_PATTERN`` (``^(#{1,6})\\s+``), so they add no spurious
-    heading nodes to the heading tree.
+    selector. Comments are invisible in rendered Markdown and are not parsed
+    as Markdown headings, so they add no spurious heading nodes to the
+    document outline.
 
     Args:
         pages: A list of tuples containing (page_number, extracted_text).
@@ -206,18 +205,7 @@ class _OnPageCallbackError(Exception):
 
 
 def _normalize_assessment_pages(page_count: int, pages: Sequence[int]) -> list[int]:
-    """Validate, deduplicate, and sort 1-indexed page numbers against document bounds.
-
-    Args:
-        page_count: Total number of pages in the document.
-        pages: Caller-supplied 1-indexed page numbers.
-
-    Returns:
-        Sorted, deduplicated list of valid 1-indexed page numbers.
-
-    Raises:
-        ValueError: If any page number is less than 1 or exceeds ``page_count``.
-    """
+    """Validate, deduplicate, and sort 1-indexed page numbers against ``page_count``."""
     invalid = [page for page in pages if page < 1]
     if invalid:
         raise ValueError(f"Invalid page number(s): {', '.join(map(str, invalid))}.")

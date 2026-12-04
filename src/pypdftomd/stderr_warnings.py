@@ -1,8 +1,7 @@
 """Stderr diagnostics and CLI stream handling.
 
-A warning used to be both logged and printed. With no logging configured,
-Python's last-resort handler also writes WARNING records to stderr, so every
-warning reached stderr twice (and twice again for hosts that log to stderr).
+Routes warnings once — either to configured logging handlers or directly to
+stderr when no logging is configured — so diagnostics are never duplicated.
 """
 
 from __future__ import annotations
@@ -78,8 +77,8 @@ def cli_diagnostics_to_stderr(enabled: bool = True) -> Iterator[None]:
         except ImportError:
             yield
             return
-        # PyMuPDF 1.27.2.3 has a public setter but no getter or reset. Save
-        # the exact destination, including caller-supplied streams or None.
+        # PyMuPDF exposes a setter without a getter or reset; save the exact
+        # prior destination, including caller-supplied streams or None.
         previous = pymupdf._g_out_message
         # The CLI overrides even a destination set by PYMUPDF_MESSAGE for this run.
         # With an absent stderr, None would keep the import-time destination
