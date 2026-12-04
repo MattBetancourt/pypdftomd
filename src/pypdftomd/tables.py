@@ -122,7 +122,7 @@ def extract_text_and_tables(
 ) -> tuple[str, list[tuple[int, int, list[list[str | None]]]]]:
     """Return the Markdown and the tables it renders inline, from one analysis.
 
-    The tables are collected from the Markdown pass itself (INV-23), honoring
+    The tables are collected from the Markdown pass itself, honoring
     ``options.workers`` and ``options.pages``. Only when that pass analyzed no
     page (the text came from the result cache, or ``force_ocr`` skipped the
     embedded path) are the pages analyzed once here instead, so no page is ever

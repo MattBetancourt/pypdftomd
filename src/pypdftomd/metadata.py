@@ -156,7 +156,7 @@ def _parse_page_range(value: str, *, page_count: int | None) -> list[int]:
 def format_page_ranges(pages: Iterable[int]) -> str:
     """Compress 1-indexed page numbers into sorted, deduplicated range notation.
 
-    Matches the ``--pages`` grammar (``CLI-4``): contiguous runs of two or more
+    Matches the ``--pages`` grammar: contiguous runs of two or more
     pages become ``start-end`` (e.g., ``"1-93"``, ``"1-3,5,8-10"``); an empty
     iterable returns ``""``.
     """

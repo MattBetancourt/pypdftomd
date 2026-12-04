@@ -284,8 +284,7 @@ def extract_text_from_pdf(
     line 1 is the ``<!-- extraction-summary: ... -->`` comment; it is absent by
     default and the setting does not affect caching.
 
-    When ``options`` is supplied, all other keyword arguments are ignored
-    (API-12 in ``docs/contract.md``).
+    When ``options`` is supplied, all other keyword arguments are ignored.
 
     Raises:
         RuntimeError: If extraction fails, the PDF is encrypted/unhandled, or no text is recoverable.
