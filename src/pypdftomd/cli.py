@@ -211,7 +211,7 @@ Exit codes: 0 ok | 1 error | 2 CLI usage error | 3 warnings (--fail-on-warning)"
         "--ocr-engine",
         choices=("tesseract", "rapid"),
         default="tesseract",
-        help="OCR backend: tesseract (default, requires [ocr-tesseract]) or rapid (requires [ocr-rapid])",
+        help="OCR backend: tesseract (default, requires tesseract binary) or rapid (requires [ocr-rapid])",
     )
     ocr_options.add_argument(
         "--ocr-dpi",

@@ -2,6 +2,15 @@
 
 User-facing changes and release history for pypdftomd.
 
+## 0.5.0 - 2026-12-05
+
+- **Output stability:** `0.5.0` intentionally changes Markdown output on multi-page PDFs with repeating running headers/footers (3+ pages), adds the `unaligned_table` warning on unaligned numeric tables, tightens Unicode subscript/superscript guards, and fails loud instead of returning marker-only output on scans with a missing OCR backend; cache keys roll forward automatically.
+- **3+-page running header and footer suppression:** suppress margin-band headers and footers repeating across `max(3, 30% of pages)` distinct pages at consistent vertical positions while preserving the first occurrence (lowest page number).
+- **Leaner dependencies (`pypdf` and `pytesseract` removed):** base installs now depend only on `PyMuPDF` and `Pillow`. Tesseract OCR invokes the system `tesseract` executable directly via subprocess with zero extra Python packages (`pypdftomd[ocr-tesseract]` is retained as an empty compatibility extra).
+- **Missing-OCR abstention and `unaligned_table` warning:** raise an error instead of returning warning-only Markdown when a scan has no recoverable embedded text and the requested OCR backend is unavailable (mixed PDFs still salvage text-bearing pages with `ocr_backend_unavailable`). Emit `unaligned_table` (`pypdftomd.markers.UNALIGNED_TABLE_WARNING`) when an abstained numeric table or side-by-side split label/value columns risk row de-sync, and expand `--analyze` tabular detection to recognize financial/currency tables without misclassifying two-column prose.
+- **Subscript/superscript guards:** prevent false Unicode subscript/superscript conversion on mixed-size headings and prose runs while keeping punctuation-delimited math scripts eligible.
+- **Public behavior docs and issue template:** add [docs/behavior-and-limits.md](https://github.com/MattBetancourt/pypdftomd/blob/main/docs/behavior-and-limits.md) (quirks, warning-marker glossary, and sentinel formats), ship an expanded bug-report template with a shareable-reproducer mandate, and refresh `README.md`, `skills/pypdftomd/SKILL.md`, `docs/troubleshooting-hung-pdfs.md`, and `THIRD_PARTY_NOTICES.md`.
+
 ## 0.4.6 - 2026-12-03
 
 - **Location probes (`--find` and `--toc`):** add `--find QUERY` (`find_in_pdf`)

@@ -73,7 +73,7 @@ _UNKEYED_OPTIONS: frozenset[str] = frozenset(
 # Modules imported only by the named OCR engine's stack. A cache lookup for
 # one engine never imports the other engine's modules or spawns its binaries.
 _OCR_ENGINE_MODULES: dict[str, tuple[str, ...]] = {
-    "tesseract": ("pytesseract",),
+    "tesseract": (),
     "rapid": ("rapidocr", "onnxruntime", "cv2"),
 }
 
@@ -107,14 +107,15 @@ def _atomic_write(path: Path, key: str, data: bytes) -> None:
 def _implementation_fingerprint(ocr_engine: str | None = None) -> str:
     """Return a stable fingerprint of the extractor implementation and backends.
 
-    Combines the package version with the shared embedded backends (PyMuPDF,
-    pypdf) and, for a selected OCR engine, that engine's own stack plus the
-    shared image-preprocessing dependencies (NumPy, Pillow) that feed its
-    rendering path. The unselected engine's modules are never imported and
-    its binaries are never spawned, so a cache lookup for one engine has no
-    inactive-backend import or subprocess side effects. Missing optional
-    dependencies contribute a ``missing`` marker so the fingerprint degrades
-    gracefully.
+    Combines the package version with the embedded backend (PyMuPDF) and,
+    for a selected OCR engine, that engine's own stack (the tesseract
+    binary for ``tesseract``; RapidOCR/ONNX Runtime/OpenCV for ``rapid``)
+    plus the shared image-preprocessing dependencies (NumPy, Pillow) that
+    feed its rendering path. The unselected engine's modules are never
+    imported and its binaries are never spawned, so a cache lookup for one
+    engine has no inactive-backend import or subprocess side effects.
+    Missing optional dependencies contribute a ``missing`` marker so the
+    fingerprint degrades gracefully.
     """
     global _EMBEDDED_FINGERPRINT_MEMO
     if ocr_engine is None:
@@ -134,17 +135,10 @@ def _implementation_fingerprint(ocr_engine: str | None = None) -> str:
         parts.append(f"pymupdf=={getattr(pymupdf, '__version__', '?')}")
     except (ImportError, ModuleNotFoundError):
         parts.append("pymupdf=missing")
-    try:
-        import pypdf
-
-        parts.append(f"pypdf=={getattr(pypdf, '__version__', '?')}")
-    except (ImportError, ModuleNotFoundError):
-        parts.append("pypdf=missing")
 
     if ocr_engine is not None:
         if ocr_engine == "tesseract":
-            # The wrapper version pins the Python API, but OCR output also
-            # depends on the tesseract binary (``tesseract --version``,
+            # OCR output depends on the tesseract binary (``tesseract --version``,
             # best-effort so a slow/hung binary can never break extraction).
             parts.append(f"tesseract-bin=={tesseract_binary_version()}")
         # Both engines also read rendered pages through directly used image

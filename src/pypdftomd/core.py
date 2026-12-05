@@ -546,7 +546,7 @@ def _extract_with_tables(
         if images_output is None
         else any(_page_has_recoverable_text(page) for page in extracted_pages)
     )
-    if has_text or backend_degraded:
+    if has_text:
         _timeout_prefix = OCR_TIMEOUT_WARNING[: OCR_TIMEOUT_WARNING.index("{")]
         timeout_or_failure = (
             has_marker_line(text, _timeout_prefix)

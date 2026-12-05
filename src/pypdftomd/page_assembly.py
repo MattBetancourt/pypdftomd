@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from functools import reduce
 from itertools import count
@@ -19,6 +20,7 @@ from pypdftomd.markers import (
     CHART_GRID_TABLE_WARNING,
     TABLE_DETECTION_FAILED_WARNING,
     TYPE3_FONT_WARNING,
+    UNALIGNED_TABLE_WARNING,
     UNMAPPED_GLYPH_WARNING,
     neutralise_marker_lookalikes,
 )
@@ -82,6 +84,292 @@ if TYPE_CHECKING:
     from pypdftomd.visual_lines import VisualLayout
 
 logger = logging.getLogger(__name__)
+
+_DOT_LEADER_RE = re.compile(r"(?:\.{3,}|·{3,}|…)")
+_CURRENCY_SYMBOL_RE = re.compile(r"^(?:[$€£¥]|US\$)$")
+_FORMATTED_NUMERIC_RE = re.compile(
+    r"^(?:"
+    r"(?:[$€£¥]|US\$)\s*\(?[-+]?\d[\d,]*(?:\.\d+)?\)?%?"
+    r"|\((?:[$€£¥]|US\$)\s*\d[\d,]*(?:\.\d+)?\)%?"
+    r"|\(\d{1,3}(?:,\d{3})+(?:\.\d+)?%?\)"
+    r"|\(\d+\.\d+%?\)"
+    r"|\(\d{2,3}%?\)"
+    r"|[-+]?\d{1,3}(?:,\d{3})+(?:\.\d+)?%?"
+    r"|[-+]?\d+\.\d+%?"
+    r"|[-+]?\d+(?:\.\d+)?%"
+    r"|[-+]\d[\d,]*"
+    r")$"
+)
+_PLAIN_INT_RE = re.compile(r"^\d[\d,]*$")
+_NUMERIC_PLACEHOLDER_RE = re.compile(r"^(?:-|—|–|n/a|nil)$", re.IGNORECASE)
+
+
+@dataclass(frozen=True, slots=True)
+class _RowToken:
+    """One horizontal token on a row, merging standalone currency symbols with values."""
+
+    x0: float
+    x1: float
+    text: str
+    is_numeric: bool
+    is_formatted: bool
+    is_placeholder: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _LeafRowSummary:
+    """Compact row geometry and classification for unaligned-table detection."""
+
+    cy: float
+    height: float
+    is_pure_numeric: bool
+    is_strong_numeric: bool
+    is_short_alpha_label: bool
+
+
+def _word_text(word: Word) -> str:
+    return word.staged_text if word.staged_text is not None else word.text
+
+
+def _classify_row_tokens(words: Sequence[Word]) -> list[_RowToken]:
+    """Group row words into numeric/label tokens, merging standalone currency symbols."""
+    tokens: list[_RowToken] = []
+    i = 0
+    n = len(words)
+    while i < n:
+        word = words[i]
+        text = _word_text(word).strip()
+        if not text:
+            i += 1
+            continue
+        if _CURRENCY_SYMBOL_RE.match(text) and i + 1 < n:
+            nxt = words[i + 1]
+            nxt_text = _word_text(nxt).strip()
+            if _FORMATTED_NUMERIC_RE.match(nxt_text) or _PLAIN_INT_RE.match(nxt_text):
+                tokens.append(
+                    _RowToken(
+                        x0=word.bbox[0],
+                        x1=nxt.bbox[2],
+                        text=f"{text}{nxt_text}",
+                        is_numeric=True,
+                        is_formatted=True,
+                        is_placeholder=False,
+                    )
+                )
+                i += 2
+                continue
+        is_formatted = bool(_FORMATTED_NUMERIC_RE.match(text))
+        is_plain_int = not is_formatted and bool(_PLAIN_INT_RE.match(text))
+        is_placeholder = (
+            not is_formatted
+            and not is_plain_int
+            and bool(_NUMERIC_PLACEHOLDER_RE.match(text))
+        )
+        tokens.append(
+            _RowToken(
+                x0=word.bbox[0],
+                x1=word.bbox[2],
+                text=text,
+                is_numeric=is_formatted or is_plain_int,
+                is_formatted=is_formatted,
+                is_placeholder=is_placeholder,
+            )
+        )
+        i += 1
+    return tokens
+
+
+def _has_abstained_numeric_table(
+    leaves: Sequence[RegionResult], adapter: _TextAdapter
+) -> bool:
+    """Detect an abstained ruled or aligned region with repeated numeric-tabular rows."""
+    for result in leaves:
+        if (
+            result.table is not None
+            or result.abstention is None
+            or result.region.kind not in ("ruled_frame", "aligned_block")
+            or len(result.text_rows) < 4
+        ):
+            continue
+        numeric_tabular_rows = 0
+        strong_numeric_rows = 0
+        dot_leader_rows = 0
+        for row in result.text_rows:
+            words = adapter.row_words(row)
+            if not words:
+                continue
+            row_text = " ".join(_word_text(w) for w in words)
+            if _DOT_LEADER_RE.search(row_text):
+                dot_leader_rows += 1
+                continue
+            tokens = _classify_row_tokens(words)
+            if len(tokens) < 2:
+                continue
+            font_size = max(6.0, max(w.size for w in words))
+            gap_threshold = max(12.0, 1.2 * font_size)
+            first_gap_idx: int | None = None
+            for idx in range(1, len(tokens)):
+                if tokens[idx].x0 - tokens[idx - 1].x1 >= gap_threshold:
+                    first_gap_idx = idx
+                    break
+            if first_gap_idx is None:
+                continue
+            leading_text = " ".join(t.text for t in tokens[:first_gap_idx])
+            lead_alpha = sum(1 for ch in leading_text if ch.isalpha())
+            lead_digit = sum(1 for ch in leading_text if ch.isdigit())
+            if lead_alpha < 2 or lead_alpha <= lead_digit:
+                continue
+            trailing = tokens[first_gap_idx:]
+            trailing_numeric = [t for t in trailing if t.is_numeric]
+            if not trailing_numeric:
+                continue
+            non_placeholder_trailing = [t for t in trailing if not t.is_placeholder]
+            if not non_placeholder_trailing:
+                continue
+            if len(trailing_numeric) / len(non_placeholder_trailing) < 0.75:
+                continue
+            numeric_tabular_rows += 1
+            if len(trailing_numeric) >= 2 or any(
+                t.is_formatted for t in trailing_numeric
+            ):
+                strong_numeric_rows += 1
+        if (
+            dot_leader_rows < 2
+            and numeric_tabular_rows >= 4
+            and strong_numeric_rows >= 2
+        ):
+            return True
+    return False
+
+
+def _summarize_flow_leaf(
+    result: RegionResult, adapter: _TextAdapter
+) -> tuple[list[_LeafRowSummary], int]:
+    """Summarize each non-empty row of a non-table flow leaf."""
+    summaries: list[_LeafRowSummary] = []
+    dot_leader_rows = 0
+    for row in result.text_rows:
+        words = adapter.row_words(row)
+        if not words:
+            continue
+        row_text = " ".join(_word_text(w) for w in words).strip()
+        if not row_text:
+            continue
+        if _DOT_LEADER_RE.search(row_text):
+            dot_leader_rows += 1
+            continue
+        y0 = min(w.bbox[1] for w in words)
+        y1 = max(w.bbox[3] for w in words)
+        cy = (y0 + y1) / 2.0
+        height = max(1.0, y1 - y0)
+        tokens = _classify_row_tokens(words)
+        if not tokens:
+            continue
+        numeric_tokens = [t for t in tokens if t.is_numeric]
+        is_pure_numeric = bool(numeric_tokens) and all(
+            t.is_numeric or t.is_placeholder or _CURRENCY_SYMBOL_RE.match(t.text)
+            for t in tokens
+        )
+        is_strong_numeric = is_pure_numeric and (
+            len(numeric_tokens) >= 2 or any(t.is_formatted for t in numeric_tokens)
+        )
+        alpha_chars = sum(1 for ch in row_text if ch.isalpha())
+        digit_chars = sum(1 for ch in row_text if ch.isdigit())
+        is_short_alpha_label = (
+            not is_pure_numeric
+            and alpha_chars >= 2
+            and alpha_chars > digit_chars
+            and len(row_text) <= 80
+            and len(words) <= 12
+        )
+        summaries.append(
+            _LeafRowSummary(
+                cy=cy,
+                height=height,
+                is_pure_numeric=is_pure_numeric,
+                is_strong_numeric=is_strong_numeric,
+                is_short_alpha_label=is_short_alpha_label,
+            )
+        )
+    return summaries, dot_leader_rows
+
+
+def _has_split_label_value_columns(
+    leaves: Sequence[RegionResult], adapter: _TextAdapter
+) -> bool:
+    """Detect two side-by-side baseline-aligned flow leaves splitting labels and values."""
+    label_leaves: list[tuple[int, RegionResult, list[_LeafRowSummary]]] = []
+    value_leaves: list[tuple[int, RegionResult, list[_LeafRowSummary]]] = []
+    for idx, result in enumerate(leaves):
+        if (
+            result.table is not None
+            or result.interpretation not in ("prose", "row_text")
+            or len(result.text_rows) < 4
+        ):
+            continue
+        summaries, dot_leader_rows = _summarize_flow_leaf(result, adapter)
+        if dot_leader_rows >= 2 or len(summaries) < 4:
+            continue
+        pure_numeric_count = sum(1 for s in summaries if s.is_pure_numeric)
+        strong_numeric_count = sum(1 for s in summaries if s.is_strong_numeric)
+        short_alpha_count = sum(1 for s in summaries if s.is_short_alpha_label)
+        if (
+            pure_numeric_count >= 4
+            and pure_numeric_count / len(summaries) >= 0.60
+            and strong_numeric_count >= 2
+        ):
+            value_leaves.append((idx, result, summaries))
+        elif short_alpha_count >= 4 and short_alpha_count / len(summaries) >= 0.65:
+            label_leaves.append((idx, result, summaries))
+
+    for l_idx, l_res, l_rows in label_leaves:
+        lx0, _, lx1, _ = l_res.region.bbox
+        alpha_rows = sorted(
+            (r for r in l_rows if r.is_short_alpha_label), key=lambda r: r.cy
+        )
+        for v_idx, v_res, v_rows in value_leaves:
+            if l_idx == v_idx:
+                continue
+            vx0, _, vx1, _ = v_res.region.bbox
+            # Require horizontally separated side-by-side columns.
+            if min(lx1, vx1) - max(lx0, vx0) > 4.0:
+                continue
+            num_rows = sorted(
+                (r for r in v_rows if r.is_pure_numeric), key=lambda r: r.cy
+            )
+            matched_pairs = 0
+            matched_strong = 0
+            li = 0
+            vi = 0
+            while li < len(alpha_rows) and vi < len(num_rows):
+                lr = alpha_rows[li]
+                vr = num_rows[vi]
+                tol = max(3.5, 0.45 * min(lr.height, vr.height))
+                diff = lr.cy - vr.cy
+                if abs(diff) <= tol:
+                    matched_pairs += 1
+                    if vr.is_strong_numeric:
+                        matched_strong += 1
+                    li += 1
+                    vi += 1
+                elif diff < 0:
+                    li += 1
+                else:
+                    vi += 1
+            if matched_pairs >= 4 and matched_strong >= 2:
+                return True
+    return False
+
+
+def _has_unaligned_numeric_table(analysis: PageAnalysis) -> bool:
+    """Return whether the page has an abstained numeric table or split label/value columns."""
+    leaves = terminal_results(analysis.results)
+    if not leaves:
+        return False
+    adapter = _TextAdapter.from_analysis(analysis)
+    return _has_abstained_numeric_table(
+        leaves, adapter
+    ) or _has_split_label_value_columns(leaves, adapter)
 
 
 @dataclass(frozen=True, slots=True)
@@ -623,6 +911,9 @@ def _finish_flow_page(
             TABLE_DETECTION_FAILED_WARNING.format(page_number=geometry.page_number)
         )
         warnings.add("table_detection_failed")
+    elif _has_unaligned_numeric_table(analysis):
+        prefixes.append(UNALIGNED_TABLE_WARNING)
+        warnings.add("unaligned_table")
     if geometry.type3_unsafe:
         prefixes.append(TYPE3_FONT_WARNING)
         warnings.add("type3")

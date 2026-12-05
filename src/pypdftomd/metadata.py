@@ -15,8 +15,6 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Sequence
     from pathlib import Path
 
-    from pypdf import PdfReader
-
     from pypdftomd.types import PageResult
 
 
@@ -50,20 +48,6 @@ class Assessment(TypedDict):
     dense_image_pages: list[int]
     type3_fonts: dict[str, Any]
     routing: NotRequired[RoutingVerdict]
-
-
-def load_pdf_reader() -> type[PdfReader]:
-    """Dynamically import and return pypdf.PdfReader, raising a clear error if missing."""
-    try:
-        from pypdf import PdfReader
-
-        return PdfReader
-    except ModuleNotFoundError as exc:
-        raise RuntimeError(
-            "PDF extraction requires pypdf (a core dependency of "
-            "pypdftomd). Reinstall pypdftomd or install "
-            "`pypdf` in your active environment."
-        ) from exc
 
 
 def format_pages(
@@ -196,14 +180,6 @@ def selected_page_numbers(page_count: int, pages: str | None) -> list[int]:
     )
 
 
-class _OnPageCallbackError(Exception):
-    """Internal wrapper carrying an exception raised by an ``on_page`` callback."""
-
-    def __init__(self, original: Exception) -> None:
-        super().__init__(original)
-        self.original = original
-
-
 def _normalize_assessment_pages(page_count: int, pages: Sequence[int]) -> list[int]:
     """Validate, deduplicate, and sort 1-indexed page numbers against ``page_count``."""
     invalid = [page for page in pages if page < 1]
@@ -277,7 +253,7 @@ def build_extraction_assessment(
     """Summarize local font, tabular layout, and provenance risks without inferring a font map.
 
     Args:
-        document: Open PyMuPDF (fitz) or pypdf document instance to inspect.
+        document: Open PyMuPDF (fitz) document instance to inspect.
         metadata: Mapping of extracted PDF metadata keys and values.
         pages: Optional document page numbers (1-indexed) to assess.
             None (the default) assesses the whole document with zero
@@ -410,12 +386,47 @@ def build_extraction_assessment(
 
             # get_textpage(flags=0) disables TEXT_MEDIABOX_CLIP, so off-mediabox
             # text can emit inverted FZ_EMPTY_RECT sentinels (x1 < x0 or y1 < y0).
-            line_bboxes = [
-                (b[0], b[1], b[2], b[3])
-                for b in blocks
-                if len(b) >= 4 and b[2] >= b[0] and b[3] >= b[1]
-            ]
-            if is_tabular_page(page_text, line_bboxes):
+            line_bboxes: list[tuple[float, float, float, float]] = []
+            line_texts: list[str] = []
+            for block in raw_dict.get("blocks") or ():
+                if not isinstance(block, dict):
+                    continue
+                for line in block.get("lines") or ():
+                    bbox = line.get("bbox") if isinstance(line, dict) else None
+                    if (
+                        bbox is not None
+                        and len(bbox) >= 4
+                        and bbox[2] >= bbox[0]
+                        and bbox[3] >= bbox[1]
+                    ):
+                        line_bboxes.append(
+                            (
+                                float(bbox[0]),
+                                float(bbox[1]),
+                                float(bbox[2]),
+                                float(bbox[3]),
+                            )
+                        )
+                        spans = line.get("spans") or ()
+                        line_texts.append(
+                            "".join(
+                                str(span.get("text", ""))
+                                for span in spans
+                                if isinstance(span, dict)
+                            )
+                        )
+            if not line_bboxes:
+                line_bboxes = [
+                    (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
+                    for b in blocks
+                    if len(b) >= 4 and b[2] >= b[0] and b[3] >= b[1]
+                ]
+                line_texts = [
+                    str(b[4]) if len(b) > 4 else ""
+                    for b in blocks
+                    if len(b) >= 4 and b[2] >= b[0] and b[3] >= b[1]
+                ]
+            if is_tabular_page(page_text, line_bboxes, line_texts=line_texts):
                 tabular_pages.append(page_number)
                 tabular_pages_needing_visual_verification.append(page_number)
             # Unmapped-glyph scan: the shared read above keeps flags=0, which
@@ -568,19 +579,16 @@ def get_pdf_metadata(
 ) -> dict[str, Any]:
     """Extract metadata and extraction assessment from a PDF file.
 
-    Uses PyMuPDF when available. When it is missing/unusable the pypdf
-    fallback reports ``font_diagnostics_available`` False with empty font
-    and layout signal lists (no Type3/tabular/unmapped data — routing is
-    font-blind), but still includes the ``routing`` verdict key so
-    ``--analyze``/``--metadata`` callers never hit a ``KeyError``.
+    Uses PyMuPDF for header inspection, encryption detection, and per-page
+    extraction assessment.
 
-    Encryption is reported without raising on either parser path.
+    Encryption is reported without raising.
     ``is_encrypted`` is True whenever the file uses PDF encryption;
     ``needs_password`` is True only when the content is locked behind a
     user password. Owner-password-only (permissions) PDFs open without a
     password, so they report ``needs_password`` False, are fully assessed,
-    and extract normally. A locked PDF reports ``page_count`` when the
-    parser can determine it, or None on the pypdf fallback. Its
+    and extract normally. A locked PDF still reports its integer
+    ``page_count``; its
     ``metadata`` is empty and ``extraction_assessment`` is None: the
     assessment needs decrypted pages, so it is skipped rather than guessed.
 
@@ -595,8 +603,7 @@ def get_pdf_metadata(
             extraction requests make zero advisory-assessment calls.
         pages: Optional document page numbers (1-indexed) to assess.
             None (the default) assesses the whole document. Forwarded to
-            :func:`build_extraction_assessment`; on the font-blind pypdf
-            fallback the signal lists stay empty either way.
+            :func:`build_extraction_assessment`.
         on_page: Optional per-assessed-page progress callback invoked as
             ``on_page(page_number, pages_done, pages_total)``. Reporting
             only; stderr policy lives in cli.py.
@@ -610,145 +617,65 @@ def get_pdf_metadata(
         from the extraction entry points — decrypt before extracting.
         With ``assess=False`` the dict carries only 'path',
         'file_size_bytes', 'page_count', 'is_encrypted', and
-        'needs_password'. The page count is None when it cannot be read
-        without the password, rather than a fabricated zero.
+        'needs_password'.
 
     Raises:
+        FileNotFoundError: If ``pdf_path`` does not exist.
+        RuntimeError: If PyMuPDF is not installed in the active environment.
         ValueError: If ``assess`` is True and ``pages`` contains any page
             number less than 1 or greater than the document's page count.
     """
-    file_size = pdf_path.stat().st_size if pdf_path.exists() else 0
     try:
         import pymupdf as fitz  # pymupdf is canonical; fitz is the deprecated alias
+    except ImportError as exc:
+        raise RuntimeError(
+            "PDF metadata extraction requires PyMuPDF (`pymupdf`, a core dependency "
+            "of pypdftomd). Reinstall pypdftomd or install "
+            "`pymupdf` in your active environment."
+        ) from exc
 
-        with fitz.open(str(pdf_path)) as doc:
-            # PyMuPDF keeps ``is_encrypted`` True only while the document is
-            # still locked; owner-only files auto-authenticate with the empty
-            # user password and expose their scheme in metadata instead.
-            needs_password = bool(doc.is_encrypted)
-            raw_metadata = {} if needs_password else (doc.metadata or {})
-            is_encrypted = needs_password or bool(raw_metadata.get("encryption"))
-            header = {
-                "path": str(pdf_path),
-                "file_size_bytes": file_size,
-                "page_count": len(doc),
-                "is_encrypted": is_encrypted,
-                "needs_password": needs_password,
-            }
-            if not assess:
-                # Lightweight extraction startup: header/page-count
-                # fields only; the advisory assessment is never built.
-                return header
-            metadata = {
-                str(key): str(value)
-                for key, value in raw_metadata.items()
-                if value is not None and value != ""
-            }
-            wrapped_on_page: Callable[[int, int, int], None] | None = None
-            if on_page is not None:
-                callback = on_page
+    if not pdf_path.exists():
+        raise FileNotFoundError(f"PDF file not found: {pdf_path}")
+    file_size = pdf_path.stat().st_size
+    try:
+        doc_ctx = fitz.open(str(pdf_path))
+    except fitz.FileNotFoundError as exc:
+        raise FileNotFoundError(str(exc)) from exc
 
-                def _invoke_on_page(
-                    page_number: int, pages_done: int, pages_total: int
-                ) -> None:
-                    try:
-                        callback(page_number, pages_done, pages_total)
-                    except Exception as callback_exc:
-                        raise _OnPageCallbackError(callback_exc) from callback_exc
-
-                wrapped_on_page = _invoke_on_page
-            return {
-                **header,
-                "metadata": metadata,
-                "extraction_assessment": (
-                    None
-                    if needs_password
-                    else build_extraction_assessment(
-                        doc, metadata, pages=pages, on_page=wrapped_on_page
-                    )
-                ),
-            }
-    except _OnPageCallbackError as callback_err:
-        raise callback_err.original from callback_err.original.__cause__
-    except (ImportError, RuntimeError, FileNotFoundError) as exc:
-        emit_warning(
-            logger,
-            f"[extract_pdf_text] fitz metadata extraction unavailable/failed "
-            f"({type(exc).__name__}: {exc}); falling back to pypdf.",
-        )
-        reader_cls = load_pdf_reader()
-        from pypdf.errors import FileNotDecryptedError
-
-        with open(pdf_path, "rb") as f:
-            reader = reader_cls(f)
-            page_count: int | None
-            needs_password = False
-            try:
-                # pypdf transparently tries the empty user password, so
-                # owner-only files are readable here; locked ones are not.
-                page_count = len(reader.pages)
-            except FileNotDecryptedError:
-                page_count = None
-                needs_password = True
-            header = {
-                "path": str(pdf_path),
-                "file_size_bytes": file_size,
-                "page_count": page_count,
-                "is_encrypted": bool(reader.is_encrypted),
-                "needs_password": needs_password,
-            }
-            if not assess:
-                # Lightweight extraction startup on the pypdf fallback:
-                # page count only; no metadata or assessment work.
-                return header
-            if page_count is None:
-                return {**header, "metadata": {}, "extraction_assessment": None}
-            selected_pages = (
+    with doc_ctx as doc:
+        # PyMuPDF keeps ``is_encrypted`` True only while the document is
+        # still locked; owner-only files auto-authenticate with the empty
+        # user password and expose their scheme in metadata instead.
+        needs_password = bool(doc.is_encrypted)
+        raw_metadata = {} if needs_password else (doc.metadata or {})
+        is_encrypted = needs_password or bool(raw_metadata.get("encryption"))
+        header = {
+            "path": str(pdf_path),
+            "file_size_bytes": file_size,
+            "page_count": len(doc),
+            "is_encrypted": is_encrypted,
+            "needs_password": needs_password,
+        }
+        if not assess:
+            # Lightweight extraction startup: header/page-count
+            # fields only; the advisory assessment is never built.
+            return header
+        metadata = {
+            str(key): str(value)
+            for key, value in raw_metadata.items()
+            if value is not None and value != ""
+        }
+        return {
+            **header,
+            "metadata": metadata,
+            "extraction_assessment": (
                 None
-                if pages is None
-                else _normalize_assessment_pages(page_count, pages)
-            )
-            assessed_page_count = (
-                page_count if selected_pages is None else len(selected_pages)
-            )
-            raw_metadata = reader.metadata or {}
-            metadata = {
-                str(key).lstrip("/"): str(value)
-                for key, value in raw_metadata.items()
-                if value is not None and value != ""
-            }
-            assessment: Assessment = {
-                "font_diagnostics_available": False,
-                "page_count": assessed_page_count,
-                "legacy_dvi_dvips_indicators": legacy_dvi_dvips_indicators(metadata),
-                "type3_pages": [],
-                "unsafe_type3_pages": [],
-                "unmapped_glyph_pages": [],
-                "tabular_pages": [],
-                "tabular_pages_needing_visual_verification": [],
-                "image_only_pages": [],
-                "low_text_pages": [],
-                "assessment_failed_pages": [],
-                "dense_vector_pages": [],
-                "dense_image_pages": [],
-                "type3_fonts": {},
-            }
-            # Keep the routing key present so --analyze/--metadata callers
-            # never KeyError on the pypdf path; the verdict is font-blind.
-            assessment["routing"] = classify_pdf(assessment)
-            if on_page is not None:
-                reported = (
-                    list(range(1, page_count + 1))
-                    if selected_pages is None
-                    else selected_pages
+                if needs_password
+                else build_extraction_assessment(
+                    doc, metadata, pages=pages, on_page=on_page
                 )
-                for pages_done, page_number in enumerate(reported, start=1):
-                    on_page(page_number, pages_done, len(reported))
-            return {
-                **header,
-                "metadata": metadata,
-                "extraction_assessment": assessment,
-            }
+            ),
+        }
 
 
 def has_extracted_content(text: str) -> bool:
@@ -766,7 +693,6 @@ def has_extracted_content(text: str) -> bool:
 __all__ = [
     "Assessment",
     "RoutingVerdict",
-    "load_pdf_reader",
     "format_pages",
     "parse_page_range",
     "selected_page_numbers",

@@ -28,6 +28,12 @@ from pypdftomd.page_model import (
     SequenceHeading,
     SidebarHeading,
 )
+from pypdftomd.running_furniture import (
+    FurnitureAccumulator,
+    FurnitureLine,
+    native_page_height,
+    observe_dict_line,
+)
 from pypdftomd.stderr_warnings import emit_warning
 from pypdftomd.text_lines import is_bold_font
 from pypdftomd.types import BlockType, ProgressCallback
@@ -654,6 +660,7 @@ def _read_document_lines(
     *,
     axis_sizes: bool = False,
     on_page: Callable[[int, int], None] | None = None,
+    furniture: _LineConsumer[FurnitureLine] | None = None,
 ) -> None:
     """Read each selected page's structured-text lines once and feed the consumers.
 
@@ -668,7 +675,10 @@ def _read_document_lines(
     line its ``axis_spans``; that read is guarded on its own, so a failure
     keeps the page with ``dict`` sizes. MuPDF's resource store is shrunk every
     ``_STORE_SHRINK_PAGES`` pages so a long document's native cache does not
-    accumulate during the read.
+    accumulate during the read. When ``furniture`` is given, each non-blank
+    line is also observed as a furniture line (page, Y, text) feeding the
+    running-furniture repetition map; a page that fails to read marks that
+    consumer ``failed``, so its partial evidence is never used.
     """
     selected_pages = page_numbers or list(range(1, len(doc) + 1))
     total_pages = len(selected_pages)
@@ -692,6 +702,12 @@ def _read_document_lines(
                 except TypeError:
                     d = page.get_text("dict")
             trace_sizes = read_texttrace_sizes(page) if axis_sizes else {}
+            furniture_height: float | None = None
+            if furniture is not None:
+                try:
+                    furniture_height = native_page_height(page)
+                except Exception:
+                    furniture_height = None
             for b in d.get("blocks", []):
                 if b.get("type", BlockType.TEXT) != BlockType.TEXT:
                     continue
@@ -702,6 +718,12 @@ def _read_document_lines(
                     text = "".join(s.get("text", "") for s in spans).strip()
                     if not text:
                         continue
+                    if furniture is not None and furniture_height is not None:
+                        observed = observe_dict_line(
+                            page_number, furniture_height, line, text
+                        )
+                        if observed is not None:
+                            _dispatch((furniture,), observed)
                     if axis_sizes:
                         for s in spans:
                             size = s.get("size", 10.0)
@@ -744,6 +766,8 @@ def _read_document_lines(
                         else:
                             _dispatch(sequences, SequenceLine(page_number, items))
         except Exception:
+            if furniture is not None:
+                furniture.failed = True
             logger.debug(
                 "Skipping remaining font statistics for page %d",
                 page_number,
@@ -773,13 +797,16 @@ def _first_reading(
     axis_sizes: bool,
     gated: bool,
     on_page: Callable[[int, int], None] | None = None,
+    furniture: FurnitureAccumulator | None = None,
 ) -> _FirstReading | None:
     """Read the document once and return its statistics (None when the read fails).
 
     Gated, the read is trace-free and feeds the sidebar pre-check; ungated, it
     feeds the sidebar labels' accumulator (:class:`SidebarHeadingAccumulator`)
     and, with ``axis_sizes``, reads the heading base size in the same pass.
-    The other accumulators are released when this returns.
+    The other accumulators are released when this returns. A ``furniture``
+    accumulator, when given, receives each line's running-furniture
+    observation during the same read.
     """
     sizes = _FontSizeAccumulator()
     sequence_evidence = HeadingSequenceAccumulator()
@@ -803,9 +830,12 @@ def _first_reading(
             sequences,
             axis_sizes=axis_sizes and not gated,
             on_page=on_page,
+            furniture=furniture,
         )
     except Exception as exc:
         _warn_degraded(str(exc).strip() or type(exc).__name__)
+        if furniture is not None:
+            furniture.failed = True
         return None
     failed = [
         name
@@ -817,6 +847,8 @@ def _first_reading(
     ]
     if failed:
         _warn_degraded(", ".join(failed))
+        if furniture is not None:
+            furniture.failed = True
         return None
     sidebar_possible = True
     if pre_check is not None and not pre_check.failed:
@@ -873,6 +905,7 @@ def extract_document_statistics(
     axis_sizes: bool = False,
     gate_axis_sizes: bool = False,
     on_progress: ProgressCallback | None = None,
+    furniture: FurnitureAccumulator | None = None,
 ) -> DocumentFontStats:
     """Return the selected pages' font statistics and heading sequences.
 
@@ -899,6 +932,10 @@ def extract_document_statistics(
     already fixes the body size, tiers, sequences and caption spacing; its
     accumulators are released before the trace read so two document reads are
     never resident at once.
+
+    A ``furniture`` accumulator, when given, receives the running-furniture
+    observations of the selected pages during the first read, with no extra
+    read; it is marked ``failed`` when that read degrades.
     """
     if doc is None:
         return DocumentFontStats(10.0, ())
@@ -914,6 +951,7 @@ def extract_document_statistics(
         axis_sizes=axis_sizes,
         gated=gated,
         on_page=first_on_page,
+        furniture=furniture,
     )
     if first is None:
         return DocumentFontStats(10.0, ())
