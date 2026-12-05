@@ -34,18 +34,6 @@ def resolve_tesseract_command() -> str:
     candidates: list[tuple[str, bool]] = []
     if env_cmd:
         candidates.append((env_cmd, True))
-    try:
-        import pytesseract  # pyright: ignore[reportMissingImports] — optional extra
-
-        inner = getattr(pytesseract, "pytesseract", None)
-        configured_cmd = getattr(inner, "tesseract_cmd", None)
-        if isinstance(configured_cmd, str) and configured_cmd:
-            has_path_sep = os.sep in configured_cmd or (
-                os.altsep is not None and os.altsep in configured_cmd
-            )
-            candidates.append((configured_cmd, has_path_sep))
-    except Exception:
-        pass
     candidates.extend((("tesseract", False), ("tesseract.exe", False)))
     for raw_candidate, allow_direct_file in candidates:
         candidate = _strip_surrounding_quotes(raw_candidate)
@@ -85,12 +73,6 @@ def tesseract_binary_version() -> str:
         return "unknown"
 
 
-_TESSERACT_WRAPPER_MISSING_MESSAGE = (
-    "Tesseract OCR backend unavailable: the pytesseract Python wrapper is not installed.\n"
-    "Install the [ocr-tesseract] extra, e.g.:\n"
-    '  pip install "pypdftomd[ocr-tesseract]"'
-)
-_PYTESSERACT_IMPORT_ERROR_MESSAGE = _TESSERACT_WRAPPER_MISSING_MESSAGE
 _TESSERACT_BINARY_MISSING_MESSAGE = (
     "Tesseract OCR backend unavailable: the tesseract executable was not found.\n"
     "Install the tesseract binary:\n"
@@ -128,10 +110,6 @@ def probe_ocr_backend(ocr_engine: str) -> tuple[bool, str | None]:
         return True, None
     if ocr_engine != "tesseract":
         raise ValueError('ocr_engine must be "tesseract" or "rapid"')
-    try:
-        importlib.import_module("pytesseract")
-    except (ImportError, OSError):
-        return False, _TESSERACT_WRAPPER_MISSING_MESSAGE
     try:
         resolve_tesseract_command()
     except TesseractBinaryNotFound:
@@ -259,9 +237,7 @@ def tesseract_recognition(
 def tesseract_orientation(image: Any, timeout: int = 60) -> str:
     """Return tesseract's orientation and script detection (``--psm 0``) text.
 
-    Runs the command resolved for recognition, per call, with the arguments
-    pytesseract's ``image_to_osd`` uses; pytesseract's module-global command is
-    never changed.
+    Runs the command resolved for recognition, per call, with ``-l osd --psm 0``.
 
     Raises:
         TesseractBinaryNotFound: If no tesseract executable can be resolved.
@@ -282,38 +258,15 @@ def tesseract_orientation(image: Any, timeout: int = 60) -> str:
         return Path(osd_path).read_text(encoding="utf-8", errors="replace")
 
 
-def tesseract_exception_types(
-    pytesseract_mod: Any,
-) -> tuple[tuple[type[BaseException], ...], tuple[type[BaseException], ...]]:
-    """Build exception tuples for missing binary and runtime OCR failures."""
-    not_found_raw = getattr(pytesseract_mod, "TesseractNotFoundError", None)
-    binary_not_found: tuple[type[BaseException], ...] = (TesseractBinaryNotFound,)
-    if isinstance(not_found_raw, type) and issubclass(not_found_raw, BaseException):
-        binary_not_found += (not_found_raw,)
-
-    ocr_errors: list[type[BaseException]] = [TimeoutError, RuntimeError]
-    err_raw = getattr(pytesseract_mod, "TesseractError", None)
-    if isinstance(err_raw, type) and issubclass(err_raw, BaseException):
-        ocr_errors.append(err_raw)
-    inner = getattr(pytesseract_mod, "pytesseract", None)
-    timeout_raw = getattr(inner, "TimeoutError", None) if inner is not None else None
-    if isinstance(timeout_raw, type) and issubclass(timeout_raw, BaseException):
-        ocr_errors.append(timeout_raw)
-    return binary_not_found, tuple(ocr_errors)
-
-
 __all__ = [
-    "_PYTESSERACT_IMPORT_ERROR_MESSAGE",
     "_RAPID_BACKEND_MISSING_MESSAGE",
     "_TESSERACT_BINARY_MISSING_MESSAGE",
     "_TESSERACT_NOT_FOUND_MESSAGE",
-    "_TESSERACT_WRAPPER_MISSING_MESSAGE",
     "TesseractBinaryNotFound",
     "_parse_tsv_word_data",
     "resolve_tesseract_command",
     "_strip_surrounding_quotes",
     "tesseract_binary_version",
-    "tesseract_exception_types",
     "tesseract_orientation",
     "tesseract_recognition",
     "probe_ocr_backend",

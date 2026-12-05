@@ -30,8 +30,8 @@ from pypdftomd.rendering import RasterLimitError, render_page_pixmap
 from pypdftomd.stderr_warnings import emit_warning
 from pypdftomd.table_format import source_qualified_name
 from pypdftomd.tesseract import (
+    TesseractBinaryNotFound,
     probe_ocr_backend,
-    tesseract_exception_types,
     tesseract_orientation,
     tesseract_recognition,
 )
@@ -123,11 +123,10 @@ def _execute_osd_rotation(
 ) -> tuple[Any, tuple[str, float, int, bool], Any]:
     """Attempt OSD rotation-deskew (90/180/270°) with timeout.
 
-    The OSD call runs the same resolved command as recognition, per call,
-    without changing pytesseract's module-global command. Tesseract
-    recognition failures (``failure_types``), a command that cannot be found or
-    started, and unparsable OSD output are skipped; other Python and argument
-    errors propagate.
+    The OSD call runs the same resolved command as recognition, per call.
+    Tesseract recognition failures (``failure_types``), a command that cannot
+    be found or started, and unparsable OSD output are skipped; other Python
+    and argument errors propagate.
     """
     adopted: Any = None
     try:
@@ -280,7 +279,7 @@ def extract_ocr_pages(
     created.
 
     Raises:
-        RuntimeError: If PyMuPDF, pytesseract, or the Tesseract binary is
+        RuntimeError: If PyMuPDF or the Tesseract binary is
             unavailable, or the PDF is password-protected.
         ValueError: If ``ocr_engine`` is invalid, or ``ocr_dpi`` or
             ``ocr_timeout`` is not a positive ``int``.
@@ -354,25 +353,19 @@ def _extract_ocr_pages(
 
     try:
         import pymupdf as fitz
-    except ModuleNotFoundError as exc:
+    except ImportError as exc:
         raise RuntimeError(
             "OCR fallback requires PyMuPDF (`pymupdf`, a core dependency of "
             "pypdftomd). Reinstall pypdftomd or install "
             "`pymupdf` in your active environment."
         ) from exc
-    try:
-        import pytesseract  # pyright: ignore[reportMissingImports] — optional extra
-    except ModuleNotFoundError as exc:
-        raise RuntimeError(
-            "OCR fallback requires the Tesseract backend (the pytesseract Python "
-            "wrapper plus the tesseract executable). Install the [ocr-tesseract] "
-            'extra (e.g. `pip install "pypdftomd[ocr-tesseract]"`). '
-            "If the tesseract binary itself is missing or not on PATH, install it "
-            "per the preflight guidance or set TESSERACT_CMD to its full path."
-        ) from exc
 
-    binary_not_found_exceptions, ocr_failure_exceptions = tesseract_exception_types(
-        pytesseract
+    binary_not_found_exceptions: tuple[type[BaseException], ...] = (
+        TesseractBinaryNotFound,
+    )
+    ocr_failure_exceptions: tuple[type[BaseException], ...] = (
+        TimeoutError,
+        RuntimeError,
     )
 
     def _recognize(img: Any, config: str | None = None) -> tuple[str, float, int, bool]:
@@ -532,7 +525,7 @@ def _extract_rapid_pages(
     require_unlocked_pdf(pdf_path, get_pdf_metadata(pdf_path, assess=False))
     try:
         import pymupdf as fitz
-    except ModuleNotFoundError as exc:
+    except ImportError as exc:
         raise RuntimeError(
             "Rapid OCR requires PyMuPDF (`pymupdf`, a core dependency of "
             "pypdftomd). Reinstall pypdftomd or install "

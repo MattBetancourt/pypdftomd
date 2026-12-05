@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pypdftomd"
-version = "0.4.6"
+version = "0.5.0"
 description = "Local-first Python library and CLI for converting PDFs into layout-aware Markdown"
 readme = "README.md"
 license = "AGPL-3.0-or-later"
@@ -29,11 +29,12 @@ requires-python = ">=3.12"
 dependencies = [
   "pymupdf>=2.2,<3",
   "Pillow>=12.0,<14",
-  "pypdf>=6.21.4,<8",
 ]
 
 [project.optional-dependencies]
-ocr-tesseract = ["pytesseract>=0.3.13,<1"]
+# Empty compatibility extra: Tesseract invokes the system `tesseract` binary
+# directly via subprocess with zero extra Python dependencies.
+ocr-tesseract = []
 ocr-rapid = ["onnxruntime>=1.20", "opencv-python-headless>=4.10", "rapidocr>=3.0,<4"]
 
 [project.urls]

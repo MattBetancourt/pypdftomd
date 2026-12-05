@@ -30,6 +30,9 @@ if TYPE_CHECKING:
 WORD_GAP_EM: Final = 0.1
 _TEXCM_FONT: Final = "texcmmathssymbols"
 _BOLD_NAME_PARTS: Final = ("bold", "black", "heavy", "semibold", "bld")
+_PROSE_WORD_RE: Final = re.compile(r"[^\W\d_]{2,}")
+_MAX_SCRIPT_NON_WS_CHARS: Final = 24
+_MAX_SPACED_SCRIPT_NON_WS_CHARS: Final = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,13 +120,41 @@ def _is_italic_name(font: str) -> bool:
     return "italic" in name or "oblique" in name
 
 
+def _is_script_eligible(text: str) -> bool:
+    """Whether a run's text is a short script token rather than prose.
+
+    Empty/whitespace runs, multi-word alphabetic prose (two or more
+    whitespace-separated tokens containing multi-letter words), and long runs
+    stay base text so mixed-size headers, footers, or clauses beside tall
+    delimiters are not converted into Unicode sub/superscripts. Short math
+    (including punctuation-delimited formulas), chemical, citation, and
+    ordinal tokens remain eligible.
+    """
+    stripped = text.strip()
+    if not stripped:
+        return False
+    prose_tokens = sum(bool(_PROSE_WORD_RE.search(token)) for token in stripped.split())
+    if prose_tokens >= 2:
+        return False
+    non_ws = sum(not char.isspace() for char in stripped)
+    if non_ws > _MAX_SCRIPT_NON_WS_CHARS:
+        return False
+    return not (
+        non_ws > _MAX_SPACED_SCRIPT_NON_WS_CHARS
+        and any(char.isspace() for char in stripped)
+    )
+
+
 def _run_script(
     run: SpanRun,
     dominant_size: float,
     baseline: float,
     dominant_center_y: float,
+    dominant_y1: float,
     threshold: float,
 ) -> Script:
+    if not _is_script_eligible(run.text):
+        return "base"
     center_y = (run.bbox[1] + run.bbox[3]) / 2.0
     smaller = run.size < dominant_size * 0.95
     if bool(run.flags & 1) or (
@@ -135,7 +166,7 @@ def _run_script(
     ):
         return "super"
     if smaller and (
-        run.origin_y > baseline + threshold or center_y > dominant_center_y + threshold
+        run.origin_y > baseline + threshold or run.bbox[3] > dominant_y1 + threshold
     ):
         return "sub"
     return "base"
@@ -144,11 +175,14 @@ def _run_script(
 def decode_runs(runs: Sequence[SpanRun]) -> LineDecoding | None:
     """Decode one source line's span runs; None when no text remains.
 
-    The dominant size is the largest run size. A smaller run sits as a
-    superscript or subscript when its baseline or vertical centre is shifted
-    from the dominant runs' by more than a tenth of that size (at least 0.5pt);
-    MuPDF's superscript flag also marks one. Scripted runs lose leading
-    whitespace. The line text is stripped and its space and tab runs collapsed.
+    The dominant size is the largest run size. A smaller script-eligible run
+    sits as a superscript when its baseline or vertical centre is raised above
+    the dominant runs' by more than a tenth of that size (at least 0.5pt), or
+    as a subscript when its baseline or bottom edge descends below theirs by
+    more than that threshold; MuPDF's superscript flag also marks an eligible
+    run. Empty/whitespace runs and multi-word or long prose runs stay base
+    text. Scripted runs lose leading whitespace. The line text is stripped and
+    its space and tab runs collapsed.
     """
     if not runs:
         return None
@@ -221,8 +255,10 @@ def _decode_runs(
     scripts: list[Script] = []
     parts: list[str] = []
     for index, run in enumerate(runs):
-        script = _run_script(run, dominant_size, baseline, dominant_center_y, threshold)
-        if script == "base" and forced:
+        script = _run_script(
+            run, dominant_size, baseline, dominant_center_y, dominant_y1, threshold
+        )
+        if script == "base" and forced and _is_script_eligible(run.text):
             script = forced.get(index, script)
         scripts.append(script)
         if not run.text:

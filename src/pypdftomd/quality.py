@@ -12,6 +12,8 @@ TABULAR_HEADER_PATTERN = re.compile(
     r"UNITS?|FLAGS?|METHOD|COLLECTION|SPECIMEN|ANALYSIS|LAB|LABORATORY|"
     r"DESCRIPTION|QTY|QUANTITY|PRICE|AMOUNT|TOTAL|BALANCE|INVOICE|ITEM|"
     r"PATIENT|ACCOUNT|DUE\s+DATE|"
+    r"REVENUE|REVENUES|ASSETS|LIABILITIES|EQUITY|INCOME|EXPENSES?|"
+    r"CASH\s+FLOWS?|OPERATING|BALANCE\s+SHEET|SUBTOTAL|EARNINGS|DIVIDENDS?|DEPRECIATION|"
     r"ACCURACY|SCORE|BENCHMARK|MODEL|PARAMETERS|BASELINE|DATASET|METRIC|"
     r"F1|BLEU|MMLU|EVALUATION"
     r")\b",
@@ -23,6 +25,14 @@ NUMERIC_RANGE_ROW_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+FINANCIAL_NUMERIC_ROW_PATTERN = re.compile(
+    r"(?:"
+    r"(?:\$|€|£|¥)\s*\(?\d{1,3}(?:,\d{3})*(?:\.\d{1,2})?\)?"
+    r"|\(\s*(?:\$|€|£|¥)?\s*\d{1,3}(?:,\d{3})+(?:\.\d{1,2})?\s*\)"
+    r"|\b\d{1,3}(?:,\d{3})+(?:\.\d+)?[ \t]+\(?-?\d{1,3}(?:,\d{3})+(?:\.\d+)?\)?"
+    r")"
+)
+
 _MARKDOWN_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _CID_RE = re.compile(r"\(cid:\d+\)")
 _IMAGE_TAG_RE = re.compile(r"!\[.*?\]\(.*?\)")
@@ -31,11 +41,59 @@ _BORDER_RUN_RE = re.compile(
     r"[\-+=\|#*_~│├┼┤┌┐└┘┬┴─═║╔╗╚╝╠╣╦╩╬\u2500-\u257f\u2580-\u259f]{2,}"
 )
 _BORDER_CHAR_RE = re.compile(r"[\-+=\|│├┼┤┌┐└┘┬┴─═║╔╗╚╝╠╣╦╩╬\u2500-\u257f]")
+_NUMERIC_COL_TOKEN_RE = re.compile(
+    r"^(?:[$€£¥+\-−–—(]?\d[\d,]*(?:\.\d+)?%?[)]?|[-–—]+)$"
+)
+
+
+def _is_numeric_column_line(text: str) -> bool:
+    """Whether a line consists almost entirely of numeric/currency table values."""
+    tokens = text.split()
+    if not tokens:
+        return False
+    numeric_tokens = 0
+    has_digit = False
+    for token in tokens:
+        if _NUMERIC_COL_TOKEN_RE.match(token):
+            numeric_tokens += 1
+            if any(ch.isdigit() for ch in token):
+                has_digit = True
+    return has_digit and (numeric_tokens / len(tokens)) >= 0.75
+
+
+def _has_numeric_dominated_side(
+    line_bboxes: list[tuple[float, float, float, float]],
+    line_texts: list[str],
+    min_x: float,
+    max_x: float,
+) -> bool:
+    """Return True if either half of a two-column split is numeric/currency data."""
+    if len(line_bboxes) != len(line_texts):
+        return False
+    mid_x = (min_x + max_x) / 2.0
+    left_texts: list[str] = []
+    right_texts: list[str] = []
+    for bbox, text in zip(line_bboxes, line_texts, strict=True):
+        if not text.strip():
+            continue
+        cx = (bbox[0] + bbox[2]) / 2.0
+        if cx < mid_x:
+            left_texts.append(text)
+        else:
+            right_texts.append(text)
+    for side in (left_texts, right_texts):
+        if len(side) < 3:
+            continue
+        numeric_lines = sum(1 for line in side if _is_numeric_column_line(line))
+        if numeric_lines >= 3 and (numeric_lines / len(side)) >= 0.5:
+            return True
+    return False
 
 
 def is_tabular_page(
     page_text: str,
     line_bboxes: list[tuple[float, float, float, float]] | None = None,
+    line_texts: list[str] | None = None,
 ) -> bool:
     """Evaluate whether page text and layout heuristics indicate a tabular columnar layout.
 
@@ -47,6 +105,9 @@ def is_tabular_page(
         page_text: Extracted plain text string or page text source to analyze.
         line_bboxes: Optional list of bounding box tuples (x0, y0, x1, y1)
             representing line positions on the page for geometric alignment checks.
+        line_texts: Optional parallel list of line text strings corresponding to
+            ``line_bboxes``, used to distinguish numeric/currency columns from
+            two-column academic prose.
 
     Returns:
         bool: True if the page satisfies header keyword, numeric pattern, or 3+ column
@@ -61,6 +122,16 @@ def is_tabular_page(
 
     # 2. Repeated numeric range or lab unit patterns (e.g. lab report rows)
     has_numeric_ranges = len(NUMERIC_RANGE_ROW_PATTERN.findall(page_text)) >= 2
+
+    # 2b. Repeated formatted currency or multi-column numeric rows (e.g. financial statements)
+    has_financial_numeric_rows = (
+        sum(
+            1
+            for line in page_text.splitlines()
+            if FINANCIAL_NUMERIC_ROW_PATTERN.search(line)
+        )
+        >= 3
+    )
 
     # 3. Layout structural detection: 3+ columns aligned on the same horizontal rows
     has_three_col_layout = False
@@ -109,6 +180,20 @@ def is_tabular_page(
                     (b[0] - min_x, b[1], b[2] - min_x, b[3]) for b in line_bboxes
                 ]
                 is_two_col_prose = is_two_column_prose(shifted, span_w, min_per_side=3)
+                if is_two_col_prose and (
+                    (
+                        line_texts is not None
+                        and _has_numeric_dominated_side(
+                            line_bboxes, line_texts, min_x, max_x
+                        )
+                    )
+                    or (
+                        line_texts is None
+                        and has_financial_numeric_rows
+                        and has_header_keywords
+                    )
+                ):
+                    is_two_col_prose = False
 
     if is_two_col_prose:
         return False
@@ -116,7 +201,7 @@ def is_tabular_page(
     if has_three_col_layout:
         return True
 
-    return bool(has_header_keywords or has_numeric_ranges)
+    return bool(has_header_keywords or has_numeric_ranges or has_financial_numeric_rows)
 
 
 def is_text_corrupted(text: str) -> bool:
@@ -230,6 +315,7 @@ def has_readable_words(text: str, min_run: int = 4) -> bool:
 
 
 __all__ = [
+    "FINANCIAL_NUMERIC_ROW_PATTERN",
     "NUMERIC_RANGE_ROW_PATTERN",
     "TABULAR_HEADER_PATTERN",
     "has_meaningful_text",

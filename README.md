@@ -15,7 +15,7 @@ Local-first Python library and CLI for converting PDFs into layout-aware Markdow
 pypdftomd converts digital PDFs into structured Markdown on local CPU using deterministic PyMuPDF geometry for RAG ingestion and privacy-sensitive document pipelines.
 
 - **Deterministic CPU geometry:** Reconstructs multi-column reading order, headings, lists, and tables directly from embedded PDF geometry without external APIs, GPUs, or neural layout models.
-- **Fail-loud reliability signals:** Emits inline `<!-- extraction-warning: ... -->` HTML comments and `stderr` summaries whenever Type3 fonts, unmapped glyphs, chart grids, or OCR failures make page content unreliable.
+- **Fail-loud reliability signals:** Emits inline `<!-- extraction-warning: ... -->` HTML comments and `stderr` summaries whenever Type3 fonts, unmapped glyphs, chart grids, unaligned numeric tables, or OCR failures make page content unreliable.
 - **Native link and math-font fidelity:** Preserves external HTTP(S) PDF annotations as Markdown links, decodes baseline-shifted superscripts/subscripts to Unicode, and handles TeX/AMS math font families.
 - **Opt-in local OCR and preflight routing:** Inspects encryption and page text quality via `--analyze` and `--metadata`, with selective whole-page OCR fallback via local Tesseract or RapidOCR.
 
@@ -40,7 +40,7 @@ markdown = extract_text_from_pdf(Path("report.pdf"))
 
 ## Benchmarks and trade-offs
 
-Full 200-document [OpenDataLoader benchmark](https://github.com/opendataloader-project/opendataloader-bench) quality scores (`200` NID, `42` TEDS, `107` MHS; zero missing predictions; `0` to `1`, higher is better; column leaders in bold). Measured on `0.4.0` (subsequent `0.4.x` releases are hardening, crash-salvage, and packaging updates). Quality scores only; runtime and memory depend on document layout and worker count.
+Full 200-document [OpenDataLoader benchmark](https://github.com/opendataloader-project/opendataloader-bench) quality scores (`200` NID, `42` TEDS, `107` MHS; zero missing predictions; `0` to `1`, higher is better; column leaders in bold). Measured on `0.4.0` (see [pypdftomd-bench](https://github.com/MattBetancourt/pypdftomd-bench) for pinned reproduction commits). Quality scores only; runtime and memory depend on document layout and worker count.
 
 | Extractor | Models / Runtime | Overall | NID | NID-S | TEDS | TEDS-S | MHS | MHS-S |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -96,6 +96,7 @@ Preflight & Page Selection ─▶ Single-Pass Geometry ─▶ Region Typing
 | **Tables** | Detects stroked frames, painted fill/shading rules, booktabs rule bands, and aligned borderless runs; one page analysis feeds both inline GFM tables and CSV/bbox exports. |
 | **Math and scripts** | Identifies TeX/AMS/Symbol math fonts (`cmmi`, `cmsy`, `cmex`, `msam`, `msbm`, `texcm`, `math`, `symbol`, `standardsyml`), remaps malformed `TeXCMMathsSymbols` operators, and converts baseline-shifted or flagged runs to Unicode superscripts/subscripts. |
 | **Native links** | Maps external HTTP(S) PDF link annotations onto decoded word spans as Markdown `[label](url)` links. |
+| **Running furniture** | Suppresses 3+-page repeating margin headers and footers at consistent vertical positions while preserving the first occurrence. |
 | **Figures and vector art** | Filters raster icons smaller than 30 units, bounds vector-path inspection so complex drawings do not stall text extraction, and exports clustered dense vector figures as cropped PNGs when `--images-output` is set. |
 
 ## What the output looks like
@@ -125,23 +126,7 @@ Revenue rose 12 percent under the [Q4 filing](<https://example.com/q4>) with var
 Appendix notes with partial glyph decoding.
 ```
 
-<details>
-<summary>In-band warning keys</summary>
-
-`warning_counts` counts pages carrying each key (never body-prose lookalikes, which are backslash-escaped on assembly):
-
-- `type3` — Page uses a Type3 font lacking a usable `/ToUnicode` map.
-- `unmapped_glyphs` — One or more text blocks contain unresolved glyph replacement characters (`\ufffd`).
-- `chart_grid_table` — Table was reconstructed over chart-like vector marks; cell associations may be unreliable.
-- `low_confidence` — Local OCR returned low recognition confidence.
-- `empty_ocr` — Local OCR produced no readable text on an image-only or unreadable page.
-- `ocr_timeout` — OCR timed out or failed on the page; embedded text was retained.
-- `ocr_page_render_failed` — OCR could not load or render the page.
-- `ocr_backend_unavailable` — Requested OCR backend is missing; embedded text was retained.
-- `embedded_extraction_failed` — Embedded page text extraction failed; page content is incomplete.
-- `table_detection_failed` — Table detection failed on the page; prose-only fallback was kept.
-
-</details>
+See the [warning-key glossary](https://github.com/MattBetancourt/pypdftomd/blob/main/docs/behavior-and-limits.md#warning-keys-warning_counts) for all 11 `warning_counts` keys, inline sentinel formats, and `failed_pages` semantics.
 
 ## Install
 
@@ -153,11 +138,10 @@ For a persistent global CLI install with [uv](https://docs.astral.sh/uv/getting-
 # Global CLI install
 uv tool install pypdftomd
 
-# Ephemeral run with local Tesseract OCR
-uvx --from 'pypdftomd[ocr-tesseract]' pypdftomd report.pdf --ocr-fallback
+# Ephemeral run with local Tesseract OCR (uses system `tesseract` binary directly)
+uvx pypdftomd report.pdf --ocr-fallback
 
-# Optional local OCR extras via pip
-pip install "pypdftomd[ocr-tesseract]"
+# Optional RapidOCR extra via pip (`[ocr-tesseract]` is an empty compatibility extra)
 pip install "pypdftomd[ocr-rapid]"
 ```
 
@@ -167,8 +151,9 @@ If `pypdftomd` is not on your `PATH` after `uv tool install`, run `uv tool updat
 <summary>GitHub Releases wheel fallback, source checkout, and OCR prerequisites</summary>
 
 - **GitHub Releases wheel:** Download `pypdftomd-<version>-py3-none-any.whl` from [GitHub Releases](https://github.com/MattBetancourt/pypdftomd/releases) and install with `pip install ./pypdftomd-<version>-py3-none-any.whl` or `uv tool install --python 3.12 <wheel-url>`.
-- **Source checkout:** Run `pip install .` (or `pip install ".[ocr-tesseract]"` / `pip install ".[ocr-rapid]"`).
-- **Tesseract (`[ocr-tesseract]`):** Requires the `tesseract` binary on `PATH` or the `TESSERACT_CMD` environment variable pointing to the executable.
+- **Source checkout:** Run `pip install .` (or `pip install ".[ocr-rapid]"` for RapidOCR).
+- **Base dependencies:** Requires only `PyMuPDF` and `Pillow` (no `pypdf`).
+- **Tesseract:** Invokes the system `tesseract` binary directly via subprocess with zero extra Python packages (`[ocr-tesseract]` is kept as an empty compatibility extra). Ensure `tesseract` is on `PATH` or set `TESSERACT_CMD`.
 - **RapidOCR (`[ocr-rapid]`):** Installs `rapidocr`, `onnxruntime`, and `opencv-python-headless` for detection-first PP-OCRv6; useful on photo pages or sparse captions, weaker on dense equations.
 
 </details>
@@ -222,44 +207,18 @@ Common flags:
 | `--images-output DIR` | Export embedded rasters (`>=30` units) and dense vector PNGs (pair with `--contact-sheet PATH`); add `-o`, `--output-dir`, `-o -`, or `--json` to also emit a report. |
 | `--tables-output DIR` | Export detected tables as collision-safe CSV files; add `-o`, `--output-dir`, `-o -`, or `--json` to also emit a report. |
 
-<details>
-<summary>Full CLI reference (additional flags and batch behavior)</summary>
-
-| Flag | Effect |
-|---|---|
-| `-r`, `--recursive` | Include nested PDFs in directory inputs; without it, only direct PDF children are selected. |
-| `-w`, `--workers N` | Worker processes (default: auto `min(cpu_count, pages, 8)` capped by RAM at ~500 MiB/worker). |
-| `--fast` | Skip heading-tier clustering and paragraph reflow while keeping reading order, tables, and warnings. |
-| `--plain` | Omit `<!-- Page N -->` comments and `---` page separators. |
-| `--include-summary` | Prepend `<!-- extraction-summary: ... -->` as line 1 of the Markdown output. |
-| `--fail-on-warning` | Publish outputs and exit 3 if any extracted document has a page warning; hard errors exit 1. |
-| `-q`, `--quiet` | Suppress incidental status and batch summary lines while retaining primary output and diagnostics. |
-| `-V`, `--version` | Print the version and exit. |
-| `--ocr-engine {tesseract,rapid}` | Select local OCR backend (default: `tesseract`; `--ocr-dpi` defaults to `300`). |
-| `--check-ocr` | With no input paths, report the selected backend's availability as JSON; exit 0 if usable, 1 otherwise. |
-| `--ocr-timeout SECONDS` | Set the positive per-page Tesseract recognition timeout (default: 60 seconds). |
-| `--no-heuristics` | Disable heuristic corruption/wordless OCR routing while keeping deterministic font warnings. |
-| `--cache-dir DIR` / `--no-cache` | Override the cache directory or disable caching, even when the environment variable is set. |
-| `--render-pages DIR` | Render-only mode: write source-qualified full-page PNGs into `DIR` (`--dpi` defaults to `150`), print `Wrote <path>` unless `--quiet`, and exit without emitting Markdown. Conflicts with `--json`, `--metadata`, `--analyze`, `--list-images`, `--find`, `--toc`, `--tables-output`, and `--check-ocr`; ignores `-o` and `--output-dir`. |
-
-Supply one or more PDFs or directories. Directory inputs include direct PDF children in sorted order, including `.PDF`; `--recursive` includes nested PDFs. An empty directory selection fails before output is written. In a batch, a failed PDF rolls back the files it created and processing continues for the others. Aggregate JSON retains successful documents even when the batch exits with a failure, so check stderr and the exit status. Multi-PDF metadata, analysis, image inventory, `--find`, and `--toc` return an ordered array of source/result objects. All inspection modes except `--metadata` honor `--pages`.
-
-</details>
-
 Run `pypdftomd --help` (or `python -m pypdftomd --help`) for the full option list.
 
 ### Preflight and selective OCR
 
-Run `--analyze` on unknown batches (optionally bounded with `--pages` on large PDFs) to inspect `verdict` (`text_based`, `needs_ocr`, or `mixed`), `page_count`, range-compressed `assessed_pages`, `pages_needing_ocr`, `confidence`, `reasons`, `dense_vector_pages`, `dense_image_pages`, and `tabular_pages_needing_visual_verification` before paying OCR cost. Use `--metadata` to check `is_encrypted` and `needs_password` alongside font-risk details, or `--toc` and `--find QUERY` to locate specific pages before extracting:
+Run `--analyze` on unknown batches (optionally bounded with `--pages` on large PDFs) to check whether pages are `text_based`, `needs_ocr`, or `mixed` and spot dense-artwork or tabular pages before paying OCR cost; use `--metadata` for encryption/font-risk checks, or `--toc` and `--find QUERY` to locate pages before extracting:
 
 ```sh
 pypdftomd batch_doc.pdf --analyze
 pypdftomd batch_doc.pdf --metadata
 ```
 
-- **Whole-page replacement:** OCR replaces the page's embedded text, so native table and body structure on that page is lost.
-- **Graceful failure handling:** Timeouts, recognition failures, or missing backends retain embedded text with an inline warning (`ocr_timeout` or `ocr_backend_unavailable`). Pages that fail to render emit `ocr_page_render_failed` while remaining pages continue; an error is raised only when no text is recoverable.
-- **Visual inspection:** When possible, OCR fallback page images are saved in `--images-output` (or alongside the report written by `-o` / `--output-dir`).
+OCR replaces embedded text on OCRed pages (losing native table/body structure), saves fallback page images when possible, and fails loud (exit `1`) on pure scans when the requested OCR backend is missing — see [docs/behavior-and-limits.md](https://github.com/MattBetancourt/pypdftomd/blob/main/docs/behavior-and-limits.md) for details.
 
 ### Python API
 
@@ -285,18 +244,7 @@ if not meta["needs_password"]:
 
 Pass either `options=ExtractionOptions(...)` or individual keyword arguments to `extract_text_from_pdf`; when `options` is provided, scalar keyword arguments are ignored.
 
-<details>
-<summary>Supported top-level Python API (<code>__all__</code>, 41 exports + <code>py.typed</code>)</summary>
-
-- **Core extraction & types:** `extract_text_from_pdf` (alias `extract_pdf_text`), `ExtractionOptions`, `PageResult`, `DetectedTable`, `TableProvenance`.
-- **`ExtractionOptions` fields:** `page_breaks=True`, `ocr_fallback=False`, `force_ocr=False`, `no_heuristics=False`, `pages=None`, `workers=None`, `ocr_dpi=300`, `ocr_timeout=60`, `ocr_engine="tesseract"`, `fast=False`, `include_summary=False`, `images_output=None`, `output_file=None`, `cache_dir=...` (pass `cache_dir=None` to disable caching).
-- **Preflight, metadata & location probes:** `classify_pdf`, `get_pdf_metadata`, `find_in_pdf`, `get_pdf_toc`.
-- **Embedded & OCR extraction:** `extract_embedded_pages`, `extract_embedded_text`, `extract_ocr_pages`, `extract_ocr_text`, `extract_rapid_pages`, `probe_ocr_backend`, `OCR_DPI`, `OCR_PROVENANCE`.
-- **Rendering & image export:** `render_page_images`, `extract_page_images`, `list_page_images`, `write_contact_sheets`, `intersection_area`.
-- **Layout, fonts & tables:** `cluster_heading_tiers`, `discover_base_font_size`, `extract_document_font_stats`, `extract_tables_from_pdf`, `extract_tables_with_bboxes`, `table_quality_issues`, `to_markdown_table`, `write_extracted_tables`, `sanitize_cell`.
-- **Diagnostics, warning constants & CLI:** `format_extraction_summary`, `summarize_page_warnings`, `TYPE3_FONT_WARNING`, `OCR_BACKEND_UNAVAILABLE_WARNING`, `OCR_TIMEOUT_WARNING`, `CHART_GRID_TABLE_WARNING`, `main`, `parse_args`, `__version__`.
-
-</details>
+The package ships `py.typed` type annotations; inspect `pypdftomd.__all__` and `ExtractionOptions` via `help(pypdftomd)` for the full public API and default option values.
 
 ### Caching
 
@@ -308,16 +256,15 @@ export PYPDFTOMD_CACHE_DIR=./.cache/pypdftomd
 
 - **Overrides:** `--cache-dir` overrides `PYPDFTOMD_CACHE_DIR`, and `--no-cache` disables caching; set the environment variable before the first process-wide cache use.
 - **Keys and bounds:** Entries use the `pypdftomd-` prefix, are capped at 128 entries, and key on document bytes, selected pages, extraction options, and backend versions.
-- **Bypass and resilience:** Requests that write side-effect files (`images_output`, `output_file`, or CLI `-o PATH`), execute OCR fallback, or hit degraded OCR/extraction failures bypass the cache (`-o -` writes to stdout and remains cacheable). Cache I/O errors and corrupt entries never fail extraction.
+- **Bypass and resilience:** Requests that write side-effect files (`images_output`, `output_file`, or CLI `-o PATH` / `--output-dir DIR`), execute OCR fallback, or hit degraded OCR/extraction failures bypass the cache (`-o -` writes to stdout and remains cacheable). Cache I/O errors and corrupt entries never fail extraction.
 
 ## Limitations
 
-- **Scanned PDFs and OCR structure:** Scanned or image-only pages require `--ocr-fallback` or `--force-ocr`. OCR operates on whole pages and loses native table and body structure on those pages.
-- **Table detection gaps:** Table extraction is strongest on ruled and shaded grids. Borderless tables, tight sub-gutter spacing, filled callouts or parallel prose misread as grids, and contents or index pages remain known gaps; visually verify critical tables with `--render-pages`.
-- **Charts and dense vector drawings:** Charts are not reconstructed into structured data (grids over chart marks emit `chart_grid_table`). Dense vector figures export as rendered PNGs only when `--images-output` is set. For slow, hung, or worker-crashing PDFs, see the [hung/slow PDF troubleshooting guide](https://github.com/MattBetancourt/pypdftomd/blob/main/docs/troubleshooting-hung-pdfs.md).
-- **Non-HTTP(S) links:** Native HTTP(S) link annotations become Markdown links; internal PDF navigation links and other schemes keep readable labels without link targets.
-- **Encrypted PDFs:** Password-protected PDFs must be decrypted before extraction (`--metadata` reports `is_encrypted` and `needs_password`).
-- **Unstyled headings and irregular layouts:** Heading tiers and multi-column reading order rely on font and geometry heuristics; uniform-font or non-standard layouts may need manual review or a neural layout model.
+- **Scanned pages & OCR:** Image-only pages require `--ocr-fallback` or `--force-ocr`, which replaces embedded text on whole pages.
+- **Complex tables, charts & unstyled layouts:** Ruled and shaded grids work best; borderless/multi-span tables, charts, and uniform-font headings may need visual verification (`--render-pages`) or a neural layout model.
+- **Non-HTTP(S) links & encrypted PDFs:** Non-HTTP(S) links keep readable text without targets, and password-protected PDFs must be decrypted before extraction.
+
+For detailed per-feature quirks, sentinel formats, and the complete warning-marker glossary, see [docs/behavior-and-limits.md](https://github.com/MattBetancourt/pypdftomd/blob/main/docs/behavior-and-limits.md). For slow, hung, or worker-crashing PDFs, see the [hung/slow PDF troubleshooting guide](https://github.com/MattBetancourt/pypdftomd/blob/main/docs/troubleshooting-hung-pdfs.md).
 
 ## Contributing and security
 
@@ -328,5 +275,5 @@ Please report suspected security vulnerabilities privately following [SECURITY.m
 ## License
 
 - **Library & CLI (`AGPL-3.0-or-later`):** See [LICENSE](https://github.com/MattBetancourt/pypdftomd/blob/main/LICENSE). `PyMuPDF` is used under its GNU AGPL-3.0 license rather than an Artifex commercial license, so `pypdftomd` retains `AGPL-3.0-or-later` copyleft obligations for distribution and network-service use (Section 13).
-- **Third-party notices:** [THIRD_PARTY_NOTICES.md](https://github.com/MattBetancourt/pypdftomd/blob/main/THIRD_PARTY_NOTICES.md) documents adapted upstream mechanisms (`liteparse`, `pdf-inspector`, `Docling`, and the `Adobe Glyph List`) and runtime dependency licenses. Both license files are installed in the wheel's `licenses` metadata directory.
+- **Third-party notices:** [THIRD_PARTY_NOTICES.md](https://github.com/MattBetancourt/pypdftomd/blob/main/THIRD_PARTY_NOTICES.md) documents adapted upstream mechanisms (`liteparse`, `pdf-inspector`, `Docling`, and the `Adobe Glyph List`) and the AGPL-3.0-or-later PyMuPDF license note. Both license files are installed in the wheel's `licenses` metadata directory.
 - **Coding agent skill (`MIT`):** The skill files in [skills/pypdftomd/](https://github.com/MattBetancourt/pypdftomd/blob/main/skills/pypdftomd/SKILL.md) are separately licensed under the [MIT License](https://github.com/MattBetancourt/pypdftomd/blob/main/skills/pypdftomd/LICENSE).

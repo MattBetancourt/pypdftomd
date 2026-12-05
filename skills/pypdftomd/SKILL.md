@@ -11,10 +11,7 @@ compatibility: Python 3.12+ with pypdftomd installed or runnable via `pypdftomd`
 
 Probe once with `pypdftomd --version` (or `python -m pypdftomd --version`); normal
 runs make no network call. If missing, default to `uvx pypdftomd ...` (or
-install with `uv tool install pypdftomd` / `pip install pypdftomd`). For OCR via
-`uvx`, quote extras for shell safety:
-`uvx --from "pypdftomd[ocr-tesseract]" pypdftomd ...` or
-`uvx --from "pypdftomd[ocr-rapid]" pypdftomd ...`.
+install with `uv tool install pypdftomd` / `pip install pypdftomd`). Tesseract OCR needs only the system `tesseract` binary (no extra Python packages). For RapidOCR via `uvx`, quote the extra: `uvx --from "pypdftomd[ocr-rapid]" pypdftomd ...`.
 
 Upgrade only if a flag is unrecognized or the user asks (`uv tool upgrade
 pypdftomd`, `pip install -U pypdftomd`, or `uvx --refresh pypdftomd`). Skip
@@ -34,26 +31,19 @@ caching, contact sheets, OCR tuning, metadata).
   text layer as JSON (`matched_pages`, snippets, `searchable_pages`,
   `non_searchable_pages` so you know whether a miss is conclusive or needs OCR).
   Both honor `--pages` and exit without writing files.
-- Public filings: SEC EDGAR filings are often HTML-only; for an official PDF
-  (10-K, S-1, prospectus), check the issuer's investor-relations site or
-  underwriter deal-docs portal.
 - Tables & images: `--tables-output "tables"` exports CSVs and
   `--images-output "images"` exports embedded/vector images (probe first with
   `--list-images`, which returns `[]` if none).
 - Scans & preflight: `pypdftomd "report.pdf" --analyze` (scope with `--pages` on
-  very large PDFs, e.g. >20 MB) reports `page_count`, range-compressed
-  `assessed_pages` (e.g. `"1-93"`), `verdict`, `confidence`, `reasons`,
-  `pages_needing_ocr`, `dense_vector_pages`, `dense_image_pages`, and
-  `tabular_pages_needing_visual_verification`. `verdict: text_based` with
-  `pages_needing_ocr: []` needs no OCR (though dense-artwork pages can be slow
-  and listed tabular pages warrant visual spot-checking). `mixed` means only the
-  listed pages triggered OCR signals — check `reasons` and skip OCR if they are
-  just sparse cover or divider pages.
+  >20 MB PDFs) routes OCR: `verdict: text_based` with `pages_needing_ocr: []`
+  needs no OCR; `mixed` means only listed pages triggered OCR signals (check
+  `reasons` and skip OCR if they are just decorative cover or divider pages).
 - OCR: honor the user's backend or one already installed; otherwise default to
-  Tesseract (`pip install "pypdftomd[ocr-tesseract]"` plus system `tesseract`, or
-  RapidOCR via `"pypdftomd[ocr-rapid]"`). Probe with
+  Tesseract (system `tesseract` binary on `PATH` or `TESSERACT_CMD`, or
+  RapidOCR via `pip install "pypdftomd[ocr-rapid]"`). Probe with
   `pypdftomd --check-ocr --ocr-engine tesseract` (or `rapid`), then retry with
-  `--ocr-fallback --ocr-engine <backend>`.
+  `--ocr-fallback --ocr-engine <backend>`. On a pure scan with a missing OCR
+  backend, extraction exits `1` rather than writing warning-only Markdown.
 - Batch conversion: pass explicit PDFs or a directory (`pypdftomd "incoming"
   --output-dir "markdown"`). Scans are shallow; add `--recursive` only when
   nested folders are requested. Multiple PDFs reject `-o`; use `--output-dir`

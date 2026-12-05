@@ -7,7 +7,11 @@ from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from pypdftomd.concurrency import MAX_PAGES_PER_CHUNK
 from pypdftomd.core import extract_with_tables
-from pypdftomd.embedded import document_font_stats, process_embedded_chunk
+from pypdftomd.embedded import (
+    document_font_stats,
+    document_furniture_keys,
+    process_embedded_chunk,
+)
 from pypdftomd.metadata import (
     get_pdf_metadata,
     require_unlocked_pdf,
@@ -52,7 +56,8 @@ def extract_tables_with_bboxes(
     empty-table filter. Empty cells are ``""``. A page whose analysis or
     rendering fails contributes no tables, as it contributes none inline.
     Pages are analyzed in bounded chunks of at most ``MAX_PAGES_PER_CHUNK``;
-    the document font statistics are read once over all selected pages.
+    the document font statistics are read once over all selected pages and the
+    running-furniture map once over all pages.
 
     Raises:
         RuntimeError: If the PDF is password-protected.
@@ -71,6 +76,7 @@ def extract_tables_with_bboxes(
         return []
 
     base_size, heading_tiers = document_font_stats(pdf_path, page_numbers)
+    furniture = document_furniture_keys(pdf_path)
     detected: list[DetectedTable] = []
     for start in range(0, len(page_numbers), MAX_PAGES_PER_CHUNK):
         rendered: list[tuple[int, TableGrid]] = []
@@ -80,6 +86,7 @@ def extract_tables_with_bboxes(
             base_size=base_size,
             heading_tiers=heading_tiers,
             tables=rendered,
+            furniture=furniture,
         )
         detected.extend(_detected_tables(rendered))
     return detected

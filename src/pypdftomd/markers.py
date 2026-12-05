@@ -55,6 +55,12 @@ CHART_GRID_TABLE_WARNING = (
     "cell associations unreliable -->"
 )
 
+UNALIGNED_TABLE_WARNING = (
+    "<!-- extraction-warning: unaligned numeric table or split label/value columns "
+    "detected; row associations may be de-synced — visually verify against the "
+    "rendered page image -->"
+)
+
 LOW_CONFIDENCE_MARKER_PREFIX = "<!-- extraction-confidence: low"
 
 LOW_CONFIDENCE_MARKER_WITH_IMAGE_TEMPLATE = (
@@ -196,6 +202,12 @@ _WARNING_TYPE_MARKERS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "chart_grid_table",
         re.compile(
             r"<!-- extraction-warning: table reconstructed from chart-grid region\b"
+        ),
+    ),
+    (
+        "unaligned_table",
+        re.compile(
+            r"<!-- extraction-warning: unaligned numeric table or split label/value columns detected\b"
         ),
     ),
     (
@@ -378,6 +390,7 @@ __all__ = [
     "OCR_PAGE_RENDER_FAILED_WARNING",
     "TYPE3_FONT_WARNING",
     "TABLE_DETECTION_FAILED_WARNING",
+    "UNALIGNED_TABLE_WARNING",
     "UNMAPPED_GLYPH_WARNING",
     "_WARNING_TYPE_MARKERS",
     "_extraction_summary_body",

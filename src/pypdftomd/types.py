@@ -20,6 +20,7 @@ WarningKind = Literal[
     "low_confidence",
     "empty_ocr",
     "chart_grid_table",
+    "unaligned_table",
     "embedded_extraction_failed",
     "table_detection_failed",
 ]

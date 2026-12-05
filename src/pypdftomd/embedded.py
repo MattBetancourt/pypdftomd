@@ -25,6 +25,11 @@ from pypdftomd.metadata import (
 from pypdftomd.page_analysis import analyze_page
 from pypdftomd.page_assembly import PageImageContext, render_page
 from pypdftomd.page_model import DocumentFontStats
+from pypdftomd.running_furniture import (
+    FurnitureAccumulator,
+    FurnitureKeys,
+    scan_document_furniture,
+)
 from pypdftomd.stderr_warnings import emit_warning
 from pypdftomd.types import PageResult, ProgressCallback
 
@@ -55,6 +60,7 @@ def process_embedded_chunk(
     caption_paragraph_threshold: float | None = None,
     heading_base_size: float | None = None,
     sidebar_headings: frozenset[SidebarHeading] = frozenset(),
+    furniture: FurnitureKeys | None = None,
 ) -> list[tuple[int, str]]:
     """Worker function to extract embedded text and images from a chunk of pages.
 
@@ -64,7 +70,10 @@ def process_embedded_chunk(
     stats object is used because the staged renderer skips heading
     classification, so the tiers are never read. ``heading_sequences`` are
     the pre-pass's numbered heading sequences and ``sidebar_headings`` its
-    displaced-sidebar labels.
+    displaced-sidebar labels. ``furniture`` is the extraction's running-header
+    repetition map over all pages, built once by the caller and shared by
+    every chunk; when omitted, this chunk reads it once from its own open
+    document.
 
     A page whose structured-text read or render raises propagates only a
     per-page ``embedded_extraction_failed`` marker; surviving pages are still
@@ -97,6 +106,8 @@ def process_embedded_chunk(
     pages: list[PageResult] = []
     doc = fitz.open(str(pdf_path))
     with doc:
+        if furniture is None:
+            furniture = scan_document_furniture(doc)
         selected_pages = page_numbers or list(range(1, len(doc) + 1))
         for page_number in selected_pages:
             page = None
@@ -110,6 +121,7 @@ def process_embedded_chunk(
                     doc,
                     collect_vector_figures=images_output is not None,
                     collect_images=images_output is not None,
+                    furniture=furniture,
                 )
                 image_context = (
                     PageImageContext(
@@ -214,37 +226,76 @@ def document_font_stats(
         return 10.0, []
 
 
-def _document_statistics(
-    pdf_path: Path,
-    page_numbers: list[int],
-    *,
-    on_progress: ProgressCallback | None = None,
-) -> DocumentFontStats:
-    """Return the selected pages' font statistics and heading sequences.
+def document_furniture_keys(pdf_path: Path) -> FurnitureKeys:
+    """Return the all-pages running-furniture map from one read of the file.
 
-    The pre-pass reads larger-axis sizes (one ``get_texttrace`` per page) for
-    the displaced-sidebar rule, only for a document whose trace-free stream
-    could yield a sidebar label (``may_have_sidebar_headings``). A failed pre-pass degrades to the default body
-    font size with no tiers and no sequences.
+    A failed read degrades to an empty map: every line is kept.
     """
     try:
         import pymupdf as fitz
 
         with fitz.open(str(pdf_path)) as d:
-            return extract_document_statistics(
+            return scan_document_furniture(d)
+    except Exception as exc:
+        emit_warning(
+            logger,
+            f"Running-furniture scan failed for {pdf_path}; keeping all lines: {exc}",
+        )
+        return FurnitureKeys({}, {})
+
+
+def _document_statistics(
+    pdf_path: Path,
+    page_numbers: list[int],
+    *,
+    on_progress: ProgressCallback | None = None,
+) -> tuple[DocumentFontStats, FurnitureKeys | None]:
+    """Return the selected pages' font statistics and, when free, furniture keys.
+
+    The pre-pass reads larger-axis sizes (one ``get_texttrace`` per page) for
+    the displaced-sidebar rule, only for a document whose trace-free stream
+    could yield a sidebar label (``may_have_sidebar_headings``). A failed pre-pass degrades to the default body
+    font size with no tiers and no sequences.
+
+    When the selection covers every page, the same read also yields the
+    running-furniture map. A selection of fewer pages cannot (the map scores
+    against all pages), so the map is ``None`` and the caller reads it once.
+    """
+    try:
+        import pymupdf as fitz
+
+        with fitz.open(str(pdf_path)) as d:
+            accumulator = (
+                FurnitureAccumulator()
+                if sorted(set(page_numbers)) == list(range(1, len(d) + 1))
+                else None
+            )
+            stats = extract_document_statistics(
                 d,
                 page_numbers,
                 axis_sizes=True,
                 gate_axis_sizes=True,
                 on_progress=on_progress,
+                furniture=accumulator,
             )
+            keys: FurnitureKeys | None = None
+            if accumulator is not None and not accumulator.failed:
+                try:
+                    keys = accumulator.finish(page_numbers)
+                except Exception as exc:
+                    emit_warning(
+                        logger,
+                        f"Running-furniture map failed for {pdf_path}; "
+                        f"re-reading it: {exc}",
+                    )
+            return stats, keys
     except Exception as exc:
         emit_warning(
             logger,
             f"Document font statistics calculation failed for {pdf_path}; "
             f"degrading to default body font size: {exc}",
         )
-        return DocumentFontStats(10.0, ())
+        return DocumentFontStats(10.0, ()), None
 
 
 def extract_embedded_pages(
@@ -307,14 +358,20 @@ def read_embedded_pages(
     heading_base_size: float | None = None
     sidebar_headings: frozenset[SidebarHeading] = frozenset()
     # Precompute document-wide font statistics once before dispatching chunks.
+    furniture: FurnitureKeys | None = None
     if not fast:
-        stats = _document_statistics(pdf_path, page_numbers, on_progress=on_progress)
+        stats, furniture = _document_statistics(
+            pdf_path, page_numbers, on_progress=on_progress
+        )
         base_size = stats.base_size
         heading_tiers = [list(tier) for tier in stats.heading_tiers]
         heading_sequences = stats.heading_sequences
         caption_paragraph_threshold = stats.caption_paragraph_threshold
         heading_base_size = stats.heading_base_size
         sidebar_headings = stats.sidebar_headings
+
+    if furniture is None:
+        furniture = document_furniture_keys(pdf_path)
 
     extract_progress = (
         (lambda done, total: on_progress("extract", done, total))
@@ -337,6 +394,7 @@ def read_embedded_pages(
         caption_paragraph_threshold=caption_paragraph_threshold,
         heading_base_size=heading_base_size,
         sidebar_headings=sidebar_headings,
+        furniture=furniture,
         fast=fast,
     )
 
@@ -368,6 +426,7 @@ def extract_embedded_text(
 __all__ = [
     "collected_tables",
     "document_font_stats",
+    "document_furniture_keys",
     "process_embedded_chunk",
     "_process_embedded_chunk_with_tables",
     "extract_embedded_pages",

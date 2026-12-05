@@ -26,6 +26,7 @@ from pypdftomd.page_model import (
 from pypdftomd.reading_order import order_occurrences, terminal_results
 from pypdftomd.region_interpretation import interpret_region
 from pypdftomd.regions import type_regions
+from pypdftomd.running_furniture import suppress_running_furniture
 from pypdftomd.stderr_warnings import emit_warning
 from pypdftomd.text_flow import build_flow
 from pypdftomd.text_lines import build_text
@@ -37,6 +38,7 @@ if TYPE_CHECKING:
 
     from pypdftomd.geometry import BBox
     from pypdftomd.page_model import PageGeometry, PageText, Word
+    from pypdftomd.running_furniture import FurnitureKeys
 
 logger = logging.getLogger(__name__)
 
@@ -226,8 +228,14 @@ def analyze_page(
     *,
     collect_vector_figures: bool = False,
     collect_images: bool = False,
+    furniture: FurnitureKeys | None = None,
 ) -> PageAnalysis:
     """Analyze one page without formatting or writes.
+
+    ``furniture`` is the extraction's running-furniture repetition map, built
+    once over all pages (:func:`scan_document_furniture`) and shared by every
+    page; ``None`` keeps every line, so a caller that wants suppression
+    supplies the map.
 
     Intake and ownership errors propagate to the caller. Unexpected typing or
     interpretation failures discard every page table and retain source words.
@@ -239,6 +247,7 @@ def analyze_page(
         collect_images=collect_images,
     )
     text = build_text(geometry)
+    text = suppress_running_furniture(text, geometry.page_number, page, furniture)
     try:
         typed = type_regions(text, geometry)
     except Exception as exc:

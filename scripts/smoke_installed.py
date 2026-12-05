@@ -67,8 +67,12 @@ def _check_distribution_metadata() -> None:
             core_deps.add(dep)
         for extra in selected & optional_deps.keys():
             optional_deps[extra].add(dep)
-    for extra in promised_extras:
-        assert optional_deps[extra], f"{extra} advertises no optional dependencies"
+    # `ocr-tesseract` is an empty compatibility extra (direct `tesseract` binary
+    # invocation needs no Python wrapper); `ocr-rapid` declares its optional stack.
+    assert not optional_deps["ocr-tesseract"], (
+        f"ocr-tesseract should be an empty compatibility extra: {optional_deps['ocr-tesseract']}"
+    )
+    assert optional_deps["ocr-rapid"], "ocr-rapid advertises no optional dependencies"
 
     ocr_deps = {
         "pytesseract",
@@ -85,6 +89,7 @@ def _check_distribution_metadata() -> None:
     }
     assert not (core_deps & ocr_deps), f"OCR deps in core metadata: {core_deps & ocr_deps}"
     assert "pdfminer-six" not in core_deps, "pdfminer.six should not be a runtime dependency"
+    assert "pypdf" not in core_deps, "pypdf should not be a runtime dependency"
     installed = {
         _canonical(d.metadata["Name"]) for d in importlib.metadata.distributions()
     }
@@ -186,20 +191,38 @@ def main() -> None:
         assert output_file.read_text(encoding="utf-8").strip() == single.strip()
 
         # Verify base-only --check-ocr reporting and public package install hint.
-        preflight = subprocess.run(
-            [cli, "--check-ocr"],
+        rapid_preflight = subprocess.run(
+            [cli, "--check-ocr", "--ocr-engine", "rapid"],
             cwd=work,
             env=env,
             check=False,
             capture_output=True,
             encoding="utf-8",
         )
-        assert preflight.returncode == 1, preflight.stderr
-        report = json.loads(preflight.stdout)
-        assert report["selected_engine"] == "tesseract" and not report["available"]
-        msg = report["backends"]["tesseract"]["message"]
-        assert "pypdftomd[ocr-tesseract]" in msg
-        assert "PDFtoMD.git" not in msg
+        assert rapid_preflight.returncode == 1, rapid_preflight.stderr
+        rapid_report = json.loads(rapid_preflight.stdout)
+        assert rapid_report["selected_engine"] == "rapid" and not rapid_report["available"]
+        rapid_msg = rapid_report["backends"]["rapid"]["message"]
+        assert "pypdftomd[ocr-rapid]" in rapid_msg
+        assert "PDFtoMD.git" not in rapid_msg
+
+        tess_preflight = subprocess.run(
+            [cli, "--check-ocr", "--ocr-engine", "tesseract"],
+            cwd=work,
+            env=env,
+            check=False,
+            capture_output=True,
+            encoding="utf-8",
+        )
+        tess_report = json.loads(tess_preflight.stdout)
+        assert tess_report["selected_engine"] == "tesseract"
+        if tess_report["available"]:
+            assert tess_preflight.returncode == 0, tess_preflight.stderr
+        else:
+            assert tess_preflight.returncode == 1, tess_preflight.stderr
+            tess_msg = tess_report["backends"]["tesseract"]["message"]
+            assert "TESSERACT_CMD" in tess_msg
+            assert "pytesseract" not in tess_msg
 
         print(
             json.dumps(
