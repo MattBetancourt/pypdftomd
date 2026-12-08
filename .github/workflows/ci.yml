@@ -1,13 +1,18 @@
 name: CI
 on: [push, pull_request]
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
   installed-wheel:
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -21,6 +26,7 @@ jobs:
         run: |
           uv build --sdist --out-dir dist .
           uv build --wheel --out-dir wheelhouse dist/pypdftomd-*.tar.gz
+          uvx twine==7.0.0 check --strict dist/* wheelhouse/*
       - name: Install wheel with only base dependencies
         shell: bash
         run: |
@@ -30,13 +36,15 @@ jobs:
           cp scripts/smoke_installed.py "$RUNNER_TEMP/pypdftomd-smoke-check.py"
           cd "$RUNNER_TEMP"
           uv run --no-project --python "$runtime" python pypdftomd-smoke-check.py
-      - name: Test release-note generation script
+      - name: Run unit and public contract tests
         shell: bash
         run: |
-          uv run --no-project --python 3.12 python -m unittest discover -s tests -p "test_*.py" -v
+          if [ "$RUNNER_OS" = Windows ]; then runtime="$RUNNER_TEMP/pypdftomd-smoke/Scripts/python.exe"; else runtime="$RUNNER_TEMP/pypdftomd-smoke/bin/python"; fi
+          uv run --no-project --python "$runtime" python -m unittest discover -s tests -p "test_*.py" -v
 
   installed-wheel-py313:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -50,6 +58,7 @@ jobs:
         run: |
           uv build --sdist --out-dir dist .
           uv build --wheel --out-dir wheelhouse dist/pypdftomd-*.tar.gz
+          uvx twine==7.0.0 check --strict dist/* wheelhouse/*
       - name: Install wheel with only base dependencies
         shell: bash
         run: |
@@ -58,13 +67,14 @@ jobs:
           cp scripts/smoke_installed.py "$RUNNER_TEMP/pypdftomd-smoke-check.py"
           cd "$RUNNER_TEMP"
           uv run --no-project --python "$RUNNER_TEMP/pypdftomd-smoke/bin/python" python pypdftomd-smoke-check.py
-      - name: Test release-note generation script
+      - name: Run unit and public contract tests
         shell: bash
         run: |
-          uv run --no-project --python 3.13 python -m unittest discover -s tests -p "test_*.py" -v
+          uv run --no-project --python "$RUNNER_TEMP/pypdftomd-smoke/bin/python" python -m unittest discover -s tests -p "test_*.py" -v
 
   skill-validation:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
