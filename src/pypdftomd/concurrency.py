@@ -10,9 +10,9 @@ from contextlib import ExitStack
 from functools import partial
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from pypdftomd.artefacts import (
-    current_artefact_journal,
-    use_artefact_journal,
+from pypdftomd.artifacts import (
+    current_artifact_journal,
+    use_artifact_journal,
     use_worker_output_staging,
     worker_output_staging,
 )
@@ -208,26 +208,26 @@ def resolve_worker_count(requested_workers: int | None, num_items: int) -> int:
     return auto
 
 
-def _dispatch_worker(
-    worker_fn: Callable[..., list[tuple[int, str]]],
+def _dispatch_worker[PageT: PageResult | tuple[int, str]](
+    worker_fn: Callable[..., list[PageT]],
     pdf_path: Path,
     chunk: list[int],
     kwargs: dict[str, Any],
     journal: Path | None,
     cli_diagnostics: bool,
     stage: tuple[Path, Path] | None,
-) -> list[tuple[int, str]]:
+) -> list[PageT]:
     """Top-level helper executed inside child worker processes."""
     with (
-        use_artefact_journal(journal),
+        use_artifact_journal(journal),
         use_worker_output_staging(stage),
         cli_diagnostics_to_stderr(cli_diagnostics),
     ):
         return worker_fn(pdf_path, chunk, **kwargs)
 
 
-def parallel_process_pages(
-    worker_fn: Callable[..., list[tuple[int, str]]],
+def parallel_process_pages[PageT: PageResult | tuple[int, str]](
+    worker_fn: Callable[..., list[PageT]],
     pdf_path: Path,
     page_numbers: list[int],
     *,
@@ -237,7 +237,7 @@ def parallel_process_pages(
         "embedded_extraction_failed", "ocr_page_render_failed"
     ] = "embedded_extraction_failed",
     **kwargs: Any,
-) -> list[tuple[int, str]]:
+) -> list[PageT]:
     """Process PDF pages in parallel across multiple worker processes.
 
     Cleanly degrades to sequential in-process execution when workers=1 or
@@ -289,10 +289,10 @@ def parallel_process_pages(
 
     chunks = _bounded_chunks()
 
-    def _run_sequential() -> list[tuple[int, str]]:
+    def _run_sequential() -> list[PageT]:
         # Sequential: stream bounded slices so a 1-worker run never holds
         # a whole document (page_records, raw_blocks, line dicts) at once.
-        seq_results: list[tuple[int, str]] = []
+        seq_results: list[PageT] = []
         done = 0
         for chunk in chunks:
             seq_results.extend(worker_fn(pdf_path, chunk, **kwargs))
@@ -341,15 +341,15 @@ def parallel_process_pages(
             worker_fn,
             pdf_path,
             kwargs=kwargs,
-            journal=current_artefact_journal(),
+            journal=current_artifact_journal(),
             cli_diagnostics=CLI_DIAGNOSTICS.get(),
             stage=stage,
         )
-        results: list[tuple[int, str]] = []
+        results: list[PageT] = []
         confirmed: set[int] = set()
         done = 0
 
-        def accept(chunk: list[int], pages: list[tuple[int, str]]) -> None:
+        def accept(chunk: list[int], pages: list[PageT]) -> None:
             nonlocal done
             results.extend(pages)
             confirmed.update(chunk)
@@ -357,7 +357,7 @@ def parallel_process_pages(
             if on_progress is not None:
                 on_progress(done, total_pages)
 
-        def failed_page(number: int) -> list[tuple[int, str]]:
+        def failed_page(number: int) -> list[PageT]:
             template = (
                 OCR_PAGE_RENDER_FAILED_WARNING
                 if worker_failure_kind == "ocr_page_render_failed"
@@ -365,7 +365,7 @@ def parallel_process_pages(
             )
             # PageResult implements the legacy tuple protocol used by workers.
             return cast(
-                "list[tuple[int, str]]",
+                "list[PageT]",
                 [
                     PageResult(
                         page_number=number,

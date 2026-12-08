@@ -99,7 +99,7 @@ _LOOKALIKE_RE = re.compile(
 )
 
 
-def neutralise_marker_lookalikes(text: str) -> str:
+def neutralize_marker_lookalikes(text: str) -> str:
     """Escape page-text lines that would read as generated page markup.
 
     A line that is a thematic break (``---``, ``***``, ``___``, spaced or not)
@@ -118,6 +118,9 @@ def neutralise_marker_lookalikes(text: str) -> str:
     return _LOOKALIKE_RE.sub(
         lambda match: match.group("indent") + "\\" + match.group("first"), text
     )
+
+
+neutralise_marker_lookalikes = neutralize_marker_lookalikes
 
 
 def has_marker_line(text: str, prefix: str) -> bool:
@@ -304,7 +307,7 @@ def format_extraction_summary(
     extractor places it as line 1 of the Markdown only when ``include_summary``
     is set). The empty case is
     ``<!-- extraction-summary: pages_with_warnings=[] warning_counts={} -->``
-    so opted-in agents branch on presence, not absence.
+    so opted-in callers branch on presence, not absence.
 
     Args:
         pages_with_warnings: Sorted 1-indexed pages carrying warnings.
@@ -392,14 +395,13 @@ __all__ = [
     "TABLE_DETECTION_FAILED_WARNING",
     "UNALIGNED_TABLE_WARNING",
     "UNMAPPED_GLYPH_WARNING",
-    "_WARNING_TYPE_MARKERS",
-    "_extraction_summary_body",
     "strip_extraction_summary",
     "format_extraction_summary",
     "failed_page_numbers",
     "has_marker_line",
     "has_type3_font_warning",
     "has_unmapped_glyph_warning",
+    "neutralize_marker_lookalikes",
     "neutralise_marker_lookalikes",
     "parse_extraction_summary",
     "summarize_page_warnings",

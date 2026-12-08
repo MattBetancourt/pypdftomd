@@ -5,7 +5,6 @@
 # markdown_layout/tables.rs
 # Changes: Rust-to-Python translation; adaptation to pypdftomd's local
 # PyMuPDF geometry, region and text models, with local guards.
-# This public port also renames the Python package to pypdftomd.
 # See THIRD_PARTY_NOTICES.md for provenance and the complete license.
 
 """Row continuation: the text-continuation predicates and the continuation merge."""

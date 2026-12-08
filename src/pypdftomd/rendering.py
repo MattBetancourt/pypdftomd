@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
-from pypdftomd.artefacts import (
-    discard_new_artefacts_on_error,
+from pypdftomd.artifacts import (
+    discard_new_artifacts_on_error,
     make_output_directory,
     publish_output,
 )
@@ -216,7 +216,13 @@ def persist_page_image(
             with publish_output(img_path) as temporary:
                 temporary.write_bytes(raw_image_bytes)
             img_saved = True
-        except Exception:
+        except Exception as exc:
+            logger.debug(
+                "Raw image write failed for page %d block %d: %s",
+                page_number,
+                block_no,
+                exc,
+            )
             img_saved = False
 
     if not img_saved:
@@ -235,7 +241,13 @@ def persist_page_image(
                     with publish_output(img_path) as temporary:
                         temporary.write_bytes(base_img["image"])
                     img_saved = True
-            except Exception:
+            except Exception as exc:
+                logger.debug(
+                    "Extracted image write failed for page %d block %d: %s",
+                    page_number,
+                    block_no,
+                    exc,
+                )
                 img_saved = False
 
     if not img_saved:
@@ -249,8 +261,11 @@ def persist_page_image(
             with publish_output(img_path) as temporary:
                 pix.save(str(temporary))
             img_saved = True
-        except Exception:
-            pass
+        except Exception as exc:
+            emit_warning(
+                logger,
+                f"Warning: failed to persist image p{page_number}_b{block_no}: {exc}",
+            )
 
     if img_saved:
         rel_path = format_image_path(img_path, output_file)
@@ -402,7 +417,7 @@ def list_page_images(pdf_path: Path, pages: str | None = None) -> list[dict[str,
 
     Read-only preview for the "look before you jump" step: reports every
     raster image block on the selected pages with its block number,
-    bounding box, and size so an agent can decide which pages merit a
+    bounding box, and size so a caller can decide which pages merit a
     full ``--images-output`` extraction. ``kept`` mirrors the 30-unit
     size filter in :func:`persist_page_image` — ``kept: false`` blocks
     are decorative icons discarded at extraction, so do not go looking
@@ -691,7 +706,7 @@ def render_page_images(
     metadata = get_pdf_metadata(pdf_path, assess=False)
     require_unlocked_pdf(pdf_path, metadata)
     page_numbers = selected_page_numbers(metadata["page_count"], pages)
-    with discard_new_artefacts_on_error(images_output=output_dir):
+    with discard_new_artifacts_on_error(images_output=output_dir):
         make_output_directory(output_dir)
         rendered_paths: list[Path] = []
 

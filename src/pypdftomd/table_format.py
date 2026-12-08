@@ -8,7 +8,7 @@ import logging
 import re
 from typing import TYPE_CHECKING, Any
 
-from pypdftomd.artefacts import make_output_directory, publish_output
+from pypdftomd.artifacts import make_output_directory, publish_output
 from pypdftomd.links import normalize_cell, render_inline
 from pypdftomd.stderr_warnings import emit_warning
 
@@ -254,11 +254,7 @@ def write_extracted_tables(
 
 
 __all__ = [
-    "_DUPLICATE_COLUMN_RATIO_MAX",
-    "_MAX_FILENAME_BYTES",
-    "_duplicate_grid_signature",
     "is_table_empty",
-    "_table_filename",
     "sanitize_cell",
     "source_id",
     "source_qualified_name",

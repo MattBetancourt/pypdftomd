@@ -56,7 +56,7 @@ def format_pages(
     """Format extracted page content into a contiguous Markdown string.
 
     Page markers are 1-indexed HTML comments (``<!-- Page 1 -->`` is the
-    first page), so an agent can map ``<!-- Page N -->`` markers and
+    first page), so a caller can map ``<!-- Page N -->`` markers and
     ``*_page_NNN_*`` fallback filenames back to the 1-indexed ``--pages``
     selector. Comments are invisible in rendered Markdown and are not parsed
     as Markdown headings, so they add no spurious heading nodes to the

@@ -28,9 +28,8 @@ User-facing changes and release history for pypdftomd.
   4-page extraction chunks.
 - **Agent skill & docs alignment:** update `skills/pypdftomd/SKILL.md`,
   `README.md`, and `docs/troubleshooting-hung-pdfs.md` for `--find`, `--toc`,
-  `confidence`, `reasons`, `tabular_pages_needing_visual_verification`,
-  range-compressed `assessed_pages`, and issuer-IR / underwriter deal-docs PDF
-  discovery.
+  `confidence`, `reasons`, `tabular_pages_needing_visual_verification`, and
+  range-compressed `assessed_pages`.
 
 ## 0.4.5 - 2026-12-03
 

@@ -7,7 +7,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from pypdftomd.artefacts import discard_new_artefacts_on_error
+from pypdftomd.artifacts import discard_new_artifacts_on_error
 from pypdftomd.concurrency import parallel_process_pages
 from pypdftomd.markers import (
     EMPTY_OCR_MARKER,
@@ -18,7 +18,7 @@ from pypdftomd.markers import (
     OCR_TIMEOUT_WARNING,
     TYPE3_FONT_WARNING,
     UNMAPPED_GLYPH_WARNING,
-    neutralise_marker_lookalikes,
+    neutralize_marker_lookalikes,
 )
 from pypdftomd.metadata import (
     format_pages,
@@ -202,7 +202,7 @@ def _assemble_ocr_page_result(
             page_parts.append(
                 template.format(conf_val=conf_val, fallback_filename=fallback_filename)
             )
-        page_parts.append(neutralise_marker_lookalikes(ocr_text))
+        page_parts.append(neutralize_marker_lookalikes(ocr_text))
 
     image_references = (
         extract_page_images(
@@ -314,7 +314,7 @@ def read_ocr_pages(
         RuntimeError: If the PDF is locked or the OCR backend cannot run.
         ValueError: If the engine, DPI, or ``ocr_timeout`` is invalid.
     """
-    with discard_new_artefacts_on_error(
+    with discard_new_artifacts_on_error(
         images_output=images_output, output_file=output_file
     ):
         return cast(
@@ -493,7 +493,7 @@ def extract_rapid_pages(
             if the RapidOCR engine fails to initialize.
         ValueError: If ``ocr_dpi`` is not a positive ``int``.
     """
-    with discard_new_artefacts_on_error(
+    with discard_new_artifacts_on_error(
         images_output=images_output, output_file=output_file
     ):
         results = _extract_rapid_pages(
@@ -638,7 +638,7 @@ def extract_ocr_text(
             password-protected.
         ValueError: If ``ocr_dpi`` or ``ocr_timeout`` is not a positive ``int``.
     """
-    with discard_new_artefacts_on_error(
+    with discard_new_artifacts_on_error(
         images_output=images_output, output_file=output_file
     ):
         return _extract_ocr_text(
@@ -712,8 +712,6 @@ __all__ = [
     "OCR_BACKEND_UNAVAILABLE_WARNING",
     "EMPTY_OCR_MARKER",
     "tesseract_recognition",
-    "_execute_osd_rotation",
-    "_assemble_ocr_page_result",
     "emit_backend_stderr",
     "append_backend_warning",
     "extract_ocr_pages",

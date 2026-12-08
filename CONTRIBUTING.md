@@ -22,6 +22,6 @@ be validated against the private test suite and benchmark corpus before porting.
 To propose an in-scope change, open a pull request describing the problem, the
 change, and how you checked it. `pypdftomd` requires Python 3.12 or newer; see
 the [README](README.md) for installation and usage. Contributions are subject
-to the project's [license](LICENSE). The agent skill files under
-[skills/pypdftomd/](skills/pypdftomd/SKILL.md) are separately licensed under
+to the project's [license](LICENSE). The agent skill
+([skills/pypdftomd/SKILL.md](skills/pypdftomd/SKILL.md)) is separately licensed under
 the [MIT License](skills/pypdftomd/LICENSE).

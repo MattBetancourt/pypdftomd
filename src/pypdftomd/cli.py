@@ -10,10 +10,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from pypdftomd._version import __version__
-from pypdftomd.artefacts import (
-    discard_new_artefacts_on_error,
+from pypdftomd.artifacts import (
+    discard_new_artifacts_on_error,
     publish_output,
-    use_artefact_journal,
+    use_artifact_journal,
 )
 from pypdftomd.core import extract_with_tables
 from pypdftomd.markers import (
@@ -406,7 +406,7 @@ def _run_check_ocr(args: argparse.Namespace) -> int:
         _print_stderr(
             f"Error: --check-ocr cannot be combined with: {', '.join(conflicts)}",
         )
-        return 1
+        return 2
     try:
         report, available = _check_ocr_report(args.ocr_engine)
     except Exception as exc:
@@ -433,7 +433,7 @@ def main(argv: list[str] | None = None) -> int:
     with (
         cli_diagnostics_to_stderr(),
         utf8_lf_stream("stdout"),
-        use_artefact_journal(None),
+        use_artifact_journal(None),
     ):
         return _run(argv if argv is not None else sys.argv[1:])
 
@@ -466,7 +466,7 @@ def _run(argv: list[str]) -> int:
             require_positive_int(args.workers, "--workers")
     except ValueError as exc:
         _print_stderr(f"Error: {exc}")
-        return 1
+        return 2
 
     active_mode_families: list[str] = []
     if args.metadata and args.analyze:
@@ -492,7 +492,7 @@ def _run(argv: list[str]) -> int:
         _print_stderr(
             f"Error: conflicting modes cannot be combined: {joined}",
         )
-        return 1
+        return 2
 
     inspection = (
         args.metadata
@@ -504,20 +504,28 @@ def _run(argv: list[str]) -> int:
     try:
         sources = _discover_pdfs(args.pdf, recursive=args.recursive)
         multiple = len(sources) > 1
-        if multiple:
-            if args.output is not None or args.contact_sheet is not None:
-                msg = "-o and --contact-sheet each require a single PDF."
-                raise ValueError(msg)
-            if not (
-                args.output_dir
-                or args.json
-                or inspection
-                or args.render_pages
-                or args.tables_output
-                or args.images_output
-            ):
-                msg = "Use --output-dir to write Markdown for multiple PDFs."
-                raise ValueError(msg)
+    except (OSError, RuntimeError, ValueError) as exc:
+        _print_stderr(f"Error: {exc}")
+        return 1
+
+    if multiple:
+        if args.output is not None or args.contact_sheet is not None:
+            _print_stderr("Error: -o and --contact-sheet each require a single PDF.")
+            return 2
+        if not (
+            args.output_dir
+            or args.json
+            or inspection
+            or args.render_pages
+            or args.tables_output
+            or args.images_output
+        ):
+            _print_stderr(
+                "Error: Use --output-dir to write Markdown for multiple PDFs."
+            )
+            return 2
+
+    try:
         if args.output_dir is not None and not (inspection or args.render_pages):
             outputs = _report_paths(sources, args.output_dir.expanduser(), args.json)
         else:
@@ -922,7 +930,7 @@ def _extract_and_write(
     """
     images_output = args.images_output.expanduser() if args.images_output else None
     tables_output = args.tables_output.expanduser() if args.tables_output else None
-    with discard_new_artefacts_on_error(
+    with discard_new_artifacts_on_error(
         independent=True,
         images_output=images_output,
         output_file=output_file,
@@ -1006,8 +1014,7 @@ def _extract_and_write(
         if has_marker_line(text, "<!-- extraction-warning:"):
             _print_stderr(
                 "Warning: Extraction warnings detected on one or more pages. "
-                "Visually verify rendered page images (--render-pages) before relying on extracted text or equations. "
-                "Rendering requires a vision-capable reader: text-only agents should treat this content as unverified and escalate.",
+                "Visually verify rendered page images (--render-pages) before relying on extracted text or equations.",
             )
 
         if not args.include_summary:
@@ -1028,7 +1035,7 @@ def _extract_and_write(
             )
 
         if args.json:
-            document = {
+            document: dict[str, object] = {
                 "schema_version": 1,
                 "version": __version__,
                 "source": str(pdf_path),

@@ -17,8 +17,8 @@ if TYPE_CHECKING:
 
     from pypdftomd.page_model import TableGrid
 
-from pypdftomd.artefacts import (
-    discard_new_artefacts_on_error,
+from pypdftomd.artifacts import (
+    discard_new_artifacts_on_error,
     make_output_directory,
 )
 from pypdftomd.cache import ResultCache, compute_cache_key, get_result_cache
@@ -340,7 +340,7 @@ def extract_with_tables(
         RuntimeError: If extraction fails, the PDF is encrypted/unhandled, or no text is recoverable.
         ValueError: If ``ocr_dpi`` or ``ocr_timeout`` is not a positive ``int``.
     """
-    with discard_new_artefacts_on_error(
+    with discard_new_artifacts_on_error(
         images_output=options.images_output, output_file=options.output_file
     ):
         return _extract_with_tables(

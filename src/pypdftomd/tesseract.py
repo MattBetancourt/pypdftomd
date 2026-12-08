@@ -259,13 +259,8 @@ def tesseract_orientation(image: Any, timeout: int = 60) -> str:
 
 
 __all__ = [
-    "_RAPID_BACKEND_MISSING_MESSAGE",
-    "_TESSERACT_BINARY_MISSING_MESSAGE",
-    "_TESSERACT_NOT_FOUND_MESSAGE",
     "TesseractBinaryNotFound",
-    "_parse_tsv_word_data",
     "resolve_tesseract_command",
-    "_strip_surrounding_quotes",
     "tesseract_binary_version",
     "tesseract_orientation",
     "tesseract_recognition",
