@@ -2,6 +2,14 @@
 
 User-facing changes and release history for pypdftomd.
 
+## 0.5.1 - 2026-12-08
+
+- Fall back from `Global\` to `Local\` directory mutexes on Windows when non-elevated accounts hit `ERROR_ACCESS_DENIED`, and overwrite locked output files atomically with `Path.replace`.
+- Export `Assessment`, `RoutingVerdict`, `BBox`, and `UNALIGNED_TABLE_WARNING` at the top level of `pypdftomd`, add `neutralize_marker_lookalikes` (keeping `neutralise_marker_lookalikes` as an alias), and cache PEP 562 `__getattr__` lookups in `pypdftomd.__init__`.
+- Make `parallel_process_pages` generic so embedded page extraction is typed as `list[PageResult]`, and return `NotImplemented` for foreign types in `PageResult.__eq__`.
+- Return exit code `2` for post-`argparse` flag validation errors to match `docs/behavior-and-limits.md`, warn when saving extracted images fails instead of dropping them silently, and clean up CLI `stderr` wording.
+- Rename internal `artefacts` modules and helpers to `artifacts`, drop the deprecated PEP 639 `License ::` classifier and redundant sdist excludes, tighten release workflow checkout and draft-notes handling, and expand public synthetic smoke tests.
+
 ## 0.5.0 - 2026-12-05
 
 - **Output stability:** `0.5.0` intentionally changes Markdown output on multi-page PDFs with repeating running headers/footers (3+ pages), adds the `unaligned_table` warning on unaligned numeric tables, tightens Unicode subscript/superscript guards, and fails loud instead of returning marker-only output on scans with a missing OCR backend; cache keys roll forward automatically.
