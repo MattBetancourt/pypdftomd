@@ -5,7 +5,6 @@
 # bidi.rs and projection.rs
 # Changes: Rust-to-Python translation; adaptation to pypdftomd's local
 # PyMuPDF geometry, region and text models, with local guards.
-# This public port also renames the Python package to pypdftomd.
 # See THIRD_PARTY_NOTICES.md for provenance and the complete license.
 
 """Immutable owned visual lines inside the staged cutter's leaf boundaries.

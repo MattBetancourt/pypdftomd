@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TypedDict
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator
+    from collections.abc import Generator
 
 _JOURNAL: ContextVar[Path | None] = ContextVar("output_journal", default=None)
 _WORKER_STAGE: ContextVar[tuple[Path, Path] | None] = ContextVar(
@@ -27,87 +27,99 @@ _WORKER_STAGE: ContextVar[tuple[Path, Path] | None] = ContextVar(
 )
 
 
-if sys.platform == "win32":
+@contextlib.contextmanager
+def _windows_directory_mutex(
+    identity: tuple[int, int],
+) -> Generator[None, None, None]:
+    r"""Hold a Windows directory mutex, falling back to session-local scope.
 
-    @contextlib.contextmanager
-    def _windows_directory_mutex(identity: tuple[int, int]) -> Iterator[None]:
-        """Hold the same directory mutex across Windows accounts and sessions.
+    Attempts a ``Global\`` cross-session mutex first and falls back to a
+    ``Local\`` session-scoped mutex when creation fails with
+    ``ERROR_ACCESS_DENIED``.
 
-        Raises:
-            OSError: If the security descriptor, mutex or wait fails.
-        """
-        import ctypes
-        from ctypes import wintypes
+    Raises:
+        OSError: If the security descriptor, mutex or wait fails.
+    """
+    import ctypes
+    from ctypes import wintypes
 
-        class SecurityAttributes(ctypes.Structure):
-            _fields_ = [
-                ("length", wintypes.DWORD),
-                ("descriptor", wintypes.LPVOID),
-                ("inherit", wintypes.BOOL),
-            ]
+    win_dll = getattr(ctypes, "WinDLL")
+    get_last_error = getattr(ctypes, "get_last_error")
+    win_error = getattr(ctypes, "WinError")
 
-        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-        security_api = ctypes.WinDLL("advapi32", use_last_error=True)
-        convert = security_api.ConvertStringSecurityDescriptorToSecurityDescriptorW
-        convert.argtypes = (
-            wintypes.LPCWSTR,
-            wintypes.DWORD,
-            ctypes.POINTER(wintypes.LPVOID),
-            ctypes.POINTER(wintypes.DWORD),
+    class SecurityAttributes(ctypes.Structure):
+        _fields_ = [
+            ("length", wintypes.DWORD),
+            ("descriptor", wintypes.LPVOID),
+            ("inherit", wintypes.BOOL),
+        ]
+
+    kernel = win_dll("kernel32", use_last_error=True)
+    security_api = win_dll("advapi32", use_last_error=True)
+    convert = security_api.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = (
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.LPVOID),
+        ctypes.POINTER(wintypes.DWORD),
+    )
+    convert.restype = wintypes.BOOL
+    create = kernel.CreateMutexExW
+    create.argtypes = (
+        wintypes.LPVOID,
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+    )
+    create.restype = wintypes.HANDLE
+    wait = kernel.WaitForSingleObject
+    wait.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    wait.restype = wintypes.DWORD
+    for close in (kernel.ReleaseMutex, kernel.CloseHandle, kernel.LocalFree):
+        close.argtypes = (wintypes.HANDLE,)
+    kernel.LocalFree.restype = wintypes.HANDLE
+
+    # SYNCHRONIZE | MUTEX_MODIFY_STATE for authenticated users and SYSTEM.
+    access = 0x00100001
+    descriptor = wintypes.LPVOID()
+    if not convert(
+        "D:P(A;;0x00100001;;;AU)(A;;0x00100001;;;SY)",
+        1,
+        ctypes.byref(descriptor),
+        None,
+    ):
+        raise win_error(get_last_error())
+    try:
+        security = SecurityAttributes(
+            ctypes.sizeof(SecurityAttributes), descriptor, False
         )
-        convert.restype = wintypes.BOOL
-        create = kernel.CreateMutexExW
-        create.argtypes = (
-            wintypes.LPVOID,
-            wintypes.LPCWSTR,
-            wintypes.DWORD,
-            wintypes.DWORD,
-        )
-        create.restype = wintypes.HANDLE
-        wait = kernel.WaitForSingleObject
-        wait.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-        wait.restype = wintypes.DWORD
-        for close in (kernel.ReleaseMutex, kernel.CloseHandle, kernel.LocalFree):
-            close.argtypes = (wintypes.HANDLE,)
-        kernel.LocalFree.restype = wintypes.HANDLE
+        volume, file_index = identity
+        suffix = f"pypdftomd-output-{volume:x}-{file_index:x}"
+        mutex = create(ctypes.byref(security), f"Global\\{suffix}", 0, access)
+        if not mutex:
+            last_error = get_last_error()
+            if last_error == 5:  # ERROR_ACCESS_DENIED (non-elevated account)
+                mutex = create(ctypes.byref(security), f"Local\\{suffix}", 0, access)
+                if not mutex:
+                    raise win_error(get_last_error())
+            else:
+                raise win_error(last_error)
+    finally:
+        kernel.LocalFree(descriptor)
 
-        # SYNCHRONIZE | MUTEX_MODIFY_STATE for authenticated users and SYSTEM.
-        access = 0x00100001
-        descriptor = wintypes.LPVOID()
-        if not convert(
-            "D:P(A;;0x00100001;;;AU)(A;;0x00100001;;;SY)",
-            1,
-            ctypes.byref(descriptor),
-            None,
-        ):
-            raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        result = wait(mutex, 30_000)
+        if result == 0x102:  # WAIT_TIMEOUT
+            raise TimeoutError(errno.ETIMEDOUT, "Timed out locking output directory")
+        if result not in (0, 0x80):  # WAIT_OBJECT_0, WAIT_ABANDONED
+            raise win_error(get_last_error())
         try:
-            security = SecurityAttributes(
-                ctypes.sizeof(SecurityAttributes), descriptor, False
-            )
-            volume, file_index = identity
-            name = f"Global\\pypdftomd-output-{volume:x}-{file_index:x}"
-            mutex = create(ctypes.byref(security), name, 0, access)
-            if not mutex:
-                raise ctypes.WinError(ctypes.get_last_error())
+            yield
         finally:
-            kernel.LocalFree(descriptor)
-
-        try:
-            result = wait(mutex, 30_000)
-            if result == 0x102:  # WAIT_TIMEOUT
-                raise TimeoutError(
-                    errno.ETIMEDOUT, "Timed out locking output directory"
-                )
-            if result not in (0, 0x80):  # WAIT_OBJECT_0, WAIT_ABANDONED
-                raise ctypes.WinError(ctypes.get_last_error())
-            try:
-                yield
-            finally:
-                # Wait, use and release are synchronous on the same thread.
-                kernel.ReleaseMutex(mutex)
-        finally:
-            kernel.CloseHandle(mutex)
+            # Wait, use and release are synchronous on the same thread.
+            kernel.ReleaseMutex(mutex)
+    finally:
+        kernel.CloseHandle(mutex)
 
 
 def _directory_identity(directory: Path) -> tuple[int, int]:
@@ -123,7 +135,7 @@ def _directory_identity(directory: Path) -> tuple[int, int]:
 
 
 @contextlib.contextmanager
-def _directory_lock(directory: Path) -> Iterator[bool]:
+def _directory_lock(directory: Path) -> Generator[bool, None, None]:
     """Lock a live directory across cooperating processes on the same host."""
     while True:
         with contextlib.ExitStack() as stack:
@@ -275,7 +287,7 @@ def _publish_new_output(stage: Path, target: Path) -> None:
 @contextlib.contextmanager
 def publish_output(
     path: Path, *, follow_symlinks: bool = False, preserve_mode: bool = False
-) -> Iterator[Path]:
+) -> Generator[Path, None, None]:
     """Write a sibling and atomically publish it, cleaning up partial writes.
 
     Existing files are replaced under the directory lock after the write succeeds.
@@ -334,7 +346,9 @@ def publish_output(
 
 
 @contextlib.contextmanager
-def worker_output_staging(directory: Path | None) -> Iterator[tuple[Path, Path] | None]:
+def worker_output_staging(
+    directory: Path | None,
+) -> Generator[tuple[Path, Path] | None, None, None]:
     """Hold a private same-volume staging directory until all workers have stopped."""
     if directory is None:
         yield None
@@ -372,7 +386,9 @@ def worker_output_staging(directory: Path | None) -> Iterator[tuple[Path, Path] 
 
 
 @contextlib.contextmanager
-def use_worker_output_staging(stage: tuple[Path, Path] | None) -> Iterator[None]:
+def use_worker_output_staging(
+    stage: tuple[Path, Path] | None,
+) -> Generator[None, None, None]:
     """Attach a worker to its parent's private staging directory."""
     token = _WORKER_STAGE.set(stage)
     try:
@@ -381,13 +397,13 @@ def use_worker_output_staging(stage: tuple[Path, Path] | None) -> Iterator[None]
         _WORKER_STAGE.reset(token)
 
 
-def current_artefact_journal() -> Path | None:
+def current_artifact_journal() -> Path | None:
     """Return the current scope's journal for explicit worker propagation."""
     return _JOURNAL.get()
 
 
 @contextlib.contextmanager
-def use_artefact_journal(journal: Path | None) -> Iterator[None]:
+def use_artifact_journal(journal: Path | None) -> Generator[None, None, None]:
     """Attach a process worker to its caller's ownership journal."""
     token = _JOURNAL.set(journal)
     try:
@@ -456,14 +472,14 @@ def _discard_stages(journal: Path) -> None:
 
 
 @contextlib.contextmanager
-def discard_new_artefacts_on_error(
+def discard_new_artifacts_on_error(
     *,
     images_output: Path | None = None,
     output_file: Path | None = None,
     tables_output: Path | None = None,
     contact_sheet: Path | None = None,
     independent: bool = False,
-) -> Iterator[None]:
+) -> Generator[None, None, None]:
     """Discard this call's actual creations on failure, preserving other runs.
 
     Write sites record ownership through ``publish_output`` and
@@ -478,14 +494,14 @@ def discard_new_artefacts_on_error(
         path is None
         for path in (images_output, output_file, tables_output, contact_sheet)
     ):
-        with use_artefact_journal(parent):
+        with use_artifact_journal(parent):
             yield
         return
     # A dead worker cannot transfer its nested journal. Keep it discoverable
     # inside the parent scope for final stage cleanup or complete rollback.
     with tempfile.TemporaryDirectory(prefix="pdf-output-", dir=parent) as temporary:
         journal = Path(temporary)
-        with use_artefact_journal(journal):
+        with use_artifact_journal(journal):
             try:
                 yield
             except BaseException:

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     from pypdftomd.page_model import SequenceHeading, SidebarHeading, TableGrid
@@ -61,7 +62,7 @@ def process_embedded_chunk(
     heading_base_size: float | None = None,
     sidebar_headings: frozenset[SidebarHeading] = frozenset(),
     furniture: FurnitureKeys | None = None,
-) -> list[tuple[int, str]]:
+) -> list[PageResult]:
     """Worker function to extract embedded text and images from a chunk of pages.
 
     Region-first pipeline: each page is analyzed with :func:`analyze_page` and
@@ -165,37 +166,36 @@ def process_embedded_chunk(
                 )
             finally:
                 del analysis, page, image_context, page_tables
-    return pages  # type: ignore[return-value]
+    return pages
 
 
 def _process_embedded_chunk_with_tables(
     pdf_path: Path,
     page_numbers: list[int],
     **kwargs: Any,
-) -> list[tuple[int, str]]:
+) -> list[_PageWithTables]:
     """Run :func:`process_embedded_chunk` and attach each page's inline tables.
 
     Unlike the ``tables=`` collector, the tables travel inside the returned
     pages, so this works in worker processes. A page that failed has none.
     """
     collected: list[tuple[int, TableGrid]] = []
-    pages = cast(
-        "list[PageResult]",
-        process_embedded_chunk(pdf_path, page_numbers, tables=collected, **kwargs),
-    )
+    pages = process_embedded_chunk(pdf_path, page_numbers, tables=collected, **kwargs)
     by_page: dict[int, list[TableGrid]] = {}
     for page_number, table in collected:
         by_page.setdefault(page_number, []).append(table)
-    results: list[PageResult] = []
+    results: list[_PageWithTables] = []
     for page in pages:
         values = {field.name: getattr(page, field.name) for field in fields(page)}
         results.append(
             _PageWithTables(**values, tables=tuple(by_page.get(page.page_number, ())))
         )
-    return results  # type: ignore[return-value]
+    return results
 
 
-def collected_tables(pages: list[tuple[int, str]]) -> list[tuple[int, TableGrid]]:
+def collected_tables(
+    pages: Sequence[PageResult | tuple[int, str]],
+) -> list[tuple[int, TableGrid]]:
     """Return ``(page_number, table)`` in page and output order from pages."""
     return [
         (page[0], table)
@@ -308,7 +308,7 @@ def extract_embedded_pages(
     collect_tables: bool = False,
     *,
     on_progress: ProgressCallback | None = None,
-) -> list[tuple[int, str]]:
+) -> list[PageResult]:
     """Extract native embedded text and images from selected PDF pages in parallel.
 
     With ``collect_tables``, each returned page also carries the tables it
@@ -340,7 +340,7 @@ def read_embedded_pages(
     collect_tables: bool = False,
     *,
     on_progress: ProgressCallback | None = None,
-) -> list[tuple[int, str]]:
+) -> list[PageResult]:
     """Extract embedded pages without the locked-PDF check.
 
     For callers that already inspected the document's metadata and own the
@@ -378,24 +378,36 @@ def read_embedded_pages(
         if on_progress is not None
         else None
     )
+    worker_kwargs: dict[str, Any] = {
+        "images_output": images_output,
+        "output_file": output_file,
+        "heading_tiers": heading_tiers,
+        "base_size": base_size,
+        "heading_sequences": heading_sequences,
+        "caption_paragraph_threshold": caption_paragraph_threshold,
+        "heading_base_size": heading_base_size,
+        "sidebar_headings": sidebar_headings,
+        "furniture": furniture,
+        "fast": fast,
+    }
+    if collect_tables:
+        return list(
+            parallel_process_pages(
+                _process_embedded_chunk_with_tables,
+                pdf_path,
+                page_numbers,
+                workers=workers,
+                on_progress=extract_progress,
+                **worker_kwargs,
+            )
+        )
     return parallel_process_pages(
-        _process_embedded_chunk_with_tables
-        if collect_tables
-        else process_embedded_chunk,
+        process_embedded_chunk,
         pdf_path,
         page_numbers,
         workers=workers,
         on_progress=extract_progress,
-        images_output=images_output,
-        output_file=output_file,
-        heading_tiers=heading_tiers,
-        base_size=base_size,
-        heading_sequences=heading_sequences,
-        caption_paragraph_threshold=caption_paragraph_threshold,
-        heading_base_size=heading_base_size,
-        sidebar_headings=sidebar_headings,
-        furniture=furniture,
-        fast=fast,
+        **worker_kwargs,
     )
 
 
@@ -428,7 +440,6 @@ __all__ = [
     "document_font_stats",
     "document_furniture_keys",
     "process_embedded_chunk",
-    "_process_embedded_chunk_with_tables",
     "extract_embedded_pages",
     "extract_embedded_text",
     "read_embedded_pages",

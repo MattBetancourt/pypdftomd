@@ -22,7 +22,7 @@ from pypdftomd.markers import (
     TYPE3_FONT_WARNING,
     UNALIGNED_TABLE_WARNING,
     UNMAPPED_GLYPH_WARNING,
-    neutralise_marker_lookalikes,
+    neutralize_marker_lookalikes,
 )
 from pypdftomd.page_model import (
     FlowAtomic,
@@ -559,7 +559,7 @@ def _render_flow_page(
     ) -> None:
         if text.strip():
             chunks.append(
-                neutralise_marker_lookalikes(
+                neutralize_marker_lookalikes(
                     prefix + render_inline(inline).strip()
                     if inline is not None and prefix + inline.text == text
                     else text.strip()
@@ -1099,7 +1099,7 @@ def _render_flow_atomic(
         )
         if visible:
             chunks.append(
-                neutralise_marker_lookalikes(
+                neutralize_marker_lookalikes(
                     "\n".join(
                         prefix + render_inline(value)
                         for value, prefix in zip(values, prefixes, strict=True)
@@ -1134,7 +1134,7 @@ def _render_flow_atomic(
                     prefixes.clear()
                     unit = caption_anchors[row_no]
                     chunks.append(
-                        neutralise_marker_lookalikes(
+                        neutralize_marker_lookalikes(
                             render_inline(unit.inline)
                             if unit.inline.text == unit.text
                             else unit.text

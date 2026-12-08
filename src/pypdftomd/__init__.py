@@ -21,16 +21,19 @@ if TYPE_CHECKING:
         discover_base_font_size,
         extract_document_font_stats,
     )
-    from pypdftomd.geometry import intersection_area
+    from pypdftomd.geometry import BBox, intersection_area
     from pypdftomd.markers import (
         CHART_GRID_TABLE_WARNING,
         OCR_BACKEND_UNAVAILABLE_WARNING,
         OCR_TIMEOUT_WARNING,
         TYPE3_FONT_WARNING,
+        UNALIGNED_TABLE_WARNING,
         format_extraction_summary,
         summarize_page_warnings,
     )
     from pypdftomd.metadata import (
+        Assessment,
+        RoutingVerdict,
         classify_pdf,
         get_pdf_metadata,
     )
@@ -69,7 +72,7 @@ if TYPE_CHECKING:
         PageResult,
     )
 
-# Lazily re-exported public API so agents can rely on the obvious import:
+# Lazily re-exported public API so callers can rely on the obvious import:
 #     from pypdftomd import extract_text_from_pdf, get_pdf_metadata, ...
 # Lazy (PEP 562) rather than eager to avoid circular imports — the
 # submodules import each other, never this package's attributes.
@@ -85,6 +88,8 @@ _LAZY_EXPORTS: dict[str, str] = {
     "main": "pypdftomd.cli",
     "parse_args": "pypdftomd.cli",
     # Metadata & preflight classification
+    "Assessment": "pypdftomd.metadata",
+    "RoutingVerdict": "pypdftomd.metadata",
     "classify_pdf": "pypdftomd.metadata",
     "get_pdf_metadata": "pypdftomd.metadata",
     "find_in_pdf": "pypdftomd.probes",
@@ -114,12 +119,14 @@ _LAZY_EXPORTS: dict[str, str] = {
     "write_extracted_tables": "pypdftomd.table_format",
     "sanitize_cell": "pypdftomd.table_format",
     "table_quality_issues": "pypdftomd.table_format",
+    "BBox": "pypdftomd.geometry",
     "intersection_area": "pypdftomd.geometry",
     # Markers & diagnostics
     "TYPE3_FONT_WARNING": "pypdftomd.markers",
     "OCR_BACKEND_UNAVAILABLE_WARNING": "pypdftomd.markers",
     "OCR_TIMEOUT_WARNING": "pypdftomd.markers",
     "CHART_GRID_TABLE_WARNING": "pypdftomd.markers",
+    "UNALIGNED_TABLE_WARNING": "pypdftomd.markers",
     "format_extraction_summary": "pypdftomd.markers",
     "summarize_page_warnings": "pypdftomd.markers",
 }
@@ -128,6 +135,9 @@ __all__ = [
     "ExtractionOptions",
     "PageResult",
     "DetectedTable",
+    "Assessment",
+    "RoutingVerdict",
+    "BBox",
     "extract_text_from_pdf",
     "extract_pdf_text",
     "classify_pdf",
@@ -165,6 +175,7 @@ __all__ = [
     "OCR_BACKEND_UNAVAILABLE_WARNING",
     "OCR_TIMEOUT_WARNING",
     "CHART_GRID_TABLE_WARNING",
+    "UNALIGNED_TABLE_WARNING",
     "__version__",
 ]
 
@@ -186,4 +197,6 @@ def __getattr__(name: str) -> Any:
     import importlib
 
     target_attr = "extract_text_from_pdf" if name == "extract_pdf_text" else name
-    return getattr(importlib.import_module(module_name), target_attr)
+    value = getattr(importlib.import_module(module_name), target_attr)
+    globals()[name] = value
+    return value

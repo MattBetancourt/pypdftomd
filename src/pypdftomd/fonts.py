@@ -161,7 +161,6 @@ def page_uses_unsafe_type3_fonts(page: Any, document: Any) -> bool:
 
 
 __all__ = [
-    "_TEX_BOLD_FONT_RE",
     "axis_size",
     "read_texttrace_sizes",
     "span_axis_size",

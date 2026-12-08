@@ -490,14 +490,8 @@ def get_result_cache() -> ResultCache:
 
 
 __all__ = [
-    "_CACHE_LEGACY_MAX_AGE_SECONDS",
-    "_CACHE_MAX_ENTRIES",
-    "_CACHE_TMP_MAX_AGE_SECONDS",
-    "_LEGACY_ENTRY_RE",
-    "_TMP_ENTRY_RE",
     "ResultCache",
     "compute_cache_key",
-    "_implementation_fingerprint",
     "tesseract_binary_version",
     "get_default_cache_dir",
     "get_result_cache",

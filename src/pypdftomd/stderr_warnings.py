@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import logging
-    from collections.abc import Iterator
+    from collections.abc import Generator
     from typing import Literal, TextIO
 
 
@@ -22,7 +22,7 @@ CLI_DIAGNOSTICS = ContextVar("cli_diagnostics", default=False)
 
 
 @contextmanager
-def utf8_lf_stream(name: Literal["stdout", "stderr"]) -> Iterator[None]:
+def utf8_lf_stream(name: Literal["stdout", "stderr"]) -> Generator[None, None, None]:
     """Wrap a byte-backed CLI stream as UTF-8 with LF without closing its buffer."""
     original: TextIO = getattr(sys, name)
     buffer = getattr(original, "buffer", None)
@@ -66,7 +66,7 @@ class _DiscardMessages:
 
 
 @contextmanager
-def cli_diagnostics_to_stderr(enabled: bool = True) -> Iterator[None]:
+def cli_diagnostics_to_stderr(enabled: bool = True) -> Generator[None, None, None]:
     """Route enabled MuPDF messages to the CLI's UTF-8 stderr for this call."""
     if not enabled:
         yield

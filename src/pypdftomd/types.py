@@ -144,7 +144,7 @@ class PageResult:
             )
         if isinstance(other, tuple) and len(other) == 2:
             return (self.page_number, self.text) == other
-        return False
+        return NotImplemented
 
 
 __all__ = [
