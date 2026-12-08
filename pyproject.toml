@@ -16,7 +16,6 @@ classifiers = [
   "Environment :: Console",
   "Intended Audience :: Developers",
   "Intended Audience :: Science/Research",
-  "License :: OSI Approved :: GNU Affero General Public License v3 or later (AGPLv3+)",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3.12",
@@ -54,7 +53,7 @@ packages = ["src/pypdftomd"]
 
 [tool.hatch.build.targets.sdist]
 include = ["/src/pypdftomd", "/pyproject.toml", "/hatch_build.py", "/README.md", "/LICENSE", "/THIRD_PARTY_NOTICES.md"]
-exclude = ["/.git", "/.github", "/.venv", "/docs", "/tests", "/scripts", "/skills", "/tmp", "/scratch", "/benchmarks", "/corpus", "/data", "/uv.lock", "/AGENTS.md", "/HANDOFF.md", "/TODO.md", "**/__pycache__", "*.pyc", "*.pdf", "*.png", "*.ttf", "*.otf"]
+exclude = ["**/__pycache__", "*.pyc", "*.pdf", "*.png", "*.ttf", "*.otf"]
 
 [tool.hatch.build.targets.sdist.hooks.custom]
 path = "hatch_build.py"

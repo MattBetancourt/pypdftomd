@@ -17,10 +17,10 @@ runtime changes start in issues (see CONTRIBUTING.md). -->
 
 - [ ] Docs or agent skill (`README.md`, `docs/`, `skills/pypdftomd/`)
 - [ ] Packaging or CI (`pyproject.toml`, workflows, release tooling)
-- [ ] Maintainer port / release (`src/pypdftomd/`)
+- [ ] Maintainer release / runtime (`src/pypdftomd/`)
 
 ## Verification
 
 - Checks run: _paste commands/checks and results_
 
-> Security: report privately via [SECURITY.md](SECURITY.md), not a public PR.
+> Security: report privately via [SECURITY.md](https://github.com/MattBetancourt/pypdftomd/blob/main/SECURITY.md), not a public PR.
