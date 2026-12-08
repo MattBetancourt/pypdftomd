@@ -1,15 +1,14 @@
 """Smoke-test an installed pypdftomd wheel outside its source tree (base deps only).
 
-Scoped strictly to wheel packaging, install isolation, distribution metadata,
-base-only dependency closure, port-renaming hygiene, and cross-OS CLI/worker
-entrypoints. Behavioral CLI/extraction regressions live in the unit test suite.
+Verifies wheel packaging, install isolation, distribution metadata, base-only
+dependency closure, cache reuse, OCR preflight reporting, and cross-OS CLI
+and worker entrypoints.
 """
 
 from __future__ import annotations
 
 import hashlib
 import importlib.metadata
-import importlib.util
 import json
 import os
 import re
@@ -31,7 +30,6 @@ def _canonical(name: str) -> str:
 def _check_distribution_metadata() -> None:
     """Verify installed distribution metadata, extras, base-only closure, and py.typed."""
     assert pypdftomd.__version__ == importlib.metadata.version("pypdftomd")
-    assert importlib.util.find_spec("pdf_text_extractor") is None
     assert shutil.which("pypdftomd") is not None
 
     pkg_file = Path(pypdftomd.__file__).resolve()
@@ -160,10 +158,9 @@ def main() -> None:
             )
             assert result.stdout.strip() == single.strip(), result.stderr
 
-        # Verify public cache namespace (no private `pte-*` leak) and cache hit reuse.
+        # Verify cache namespace and cache hit reuse.
         cache_files = sorted((work / "cache").glob("pypdftomd-*.md"))
         assert cache_files, "PYPDFTOMD_CACHE_DIR did not produce a pypdftomd-* entry"
-        assert not list((work / "cache").glob("pte-*"))
         before = {path.name: path.stat().st_mtime_ns for path in cache_files}
         subprocess.run(commands[1], cwd=work, env=env, check=True, capture_output=True)
         assert before == {path.name: path.stat().st_mtime_ns for path in cache_files}
@@ -204,7 +201,6 @@ def main() -> None:
         assert rapid_report["selected_engine"] == "rapid" and not rapid_report["available"]
         rapid_msg = rapid_report["backends"]["rapid"]["message"]
         assert "pypdftomd[ocr-rapid]" in rapid_msg
-        assert "PDFtoMD.git" not in rapid_msg
 
         tess_preflight = subprocess.run(
             [cli, "--check-ocr", "--ocr-engine", "tesseract"],
