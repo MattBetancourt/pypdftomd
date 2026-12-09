@@ -937,7 +937,8 @@ def _extract_and_write(
         tables_output=tables_output,
         contact_sheet=(args.contact_sheet.expanduser() if args.contact_sheet else None),
     ):
-        if tables_output is not None and _tables_only(args, output_file):
+        tables_only = tables_output is not None and _tables_only(args, output_file)
+        if tables_output is not None and tables_only and not args.fail_on_warning:
             # Tables only: no Markdown is produced, so analyze the pages once here.
             _write_tables(
                 extract_tables_from_pdf(pdf_path, pages=args.pages),
@@ -971,7 +972,10 @@ def _extract_and_write(
             include_summary=True,
             cache_dir=cache_dir,
         )
-        status_stream = sys.stderr if output_file is None else sys.stdout
+        # Tables-only runs print no Markdown, so the table listing owns stdout.
+        status_stream = (
+            sys.stderr if output_file is None and not tables_only else sys.stdout
+        )
         on_progress = (
             None if args.quiet or sys.stderr is None else _extraction_progress_printer()
         )
@@ -1063,7 +1067,7 @@ def _extract_and_write(
             if not args.quiet:
                 print(f"Wrote {output_file}")
         # Artifact-only runs with --images-output already wrote their export; skip Markdown on stdout.
-        elif not _images_only(args, output_file):
+        elif not tables_only and not _images_only(args, output_file):
             print(text, end="")
 
         if (

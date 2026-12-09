@@ -84,6 +84,9 @@ def format_pages(
     return "\n\n".join(text.strip() for _, text in pages).strip() + "\n"
 
 
+_MAX_UNBOUNDED_PAGE_NUMBER = 1_000_000
+
+
 def parse_page_range(value: str) -> list[int]:
     """Parse a 1-indexed page specification such as ``1-3,5``.
 
@@ -96,7 +99,8 @@ def parse_page_range(value: str) -> list[int]:
 
     Raises:
         ValueError: If the range format is invalid, empty, or contains
-            non-positive integers or inverted ranges.
+            non-positive integers or inverted ranges, or a range ends above
+            1,000,000 (no document bound is available to limit it).
     """
     return _parse_page_range(value, page_count=None)
 
@@ -122,6 +126,10 @@ def _parse_page_range(value: str, *, page_count: int | None) -> list[int]:
             if page_count is not None and end > page_count:
                 raise ValueError(
                     f"Requested page(s) {end} exceed the document's {page_count} page(s)."
+                )
+            if page_count is None and end > _MAX_UNBOUNDED_PAGE_NUMBER:
+                raise ValueError(
+                    f"Page range {segment!r} exceeds {_MAX_UNBOUNDED_PAGE_NUMBER} pages."
                 )
             pages.update(range(start, end + 1))
         elif segment.isdigit() and int(segment) >= 1:

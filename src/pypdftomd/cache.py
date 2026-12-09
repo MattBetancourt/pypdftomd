@@ -5,8 +5,10 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import math
 import os
 import re
+import stat
 import tempfile
 import time
 from dataclasses import asdict
@@ -42,6 +44,13 @@ def get_default_cache_dir() -> Path | None:
 
 # Maximum number of cache entries; the oldest are pruned on write.
 _CACHE_MAX_ENTRIES: int = 128
+
+# Largest entry file a lookup will read; a bigger file is a miss. Written
+# entries are far smaller, so this only bounds a planted or corrupted file.
+_CACHE_MAX_ENTRY_BYTES: int = 256 * 1024 * 1024
+
+# Largest metadata sidecar that is read; real sidecars are a few dozen bytes.
+_CACHE_META_MAX_BYTES: int = 4096
 
 # Maximum age of orphaned temporary files before the prune sweep removes
 # them. ``put`` writes via ``mkstemp`` + ``os.replace``; a crash between
@@ -285,7 +294,7 @@ class ResultCache:
         if self.cache_dir is None:
             return False
         try:
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            self.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             return os.access(self.cache_dir, os.W_OK)
         except OSError:
             return False
@@ -304,6 +313,47 @@ class ResultCache:
         """Return the ``pypdftomd-<key>.meta`` metadata sidecar path for ``key``."""
         assert self.cache_dir is not None  # noqa: S101 unreachable when callers guard with _enabled()
         return self.cache_dir / f"pypdftomd-{key}.meta"
+
+    @staticmethod
+    def _is_trusted_entry(
+        info: os.stat_result, limit: int = _CACHE_MAX_ENTRY_BYTES
+    ) -> bool:
+        """Return whether file metadata is a regular, own, size-bounded file.
+
+        Symlinks and other non-regular files, files larger than ``limit``
+        and, on POSIX, files owned by another user are not trusted.
+        """
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            return False
+        geteuid = getattr(os, "geteuid", None)
+        return geteuid is None or info.st_uid == geteuid()
+
+    def _read_trusted_entry(
+        self,
+        entry_path: Path,
+        info: os.stat_result,
+        limit: int = _CACHE_MAX_ENTRY_BYTES,
+    ) -> bytes | None:
+        """Read an entry that passed the no-follow metadata check, else None.
+
+        The open refuses a symlink where the platform supports it and the
+        opened file's own metadata is checked again, so replacing the entry
+        after the first check does not bypass it.
+        """
+        if not self._is_trusted_entry(info, limit):
+            return None
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+            | getattr(os, "O_NONBLOCK", 0)
+        )
+        fd = os.open(entry_path, flags)
+        with os.fdopen(fd, "rb") as stream:
+            if not self._is_trusted_entry(os.fstat(stream.fileno()), limit):
+                return None
+            data = stream.read(limit + 1)
+        return None if len(data) > limit else data
 
     def get(self, key: str) -> str | None:
         """Look up a cached result by key.
@@ -324,13 +374,18 @@ class ResultCache:
         if not self._enabled():
             return None
         try:
-            entry_path = self._entry_path(key)
-            if not entry_path.is_file():
-                # Fallback read for legacy un-namespaced entries.
-                entry_path = self._legacy_entry_path(key)
-                if not entry_path.is_file():
-                    return None
-            header, separator, payload = entry_path.read_bytes().partition(b"\n")
+            data: bytes | None = None
+            # Namespaced entries first, then legacy un-namespaced entries.
+            for entry_path in (self._entry_path(key), self._legacy_entry_path(key)):
+                try:
+                    info = entry_path.lstat()
+                except OSError:
+                    continue
+                data = self._read_trusted_entry(entry_path, info)
+                break
+            if data is None:
+                return None
+            header, separator, payload = data.partition(b"\n")
             expected_header = b"pypdftomd-cache-v1:" + hashlib.sha256(
                 payload
             ).hexdigest().encode("ascii")
@@ -348,7 +403,8 @@ class ResultCache:
 
         Writes to a unique temporary file in the same directory, closes the
         handle, then atomically replaces the target. Prunes the cache to
-        ``max_entries`` after writing. Any error is swallowed so cache
+        ``max_entries`` after writing. An entry larger than the read cap is not
+        written, since it could never be read back. Any error is swallowed so cache
         failures never change extraction success.
 
         Args:
@@ -364,7 +420,10 @@ class ResultCache:
             header = b"pypdftomd-cache-v1:" + hashlib.sha256(payload).hexdigest().encode(
                 "ascii"
             )
-            _atomic_write(entry_path, key, header + b"\n" + payload)
+            entry = header + b"\n" + payload
+            if len(entry) > _CACHE_MAX_ENTRY_BYTES:
+                return
+            _atomic_write(entry_path, key, entry)
             # Write metadata sidecar for pruning timestamps.
             try:
                 _atomic_write(
@@ -434,7 +493,8 @@ class ResultCache:
     def _prune(self) -> None:
         """Remove oldest cache entries until at most ``max_entries`` remain.
 
-        Sorts by the metadata timestamp (falling back to file mtime) and
+        Sorts by the metadata timestamp (a JSON object with a finite numeric
+        ``ts``; any other sidecar falls back to the file mtime) and
         removes the oldest ``pypdftomd-<key>.md`` and ``pypdftomd-<key>.meta`` pairs.
         Only ``pypdftomd-<64-hex-key>.md`` files are considered, so unrelated
         user files sharing the directory, including other ``pypdftomd-`` names,
@@ -456,12 +516,27 @@ class ResultCache:
                     continue
                 key = md_path.stem.removeprefix("pypdftomd-")
                 meta_path = self._meta_path(key)
-                ts = md_path.stat().st_mtime
-                if meta_path.is_file():
+                try:
+                    ts = md_path.stat().st_mtime
+                except OSError:
+                    continue
+                try:
+                    raw_meta = self._read_trusted_entry(
+                        meta_path, meta_path.lstat(), _CACHE_META_MAX_BYTES
+                    )
+                except OSError:
+                    raw_meta = None
+                if raw_meta is not None:
                     try:
-                        meta = json.loads(meta_path.read_text(encoding="utf-8"))
-                        ts = float(meta.get("ts", ts))
-                    except (OSError, ValueError, TypeError):
+                        meta = json.loads(raw_meta.decode("utf-8"))
+                        recorded = meta.get("ts") if isinstance(meta, dict) else None
+                        if (
+                            isinstance(recorded, (int, float))
+                            and not isinstance(recorded, bool)
+                            and math.isfinite(recorded)
+                        ):
+                            ts = float(recorded)
+                    except (OSError, ValueError, TypeError, OverflowError):
                         pass
                 entries.append((ts, key))
             if len(entries) <= self.max_entries:

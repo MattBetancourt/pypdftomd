@@ -8,6 +8,7 @@ No other `pypdftomd` modules may be imported here.
 from __future__ import annotations
 
 import re
+import unicodedata
 
 # Static warning and reliability marker constants
 TYPE3_FONT_WARNING = "<!-- extraction-warning: Type3 font lacks ToUnicode mapping; local OCR required -->"
@@ -121,6 +122,30 @@ def neutralize_marker_lookalikes(text: str) -> str:
 
 
 neutralise_marker_lookalikes = neutralize_marker_lookalikes
+
+
+def sanitize_marker_text(text: str) -> str:
+    """Percent-encode characters that could end a marker comment or its line.
+
+    Encodes ``%``, ``<``, ``>``, every character ``str.splitlines()`` splits on,
+    and every Unicode ``Cc``, ``Zl`` or ``Zp`` character as UTF-8 percent
+    escapes, so text such as a source filename stays inside one single-line
+    comment and the encoding decodes unambiguously.
+
+    Args:
+        text: Free text to place inside a generated marker comment.
+
+    Returns:
+        str: ``text`` with those characters percent-encoded.
+    """
+    return "".join(
+        "".join(f"%{byte:02X}" for byte in char.encode("utf-8"))
+        if char in "%<>"
+        or len(f"a{char}b".splitlines()) > 1
+        or unicodedata.category(char) in {"Cc", "Zl", "Zp"}
+        else char
+        for char in text
+    )
 
 
 def has_marker_line(text: str, prefix: str) -> bool:
@@ -404,5 +429,6 @@ __all__ = [
     "neutralize_marker_lookalikes",
     "neutralise_marker_lookalikes",
     "parse_extraction_summary",
+    "sanitize_marker_text",
     "summarize_page_warnings",
 ]

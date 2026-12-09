@@ -5,7 +5,6 @@ from __future__ import annotations
 import importlib
 import os
 import shlex
-import shutil
 import subprocess
 import tempfile
 from pathlib import Path
@@ -24,8 +23,73 @@ def _strip_surrounding_quotes(candidate: str) -> str:
     return text
 
 
+def _windows_executable_suffixes() -> list[str]:
+    """Return the upper-case ``PATHEXT`` suffixes that mark a Windows executable."""
+    raw = os.environ.get("PATHEXT") or ".COM;.EXE;.BAT;.CMD"
+    return [item.upper() for item in raw.split(os.pathsep) if item]
+
+
+def _is_executable_file(path: str) -> bool:
+    """Return whether ``path`` names an existing file the OS may execute.
+
+    POSIX requires the execute permission bit; Windows additionally requires a
+    ``PATHEXT`` suffix, since every file there reports itself executable.
+    """
+    if not os.path.isfile(path) or not os.access(path, os.X_OK):
+        return False
+    if os.name == "nt":
+        return os.path.splitext(path)[1].upper() in _windows_executable_suffixes()
+    return True
+
+
+def _direct_executable(candidate: str) -> str | None:
+    """Return the executable file a path with a directory part names, or ``None``.
+
+    On Windows a path without a ``PATHEXT`` suffix also tries each suffix, as
+    ``shutil.which`` does. Bare names are never accepted here: they would be
+    resolved against the current directory.
+    """
+    if _is_executable_file(candidate):
+        return candidate
+    if os.name == "nt" and os.path.splitext(candidate)[1].upper() not in (
+        _windows_executable_suffixes()
+    ):
+        for suffix in _windows_executable_suffixes():
+            if _is_executable_file(candidate + suffix):
+                return candidate + suffix
+    return None
+
+
+def _find_on_path(name: str) -> str | None:
+    """Find an executable ``name`` in the ``PATH`` entries, never the current directory.
+
+    Empty entries, ``.`` and any entry naming the current directory are skipped,
+    so a file planted in the working directory is never resolved. The process
+    environment is read, not changed.
+    """
+    names = [name]
+    if os.name == "nt":
+        suffixes = _windows_executable_suffixes()
+        if os.path.splitext(name)[1].upper() not in suffixes:
+            names = [name + suffix for suffix in suffixes]
+    current = os.path.normcase(os.path.realpath(os.curdir))
+    for entry in os.environ.get("PATH", os.defpath).split(os.pathsep):
+        entry = entry.strip('"')
+        if not entry or os.path.normcase(os.path.realpath(entry)) == current:
+            continue
+        for candidate_name in names:
+            candidate = os.path.join(entry, candidate_name)
+            if _is_executable_file(candidate):
+                return candidate
+    return None
+
+
 def resolve_tesseract_command() -> str:
     """Resolve the tesseract executable used for direct recognition runs.
+
+    ``TESSERACT_CMD`` is used when it names an existing executable file;
+    otherwise (and for the default ``tesseract`` names) the ``PATH`` entries
+    are searched, excluding the current directory.
 
     Raises:
         TesseractBinaryNotFound: If no candidate resolves to an executable.
@@ -39,9 +103,13 @@ def resolve_tesseract_command() -> str:
         candidate = _strip_surrounding_quotes(raw_candidate)
         if not candidate:
             continue
-        if allow_direct_file and os.path.isfile(candidate):
-            return candidate
-        resolved = shutil.which(candidate)
+        if os.path.dirname(candidate):
+            if allow_direct_file:
+                direct = _direct_executable(candidate)
+                if direct:
+                    return direct
+            continue
+        resolved = _find_on_path(candidate)
         if resolved:
             return resolved
     raise TesseractBinaryNotFound(
@@ -162,9 +230,11 @@ def _run_tesseract(cmd: list[str], timeout: int, purpose: str) -> None:
     """Run one tesseract process with the resolved command as ``cmd[0]``.
 
     Raises:
-        OSError: If the command cannot be started.
+        FileNotFoundError: If the command no longer exists when started.
         TimeoutError: If the process exceeds ``timeout`` seconds.
-        RuntimeError: If tesseract exits nonzero.
+        RuntimeError: If tesseract exits nonzero or the process cannot be
+            started for any reason other than a missing command (for example a
+            file that is not a runnable program).
     """
     try:
         completed = subprocess.run(
@@ -180,6 +250,10 @@ def _run_tesseract(cmd: list[str], timeout: int, purpose: str) -> None:
         raise TimeoutError(
             f"Tesseract {purpose} timed out after {timeout} seconds"
         ) from exc
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise RuntimeError(f"Tesseract {purpose} could not be started: {exc}") from exc
     if completed.returncode != 0:
         stderr_text = completed.stderr.decode("utf-8", errors="replace").strip()
         if len(stderr_text) > 1000:
@@ -204,8 +278,10 @@ def tesseract_recognition(
 
     Raises:
         TesseractBinaryNotFound: If no tesseract executable can be resolved.
+        FileNotFoundError: If the command no longer exists when started.
         TimeoutError: If recognition exceeds ``timeout`` seconds.
-        RuntimeError: If tesseract exits nonzero or writes no TXT output.
+        RuntimeError: If tesseract exits nonzero, cannot be started, or writes no
+            TXT output.
     """
     command = resolve_tesseract_command()
     config_tokens = shlex.split(config or "", posix=(os.name != "nt"))
@@ -241,9 +317,9 @@ def tesseract_orientation(image: Any, timeout: int = 60) -> str:
 
     Raises:
         TesseractBinaryNotFound: If no tesseract executable can be resolved.
-        OSError: If the command cannot be started.
+        FileNotFoundError: If the command no longer exists when started.
         TimeoutError: If detection exceeds ``timeout`` seconds.
-        RuntimeError: If tesseract exits nonzero or writes no OSD output.
+        RuntimeError: If tesseract exits nonzero, cannot be started, or writes no OSD output.
     """
     command = resolve_tesseract_command()
     with tempfile.TemporaryDirectory(prefix="tess_") as workdir:

@@ -2,6 +2,16 @@
 
 User-facing changes and release history for pypdftomd.
 
+## 0.5.2 - 2026-12-09
+
+- Keep the low-confidence OCR marker on one line: percent-encode `%`, `<`, `>`, line and paragraph separators, and other control characters in the fallback image filename it names (exposed as `pypdftomd.markers.sanitize_marker_text`). Treat link targets that contain any Unicode control character or a line or paragraph separator (U+2028, U+2029) as unsupported, so their label stays plain text, as targets with ASCII control characters already were.
+- On pages whose text OCR replaces, carry over only the generated `Visual fallback` image links for unmapped glyphs, not native text lines that merely mention `unmapped_fallback`.
+- Make `pypdftomd.metadata.parse_page_range` raise `ValueError` for a range that ends above 1,000,000.
+- Harden Tesseract resolution: use `TESSERACT_CMD` only when it is a path to an existing executable file (a bare command name is looked up on `PATH`), otherwise fall back to `tesseract` on `PATH`, and never resolve the command from the current directory. A Tesseract executable that cannot start (for example, a file that is not a runnable program) now fails recognition for that page with the `ocr_timeout` warning instead of aborting the document; a `FileNotFoundError` at launch (such as a command removed after resolution) still aborts.
+- Harden the opt-in result cache: treat symlinked, non-regular, foreign-owned (POSIX) and oversized (over 256 MiB) entries as misses, create a missing cache directory with mode `0o700` on POSIX (existing directories keep their mode), and keep pruning when a cache entry's metadata file is malformed or unreadable.
+- On rotated pages, crop images that have no extractable encoded data (such as inline images on OCR-routed pages) in the displayed orientation and dimensions, as dense vector figures already were; images saved from their encoded bytes keep their stored orientation. Save the OCR visual-fallback image in the orientation OCR adopted after an orientation correction.
+- Make `--tables-output` honor `--fail-on-warning` when no report is written: the run now extracts the selected pages, exits `3` with the extraction summary on `stderr` when any page has a warning, and exits `1` when the selection has no extractable text. The written CSV files and runs without the flag are unchanged.
+
 ## 0.5.1 - 2026-12-08
 
 - Fall back from `Global\` to `Local\` directory mutexes on Windows when non-elevated accounts hit `ERROR_ACCESS_DENIED`, and overwrite locked output files atomically with `Path.replace`.
