@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -45,7 +46,7 @@ def _supported_uri(value: tuple[str, str]) -> str | None:
     if (
         kind != "string"
         or not uri.lower().startswith(("http://", "https://"))
-        or any(ord(char) < 32 or ord(char) == 127 for char in uri)
+        or any(unicodedata.category(char) in {"Cc", "Zl", "Zp"} for char in uri)
     ):
         return None
     try:

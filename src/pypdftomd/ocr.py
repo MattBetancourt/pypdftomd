@@ -19,6 +19,7 @@ from pypdftomd.markers import (
     TYPE3_FONT_WARNING,
     UNMAPPED_GLYPH_WARNING,
     neutralize_marker_lookalikes,
+    sanitize_marker_text,
 )
 from pypdftomd.metadata import (
     format_pages,
@@ -200,7 +201,10 @@ def _assemble_ocr_page_result(
                 else LOW_CONFIDENCE_MARKER_WITHOUT_IMAGE_TEMPLATE
             )
             page_parts.append(
-                template.format(conf_val=conf_val, fallback_filename=fallback_filename)
+                template.format(
+                    conf_val=conf_val,
+                    fallback_filename=sanitize_marker_text(fallback_filename),
+                )
             )
         page_parts.append(neutralize_marker_lookalikes(ocr_text))
 
@@ -450,7 +454,7 @@ def _extract_ocr_pages(
                     doc,
                     page,
                     page_number,
-                    pix,
+                    pix if adopted is None else adopted,
                     state,
                     ocr_failed,
                     OCR_PROVENANCE,

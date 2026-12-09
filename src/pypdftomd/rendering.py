@@ -140,7 +140,11 @@ def write_ocr_page_visual_fallback(
     output_file: Path | None = None,
     fallback_stem: str | None = None,
 ) -> str | None:
-    """Save an OCR-rendered page image and return a Markdown reference link."""
+    """Save an OCR-rendered page image and return a Markdown reference link.
+
+    ``pix`` is the image the recognizer read, a PyMuPDF pixmap or a PIL image
+    (both expose ``save``), so the file shows any orientation correction OCR adopted.
+    """
     if images_output is None:
         return None
     make_output_directory(images_output)
@@ -160,6 +164,29 @@ def write_ocr_page_visual_fallback(
         f"![Visual fallback for page {page_number}; inspect equations, tables, "
         f"and unreadable glyphs]({rel_path})"
     )
+
+
+def _displayed_rect(
+    page: Any, bbox: tuple[float, float, float, float] | list[float]
+) -> Any:
+    """Map a native-frame bbox to the displayed page rectangle, clamped to the page.
+
+    ``bbox`` shares the native, unrotated text/image frame. Translate to the
+    derotated page origin, rotate once, and clamp to the displayed page. The
+    origin adjustment accounts for UserUnit scaling when PyMuPDF's rotation
+    matrix uses unscaled CropBox dimensions. The result is empty when the bbox
+    lies outside the displayed page.
+    """
+    import pymupdf
+
+    native_rect = page.rect * page.derotation_matrix
+    raw_rect = pymupdf.Rect(
+        bbox[0] + native_rect.x0,
+        bbox[1] + native_rect.y0,
+        bbox[2] + native_rect.x0,
+        bbox[3] + native_rect.y0,
+    )
+    return raw_rect * page.rotation_matrix & page.rect
 
 
 def persist_page_image(
@@ -252,9 +279,10 @@ def persist_page_image(
 
     if not img_saved:
         try:
-            import pymupdf as fitz  # pymupdf is canonical; fitz is the deprecated alias
-
-            pix = render_page_pixmap(page, clip=fitz.Rect(x0, y0, x1, y1))
+            clip = _displayed_rect(page, (x0, y0, x1, y1))
+            if clip.is_empty or clip.width <= 0 or clip.height <= 0:
+                return None
+            pix = render_page_pixmap(page, clip=clip)
             # The fallback renders a pixmap, which saves as PNG: never inherit
             # the extension of the encoded-image write that failed above.
             img_path = images_output / f"{stem}.png"
@@ -287,21 +315,10 @@ def persist_vector_figure(
 ) -> str | None:
     """Render one dense vector-figure region to PNG and return its Markdown link.
 
-    ``bbox`` shares the native, unrotated text/image frame. Translate to the
-    derotated page origin, rotate once, and clamp to the displayed page before
-    rasterizing at ``dpi`` DPI. The origin adjustment accounts for UserUnit
-    scaling when PyMuPDF's rotation matrix uses unscaled CropBox dimensions.
+    ``bbox`` shares the native, unrotated text/image frame; it is mapped to the
+    displayed page rectangle before rasterizing at ``dpi`` DPI.
     """
-    import pymupdf
-
-    native_rect = page.rect * page.derotation_matrix
-    raw_rect = pymupdf.Rect(
-        bbox[0] + native_rect.x0,
-        bbox[1] + native_rect.y0,
-        bbox[2] + native_rect.x0,
-        bbox[3] + native_rect.y0,
-    )
-    rotated_rect = raw_rect * page.rotation_matrix & page.rect
+    rotated_rect = _displayed_rect(page, bbox)
     if rotated_rect.is_empty or rotated_rect.width <= 0 or rotated_rect.height <= 0:
         return None
 

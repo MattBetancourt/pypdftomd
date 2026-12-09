@@ -925,7 +925,7 @@ def _finish_flow_page(
         if image_context is not None:
             reference = _visual_fallback(image_context, geometry.page_number)
             if reference:
-                chunks.append(reference)
+                chunks.append(_ImageReference(reference))
     return PageResult(
         page_number=geometry.page_number,
         text="\n\n".join(chunk for chunk in (*prefixes, *chunks) if chunk).strip(),

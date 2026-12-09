@@ -213,9 +213,9 @@ def _page_has_recoverable_text(page: PageResult) -> bool:
     return has_extracted_content("\n".join(lines))
 
 
-def _preserve_ocr_fallback_line(line: str) -> bool:
-    """Keep embedded warnings and glyph fallback references through OCR replacement."""
-    return line.startswith("<!-- extraction-warning") or "unmapped_fallback" in line
+def _is_unmapped_fallback_link(line: str) -> bool:
+    """Return whether a generated image reference is a glyph fallback link."""
+    return line.startswith("![Visual fallback") and "_unmapped_fallback.png" in line
 
 
 def _merge_ocr(
@@ -231,9 +231,17 @@ def _merge_ocr(
         if _is_failed_ocr_page(ocr.text):
             merged.append(replace(page, text=_keep_embedded_text(page.text, ocr.text)))
             continue
-        preserved = "\n\n".join(
-            line for line in page.text.splitlines() if _preserve_ocr_fallback_line(line)
+        generated = Counter(
+            link for link in page._image_references if _is_unmapped_fallback_link(link)
         )
+        kept_lines: list[str] = []
+        for line in page.text.splitlines():
+            if line.startswith("<!-- extraction-warning"):
+                kept_lines.append(line)
+            elif generated[line]:
+                generated[line] -= 1
+                kept_lines.append(line)
+        preserved = "\n\n".join(kept_lines)
         if has_extracted_content(ocr.text):
             ocr = replace(ocr, text=_restore_native_headings(page.text, ocr.text))
         elif not (
@@ -244,7 +252,7 @@ def _merge_ocr(
             merged.append(replace(page, provenance="ocr"))
             continue
         preserved_references = tuple(
-            link for link in page._image_references if _preserve_ocr_fallback_line(link)
+            link for link in page._image_references if _is_unmapped_fallback_link(link)
         )
         merged.append(
             replace(
