@@ -708,6 +708,7 @@ def _read_document_lines(
                     furniture_height = native_page_height(page)
                 except Exception:
                     furniture_height = None
+                    furniture.failed = True
             for b in d.get("blocks", []):
                 if b.get("type", BlockType.TEXT) != BlockType.TEXT:
                     continue

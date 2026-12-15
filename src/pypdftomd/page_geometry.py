@@ -33,6 +33,7 @@ from pypdftomd.page_model import (
 )
 from pypdftomd.types import BlockType
 from pypdftomd.vector_art import (
+    DEFAULT_VECTOR_OP_CAP,
     detect_dense_vector_figures,
     scan_dense_artwork,
 )
@@ -636,6 +637,7 @@ def read_page_geometry(
             for block in blocks
         ],
         style=True,
+        op_cap=DEFAULT_VECTOR_OP_CAP,
     )
 
     chars: list[Char] = []

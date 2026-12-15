@@ -422,7 +422,7 @@ def _extract_ocr_pages(
                                 failure_types=ocr_failure_exceptions,
                                 ocr_timeout=ocr_timeout,
                             )
-                            if _is_weak_ocr_state(state, True):
+                            if _is_weak_ocr_state(state, state[3]):
                                 for retry_template in PSM_RETRY_CONFIGS:
                                     retry_config = retry_template.format(dpi=ocr_dpi)
                                     try:

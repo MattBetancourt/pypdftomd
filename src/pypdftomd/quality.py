@@ -141,17 +141,24 @@ def is_tabular_page(
         # Check for rows with 3 or more distinct horizontal columns
         sorted_boxes = sorted(line_bboxes, key=lambda b: b[1])
         three_col_row_count = 0
+        visited: set[int] = set()
         for i, b1 in enumerate(sorted_boxes):
+            if i in visited:
+                continue
             cy1 = (b1[1] + b1[3]) / 2.0
             h1 = max(1.0, b1[3] - b1[1])
             row_items = [b1]
-            for b2 in sorted_boxes[i + 1 :]:
+            row_indices = [i]
+            for j, b2 in enumerate(sorted_boxes[i + 1 :], start=i + 1):
+                if j in visited:
+                    continue
                 if b2[1] > b1[3] + 15:
                     break
                 cy2 = (b2[1] + b2[3]) / 2.0
                 h2 = max(1.0, b2[3] - b2[1])
                 if abs(cy1 - cy2) <= max(3.0, 0.45 * min(h1, h2)):
                     row_items.append(b2)
+                    row_indices.append(j)
             if len(row_items) >= 3:
                 # Ensure they are horizontally separated columns
                 sorted_row = sorted(row_items, key=lambda b: b[0])
@@ -162,6 +169,7 @@ def is_tabular_page(
                         distinct_cols += 1
                         last_x1 = box[2]
                 if distinct_cols >= 3:
+                    visited.update(row_indices)
                     three_col_row_count += 1
 
         if three_col_row_count >= 2:

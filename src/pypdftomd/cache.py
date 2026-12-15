@@ -66,6 +66,7 @@ _CACHE_LEGACY_MAX_AGE_SECONDS: int = 7 * 24 * 3600
 # Orphaned ``put`` temp files are named ``<key>_<random>.tmp`` (mkstemp
 # ``prefix=f"{key}_"``, ``suffix=".tmp"``). Keys are blake2b
 # ``digest_size=32`` hex digests, i.e. exactly 64 hex chars.
+_KEY_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{64}$")
 _TMP_ENTRY_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{64}_.*\.tmp$")
 _LEGACY_ENTRY_RE: re.Pattern[str] = re.compile(r"^[0-9a-f]{64}\.md$")
 # Namespaced entries are ``pypdftomd-<key>.md``; only that exact shape is pruned.
@@ -373,6 +374,8 @@ class ResultCache:
         """
         if not self._enabled():
             return None
+        if not isinstance(key, str) or not _KEY_RE.fullmatch(key):
+            return None
         try:
             data: bytes | None = None
             # Namespaced entries first, then legacy un-namespaced entries.
@@ -411,7 +414,11 @@ class ResultCache:
             key: The cache key hex string.
             markdown: The extraction result markdown to cache.
         """
-        if not self._enabled() or not self._ensure_dir():
+        if not self._enabled():
+            return
+        if not isinstance(key, str) or not _KEY_RE.fullmatch(key):
+            return
+        if not self._ensure_dir():
             return
         try:
             entry_path = self._entry_path(key)
@@ -456,7 +463,10 @@ class ResultCache:
             if not _TMP_ENTRY_RE.match(tmp_path.name):
                 continue
             try:
-                if now - tmp_path.stat().st_mtime > _CACHE_TMP_MAX_AGE_SECONDS:
+                info = tmp_path.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                if now - info.st_mtime > _CACHE_TMP_MAX_AGE_SECONDS:
                     tmp_path.unlink()
             except OSError:
                 pass
@@ -485,7 +495,10 @@ class ResultCache:
             if not _LEGACY_ENTRY_RE.match(name):
                 continue
             try:
-                if now - legacy_path.stat().st_mtime > _CACHE_LEGACY_MAX_AGE_SECONDS:
+                info = legacy_path.lstat()
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                if now - info.st_mtime > _CACHE_LEGACY_MAX_AGE_SECONDS:
                     legacy_path.unlink()
             except OSError:
                 pass
@@ -517,7 +530,10 @@ class ResultCache:
                 key = md_path.stem.removeprefix("pypdftomd-")
                 meta_path = self._meta_path(key)
                 try:
-                    ts = md_path.stat().st_mtime
+                    info = md_path.lstat()
+                    if not stat.S_ISREG(info.st_mode):
+                        continue
+                    ts = info.st_mtime
                 except OSError:
                     continue
                 try:

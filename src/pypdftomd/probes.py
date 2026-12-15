@@ -98,7 +98,11 @@ def find_in_pdf(
         msg = "--find query must not be empty."
         raise ValueError(msg)
     require_positive_int(max_matches, "max_matches")
-    if isinstance(context_chars, bool) or context_chars < 0:
+    if (
+        isinstance(context_chars, bool)
+        or not isinstance(context_chars, int)
+        or context_chars < 0
+    ):
         msg = f"context_chars must be a non-negative integer, got {context_chars!r}."
         raise ValueError(msg)
 
