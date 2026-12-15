@@ -331,6 +331,7 @@ def build_extraction_assessment(
     for page_number, page in indexed_pages:
         pages_done += 1
         page_count = page_number
+        image_info_failed = False
         try:
             diagnostics = page_type3_font_diagnostics(page, document)
             if diagnostics:
@@ -351,7 +352,6 @@ def build_extraction_assessment(
                 dense_image_pages.append(page_number)
 
             images: list[Any] = []
-            image_info_failed = False
             dense_image_only = False
             if char_count == 0:
                 # Images only decide image-only versus blank pages, so pages
@@ -449,7 +449,8 @@ def build_extraction_assessment(
             ):
                 unmapped_glyph_pages.append(page_number)
         except Exception as exc:
-            assessment_failed_pages.append(page_number)
+            if not image_info_failed and page_number not in assessment_failed_pages:
+                assessment_failed_pages.append(page_number)
             emit_warning(
                 logger,
                 f"[extract_pdf_text] Assessment failed for page {page_number}: "

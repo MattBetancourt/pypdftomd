@@ -2,6 +2,17 @@
 
 User-facing changes and release history for pypdftomd.
 
+## 0.5.3 - 2026-12-14
+
+- Raise the minimum Pillow dependency from `>=12.0,<14` to `>=13.0,<14` to drop vulnerable Pillow 12.x image decoders.
+- Apply the same 5,000-op dense-vector cap to glyph-evidence replay during normal extraction that `--analyze` uses, so dense-vector pages with suspect glyphs or math fonts do not stall.
+- Harden the opt-in result cache: require 64-character hex keys in `ResultCache.get()` and `ResultCache.put()` so malformed keys cannot escape `cache_dir`, and check entries with `lstat()` during pruning and stale-file sweeps so symlinks are not followed.
+- Fix two page-assembly bugs: when a partially overlapping heading is rejected, release its words back into visual order with any wrapped followers, and return `None` when paragraph-line staging fails so the `paragraph_evidence_failure` fallback runs.
+- Stop `is_tabular_page` from counting a single 4+-column horizontal strip as multiple 3-column rows, and mark running header/footer detection as failed if reading a page's height raises during the font pre-pass.
+- In Tesseract OCR, skip extra PSM retries after orientation recovery when TSV confidence is unmeasured, and return `"unknown"` from `tesseract_binary_version` when `tesseract --version` exits non-zero.
+- Deduplicate page numbers in `assessment_failed_pages` when both image inspection and a later assessment step fail on the same page.
+- Make `find_in_pdf` reject non-integer `context_chars` values (such as floats) with `ValueError`.
+
 ## 0.5.2 - 2026-12-09
 
 - Keep the low-confidence OCR marker on one line: percent-encode `%`, `<`, `>`, line and paragraph separators, and other control characters in the fallback image filename it names (exposed as `pypdftomd.markers.sanitize_marker_text`). Treat link targets that contain any Unicode control character or a line or paragraph separator (U+2028, U+2029) as unsupported, so their label stays plain text, as targets with ASCII control characters already were.

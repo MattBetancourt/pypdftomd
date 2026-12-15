@@ -15,10 +15,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
+_REQUIRE_CONTRACT_TESTS = bool(
+    os.environ.get("PYPDFTOMD_REQUIRE_CONTRACT_TESTS") or os.environ.get("CI")
+)
+
 try:
     import pymupdf
+
     import pypdftomd
 except ModuleNotFoundError:  # pragma: no cover - bare non-wheel environment
+    if _REQUIRE_CONTRACT_TESTS:
+        raise
     pymupdf = None
     pypdftomd = None
 
@@ -140,6 +147,122 @@ class PublicSmokeContractTests(unittest.TestCase):
             encoding="utf-8",
         )
         self.assertEqual(proc.stdout.strip(), f"pypdftomd {pypdftomd.__version__}")
+
+    def test_cli_json_schema_v1(self) -> None:
+        assert pypdftomd is not None
+        pdf = self.work / "json_mode.pdf"
+        _build_text_pdf(pdf)
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pypdftomd",
+                "--json",
+                "--workers",
+                "1",
+                "--no-cache",
+                str(pdf),
+            ],
+            cwd=self.work,
+            env=self.env,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertEqual(payload["version"], pypdftomd.__version__)
+        self.assertIn("Quarterly Overview", payload["markdown"])
+        self.assertFalse(payload["has_warnings"])
+        self.assertEqual(payload["pages_with_warnings"], [])
+
+    def test_cli_invalid_args_exit_code_2_no_writes(self) -> None:
+        before = sorted(p.name for p in self.work.iterdir())
+        proc = subprocess.run(
+            [sys.executable, "-m", "pypdftomd", "--definitely-not-a-flag"],
+            cwd=self.work,
+            env=self.env,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        self.assertEqual(proc.returncode, 2)
+        after = sorted(p.name for p in self.work.iterdir())
+        self.assertEqual(after, before)
+
+    def test_cli_batch_output_dir(self) -> None:
+        in_dir = self.work / "inputs"
+        out_dir = self.work / "outputs"
+        in_dir.mkdir()
+        _build_text_pdf(in_dir / "a.pdf")
+        _build_bordered_table_pdf(in_dir / "b.pdf")
+
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pypdftomd",
+                "--workers",
+                "1",
+                "--no-cache",
+                "--output-dir",
+                str(out_dir),
+                str(in_dir / "a.pdf"),
+                str(in_dir / "b.pdf"),
+            ],
+            cwd=self.work,
+            env=self.env,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        md_files = sorted(out_dir.glob("*.md"))
+        self.assertEqual(len(md_files), 2)
+        a_files = sorted(out_dir.glob("a*.md"))
+        b_files = sorted(out_dir.glob("b*.md"))
+        self.assertEqual(len(a_files), 1)
+        self.assertEqual(len(b_files), 1)
+        self.assertIn("Quarterly Overview", a_files[0].read_text(encoding="utf-8"))
+        self.assertIn(
+            "| Region | Quarter | Revenue |",
+            b_files[0].read_text(encoding="utf-8"),
+        )
+
+    def test_cli_tables_output_and_fail_on_warning(self) -> None:
+        pdf = self.work / "table_export.pdf"
+        tables_dir = self.work / "tables"
+        _build_bordered_table_pdf(pdf)
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pypdftomd",
+                "--workers",
+                "1",
+                "--no-cache",
+                "--tables-output",
+                str(tables_dir),
+                "--fail-on-warning",
+                str(pdf),
+            ],
+            cwd=self.work,
+            env=self.env,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+        )
+        csv_files = sorted(tables_dir.glob("*.csv"))
+        self.assertEqual(len(csv_files), 1)
+        self.assertIn(str(csv_files[0]), proc.stdout)
+        csv_text = csv_files[0].read_text(encoding="utf-8")
+        self.assertIn("Region,Quarter,Revenue", csv_text)
+        self.assertIn("North,Q1,120", csv_text)
 
 
 if __name__ == "__main__":

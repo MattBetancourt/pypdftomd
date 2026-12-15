@@ -692,6 +692,9 @@ def _render_flow_page(
                         prefix="#" * (tier + 1) + " ",
                     )
                     continue
+                # Partial ownership falls back to the ordinary per-piece path;
+                # never suppress un-emitted followers of a rejected heading.
+                absorbed.difference_update(covered)
             # A preceding number or following wrapped line is emitted only by
             # its owning heading; coverage is credited when that heading emits.
             available -= absorbed
@@ -967,7 +970,7 @@ def _staged_lines(
     flow: FlowLayout | None,
     headings: FlowHeadings | None,
     visual: VisualLayout | None = None,
-) -> dict[tuple[int, int], ParagraphLine]:
+) -> dict[tuple[int, int], ParagraphLine] | None:
     if headings is not None:
         return headings.lines
     try:
@@ -979,7 +982,7 @@ def _staged_lines(
             analysis.geometry.page_number,
             exc_info=True,
         )
-        return {}
+        return None
 
 
 def _flow_image_info(

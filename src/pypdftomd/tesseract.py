@@ -131,7 +131,10 @@ def tesseract_binary_version() -> str:
             capture_output=True,
             text=True,
             timeout=5,
+            check=False,
         )
+        if proc.returncode != 0:
+            return "unknown"
         output = (proc.stdout or "") + (proc.stderr or "")
         lines = output.strip().splitlines()
         if not lines:
