@@ -2,6 +2,14 @@
 
 User-facing changes and release history for pypdftomd.
 
+## 0.6.0 - 2026-12-17
+
+- Bundle the MIT-licensed agent skill (`pypdftomd/skill/SKILL.md`) in the package and print it with standalone `pypdftomd --skill` (exits `0`).
+- Base `--analyze` and `--ocr-fallback` routing on the same post-glyph-recovery text-layer view, and make `--analyze` and `--metadata` honor `--no-heuristics`. Under `--ocr-fallback`, pages with isolated unmapped glyphs on readable prose or math stay native; broadly unmapped pages (`> 5%` suspect characters or no readable words) route to local OCR with an updated `unmapped_glyphs` warning.
+- Validate `--pages` before dispatch (rejecting non-ASCII or oversized digits) and reject unused output-path flags (`-o`, `--output-dir`, `--images-output`, `--contact-sheet`) on `--render-pages` and inspection modes (`--metadata`, `--analyze`, `--list-images`, `--find`, `--toc`); both now exit `2`.
+- Print `Wrote <path>` for files saved under `--images-output` and list them under `artifacts.images` in `--json` output. Emit at most one visual-fallback PNG per page when both unmapped-glyph and OCR fallbacks apply.
+- Update `skills/pypdftomd/SKILL.md` (version stamp, `--skill` fallback on version mismatch, `uvx pypdftomd@latest`, comma-separated `--pages`, `<!-- Page N -->` markers, and figure-rendering notes) and `docs/behavior-and-limits.md` for the updated unmapped-glyph OCR routing.
+
 ## 0.5.3 - 2026-12-14
 
 - Raise the minimum Pillow dependency from `>=12.0,<14` to `>=13.0,<14` to drop vulnerable Pillow 12.x image decoders.

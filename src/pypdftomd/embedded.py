@@ -62,6 +62,7 @@ def process_embedded_chunk(
     heading_base_size: float | None = None,
     sidebar_headings: frozenset[SidebarHeading] = frozenset(),
     furniture: FurnitureKeys | None = None,
+    emit_unmapped_fallback: bool = True,
 ) -> list[PageResult]:
     """Worker function to extract embedded text and images from a chunk of pages.
 
@@ -131,6 +132,7 @@ def process_embedded_chunk(
                         pdf_path=pdf_path,
                         images_output=images_output,
                         output_file=output_file,
+                        emit_unmapped_fallback=emit_unmapped_fallback,
                     )
                     if images_output is not None
                     else None
@@ -340,6 +342,7 @@ def read_embedded_pages(
     collect_tables: bool = False,
     *,
     on_progress: ProgressCallback | None = None,
+    emit_unmapped_fallback: bool = True,
 ) -> list[PageResult]:
     """Extract embedded pages without the locked-PDF check.
 
@@ -389,6 +392,7 @@ def read_embedded_pages(
         "sidebar_headings": sidebar_headings,
         "furniture": furniture,
         "fast": fast,
+        "emit_unmapped_fallback": emit_unmapped_fallback,
     }
     if collect_tables:
         return list(

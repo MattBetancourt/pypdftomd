@@ -5,6 +5,10 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import Counter
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable
 
 TABULAR_HEADER_PATTERN = re.compile(
     r"\b("
@@ -322,12 +326,98 @@ def has_readable_words(text: str, min_run: int = 4) -> bool:
     return bool(re.search(rf"[^\W\d_]{{{min_run},}}", text))
 
 
+UNMAPPED_GLYPH_OCR_RATIO: float = 0.05
+
+
+def _is_suspect_unmapped_char(c: str) -> bool:
+    """Return True if ``c`` is U+FFFD, a non-whitespace control, or a surrogate."""
+    cp = ord(c)
+    if cp == 0xFFFD:
+        return True
+    if 8 <= cp <= 13:
+        return False
+    return cp < 0x20 or 0x7F <= cp <= 0x9F or 0xD800 <= cp <= 0xDFFF
+
+
+def routing_text(lines: Iterable[str]) -> str:
+    """Join text-layer lines into the one text view every OCR routing signal scores.
+
+    Each line is stripped and empty lines are dropped, so trailing blanks,
+    wrapping and blank separators cannot move a routing density. Preflight
+    assessment and runtime extraction both build their lines from the page's
+    text-layer spans and pass them here, never rendered Markdown, so the
+    readable-word, corruption and broadly-unmapped checks see the same text.
+    """
+    return "\n".join(stripped for line in lines if (stripped := line.strip()))
+
+
+def is_broadly_unmapped(text: str) -> bool:
+    """Return True when page text has no readable words or excessive unmapped glyphs.
+
+    Strips Markdown image links before checking for readable words and
+    comparing the density of suspect unmapped characters (``U+FFFD``,
+    non-whitespace control characters outside ``8..13``, C1 controls
+    ``0x7F..0x9F``, and surrogates ``0xD800..0xDFFF``) against
+    :data:`UNMAPPED_GLYPH_OCR_RATIO`. The density counts over the
+    non-whitespace characters (suspect controls included), so spacing and
+    line wrapping cannot move it.
+    """
+    clean = _MARKDOWN_IMAGE_RE.sub("", text).strip()
+    if not clean or not has_readable_words(clean):
+        return True
+    suspect_count = 0
+    visible_count = 0
+    for char, count in Counter(clean).items():
+        if _is_suspect_unmapped_char(char):
+            suspect_count += count
+            visible_count += count
+        elif not char.isspace():
+            visible_count += count
+    return (suspect_count / visible_count) > UNMAPPED_GLYPH_OCR_RATIO
+
+
+def should_route_page_to_ocr(
+    *,
+    has_meaningful_text: bool,
+    has_readable_words: bool,
+    is_corrupted: bool,
+    has_unsafe_type3: bool,
+    has_unmapped_glyphs: bool,
+    is_broadly_unmapped: bool,
+    has_images: bool = True,
+    exclude_blank: bool = False,
+    no_heuristics: bool = False,
+) -> bool:
+    """Return whether a single page should be routed to local OCR.
+
+    Shared routing predicate for both preflight assessment and runtime OCR
+    fallback. Deterministic font triggers (unsafe Type3 fonts and broadly
+    unmapped pages) stay active even when ``no_heuristics=True``. Pages with
+    isolated unmapped glyphs on readable text abstain from full-page OCR.
+    When ``exclude_blank=True``, textless pages without images are treated as
+    blank rather than needing OCR.
+    """
+    if not has_meaningful_text:
+        return has_images if exclude_blank else True
+    if has_unsafe_type3:
+        return True
+    if has_unmapped_glyphs and is_broadly_unmapped:
+        return True
+    if not no_heuristics and (not has_readable_words or is_corrupted):
+        return True
+    return False
+
+
 __all__ = [
     "FINANCIAL_NUMERIC_ROW_PATTERN",
     "NUMERIC_RANGE_ROW_PATTERN",
     "TABULAR_HEADER_PATTERN",
+    "UNMAPPED_GLYPH_OCR_RATIO",
     "has_meaningful_text",
     "has_readable_words",
+    "is_broadly_unmapped",
     "is_tabular_page",
     "is_text_corrupted",
+    "routing_text",
+    "should_route_page_to_ocr",
 ]

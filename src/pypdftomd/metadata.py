@@ -5,14 +5,21 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
-from pypdftomd.font_semantics import count_unresolved_glyph_blocks
+from pypdftomd.font_semantics import inspect_unresolved_glyphs
 from pypdftomd.fonts import page_type3_font_diagnostics
-from pypdftomd.quality import is_tabular_page
+from pypdftomd.quality import (
+    has_readable_words,
+    is_broadly_unmapped,
+    is_tabular_page,
+    is_text_corrupted,
+    routing_text,
+    should_route_page_to_ocr,
+)
 from pypdftomd.stderr_warnings import emit_warning
 from pypdftomd.vector_art import scan_dense_artwork
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Collection, Iterable, Sequence
+    from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
     from pathlib import Path
 
     from pypdftomd.types import PageResult
@@ -39,6 +46,8 @@ class Assessment(TypedDict):
     type3_pages: list[int]
     unsafe_type3_pages: list[int]
     unmapped_glyph_pages: list[int]
+    severe_unmapped_glyph_pages: list[int]
+    corrupted_text_pages: list[int]
     tabular_pages: list[int]
     tabular_pages_needing_visual_verification: list[int]
     image_only_pages: list[int]
@@ -87,6 +96,68 @@ def format_pages(
 _MAX_UNBOUNDED_PAGE_NUMBER = 1_000_000
 
 
+def _is_ascii_digits(text: str) -> bool:
+    """Return True if ``text`` is a non-empty string of ASCII decimal digits."""
+    return text.isascii() and text.isdigit()
+
+
+def _page_number_from_digits(text: str, kind: str) -> int:
+    """Convert ASCII digits to an int, rejecting strings too long to convert.
+
+    Raises:
+        ValueError: If the interpreter refuses to convert a digit string that long.
+    """
+    try:
+        return int(text)
+    except ValueError:
+        raise ValueError(f"Invalid page {kind}: too many digits.") from None
+
+
+def _iter_page_range_segments(value: str) -> Iterator[tuple[int, int, str, bool]]:
+    """Validate and yield ``(start, end, segment, is_range)`` for each entry.
+
+    Raises:
+        ValueError: If any entry is empty, malformed, non-positive, inverted, or
+            has more digits than the interpreter converts.
+    """
+    for raw_segment in value.split(","):
+        segment = raw_segment.strip()
+        if not segment:
+            raise ValueError("Page ranges cannot contain empty entries.")
+        if "-" in segment:
+            start_text, end_text = segment.split("-", maxsplit=1)
+            if not _is_ascii_digits(start_text) or not _is_ascii_digits(end_text):
+                raise ValueError(f"Invalid page range: {segment!r}")
+            start = _page_number_from_digits(start_text, "range")
+            end = _page_number_from_digits(end_text, "range")
+            if start < 1 or end < start:
+                raise ValueError(f"Invalid page range: {segment!r}")
+            yield start, end, segment, True
+        elif _is_ascii_digits(segment):
+            page = _page_number_from_digits(segment, "number")
+            if page < 1:
+                raise ValueError(f"Invalid page number: {segment!r}")
+            yield page, page, segment, False
+        else:
+            raise ValueError(f"Invalid page number: {segment!r}")
+
+
+def validate_page_range_syntax(value: str) -> None:
+    """Validate 1-indexed page-range syntax without expanding ranges.
+
+    Args:
+        value: Comma-separated string of 1-indexed page numbers and/or ranges
+            (e.g., '1-3,5,8-10').
+
+    Raises:
+        ValueError: If the syntax is empty, malformed, contains non-positive
+            page numbers, contains an inverted range, or has a number with
+            more digits than the interpreter converts.
+    """
+    for _ in _iter_page_range_segments(value):
+        pass
+
+
 def parse_page_range(value: str) -> list[int]:
     """Parse a 1-indexed page specification such as ``1-3,5``.
 
@@ -112,35 +183,19 @@ def _parse_page_range(value: str, *, page_count: int | None) -> list[int]:
         ValueError: If the selection is invalid or exceeds the document bounds.
     """
     pages: set[int] = set()
-    for segment in value.split(","):
-        segment = segment.strip()
-        if not segment:
-            raise ValueError("Page ranges cannot contain empty entries.")
-        if "-" in segment:
-            start_text, end_text = segment.split("-", maxsplit=1)
-            if not start_text.isdigit() or not end_text.isdigit():
-                raise ValueError(f"Invalid page range: {segment!r}")
-            start, end = int(start_text), int(end_text)
-            if start < 1 or end < start:
-                raise ValueError(f"Invalid page range: {segment!r}")
-            if page_count is not None and end > page_count:
-                raise ValueError(
-                    f"Requested page(s) {end} exceed the document's {page_count} page(s)."
-                )
+    for start, end, segment, is_range in _iter_page_range_segments(value):
+        if page_count is not None and end > page_count:
+            raise ValueError(
+                f"Requested page(s) {end} exceed the document's {page_count} page(s)."
+            )
+        if is_range:
             if page_count is None and end > _MAX_UNBOUNDED_PAGE_NUMBER:
                 raise ValueError(
                     f"Page range {segment!r} exceeds {_MAX_UNBOUNDED_PAGE_NUMBER} pages."
                 )
             pages.update(range(start, end + 1))
-        elif segment.isdigit() and int(segment) >= 1:
-            page = int(segment)
-            if page_count is not None and page > page_count:
-                raise ValueError(
-                    f"Requested page(s) {page} exceed the document's {page_count} page(s)."
-                )
-            pages.add(page)
         else:
-            raise ValueError(f"Invalid page number: {segment!r}")
+            pages.add(start)
     return sorted(pages)
 
 
@@ -257,6 +312,7 @@ def build_extraction_assessment(
     *,
     pages: Sequence[int] | None = None,
     on_page: Callable[[int, int, int], None] | None = None,
+    no_heuristics: bool = False,
 ) -> Assessment:
     """Summarize local font, tabular layout, and provenance risks without inferring a font map.
 
@@ -273,6 +329,9 @@ def build_extraction_assessment(
         on_page: Optional per-assessed-page progress callback invoked as
             ``on_page(page_number, pages_done, pages_total)`` with the
             document page number. Reporting only; never affects routing.
+        no_heuristics: Apply the routing that ``--ocr-fallback
+            --no-heuristics`` performs: corrupted and wordless pages no
+            longer feed ``routing``. The per-signal page lists are unchanged.
 
     Returns:
         A dictionary of extraction assessment keys (all page lists are
@@ -283,11 +342,17 @@ def build_extraction_assessment(
             - 'unsafe_type3_pages': Pages with Type 3 fonts lacking ToUnicode maps.
             - 'unmapped_glyph_pages': Pages whose extraction warns about
               unmapped glyphs (rendered-glyph evidence, as in extraction).
+            - 'severe_unmapped_glyph_pages': Subset of ``unmapped_glyph_pages``
+              whose text is broadly unmapped or lacks readable words and
+              therefore routes to full-page OCR.
+            - 'corrupted_text_pages': Pages whose embedded text fails
+              corruption checks (excessive CID codes, replacement characters,
+              private-use/control characters, or low alphanumeric density).
             - 'tabular_pages': Pages classified as tabular columnar layout.
             - 'tabular_pages_needing_visual_verification': Tabular pages to eyeball
               against a render (eyeball, not OCR — never in the routing set).
             - 'image_only_pages': Zero embedded chars but raster images present.
-            - 'low_text_pages': Fewer than 50 embedded chars (photo/caption pages).
+            - 'low_text_pages': Non-empty embedded text lacking readable words.
             - 'assessment_failed_pages': Pages whose inspection raised; routed to
               OCR conservatively.
             - 'dense_vector_pages': Pages with dense vector artwork.
@@ -313,6 +378,8 @@ def build_extraction_assessment(
     blank_pages: list[int] = []  # internal: feeds the verdict, not returned
     assessment_failed_pages: list[int] = []
     unmapped_glyph_pages: list[int] = []
+    severe_unmapped_glyph_pages: list[int] = []
+    corrupted_text_pages: list[int] = []
     dense_vector_pages: list[int] = []
     dense_image_pages: list[int] = []
     selected_pages: list[int] | None = (
@@ -344,6 +411,32 @@ def build_extraction_assessment(
             page_text, blocks, raw_dict = _page_text_views(page)
             clean_text = page_text.strip()
             char_count = len(clean_text)
+            layer_text = routing_text(
+                "".join(
+                    str(span.get("text", ""))
+                    for span in line.get("spans") or ()
+                    if isinstance(span, dict)
+                )
+                for block in raw_dict.get("blocks") or ()
+                if isinstance(block, dict)
+                for line in block.get("lines") or ()
+                if isinstance(line, dict)
+            ) or routing_text(clean_text.splitlines())
+
+            # Unmapped-glyph scan: the shared read above keeps flags=0, which
+            # disables MuPDF's default suppression of unmapped glyphs and
+            # surfaces them as U+FFFD. The page is flagged exactly when
+            # extraction would warn: the same rendered-glyph evidence decides,
+            # and only pages with a suspect character run the device pass.
+            # The pass aborts past 5000 vector ops like is_dense_vector_page
+            # and fails closed to its suspect-block count. Glyphs it recovers
+            # read as their recovered text, as they do in extraction, before
+            # any routing signal scores the layer.
+            unresolved_blocks, recovered_lines = inspect_unresolved_glyphs(
+                page, document, raw_dict.get("blocks") or [], op_cap=5000
+            )
+            if recovered_lines is not None:
+                layer_text = routing_text(recovered_lines) or layer_text
 
             artwork = scan_dense_artwork(page)
             if artwork.dense_vector:
@@ -387,10 +480,13 @@ def build_extraction_assessment(
 
             if char_count == 0 and has_images:
                 image_only_pages.append(page_number)
-            elif 0 < char_count < 50:
+            elif char_count > 0 and not has_readable_words(layer_text):
                 low_text_pages.append(page_number)
             elif char_count == 0 and not has_images and not image_info_failed:
                 blank_pages.append(page_number)
+
+            if char_count > 0 and is_text_corrupted(layer_text):
+                corrupted_text_pages.append(page_number)
 
             # get_textpage(flags=0) disables TEXT_MEDIABOX_CLIP, so off-mediabox
             # text can emit inverted FZ_EMPTY_RECT sentinels (x1 < x0 or y1 < y0).
@@ -437,17 +533,10 @@ def build_extraction_assessment(
             if is_tabular_page(page_text, line_bboxes, line_texts=line_texts):
                 tabular_pages.append(page_number)
                 tabular_pages_needing_visual_verification.append(page_number)
-            # Unmapped-glyph scan: the shared read above keeps flags=0, which
-            # disables MuPDF's default suppression of unmapped glyphs and
-            # surfaces them as U+FFFD. The page is flagged exactly when
-            # extraction would warn: the same rendered-glyph evidence decides,
-            # and only pages with a suspect character run the device pass.
-            # The pass aborts past 5000 vector ops like is_dense_vector_page
-            # and fails closed to its suspect-block count.
-            if count_unresolved_glyph_blocks(
-                page, document, raw_dict.get("blocks") or [], op_cap=5000
-            ):
+            if unresolved_blocks:
                 unmapped_glyph_pages.append(page_number)
+                if is_broadly_unmapped(layer_text):
+                    severe_unmapped_glyph_pages.append(page_number)
         except Exception as exc:
             if not image_info_failed and page_number not in assessment_failed_pages:
                 assessment_failed_pages.append(page_number)
@@ -473,6 +562,8 @@ def build_extraction_assessment(
         "type3_pages": type3_pages,
         "unsafe_type3_pages": unsafe_type3_pages,
         "unmapped_glyph_pages": unmapped_glyph_pages,
+        "severe_unmapped_glyph_pages": severe_unmapped_glyph_pages,
+        "corrupted_text_pages": corrupted_text_pages,
         "tabular_pages": tabular_pages,
         "tabular_pages_needing_visual_verification": tabular_pages_needing_visual_verification,
         "image_only_pages": image_only_pages,
@@ -482,12 +573,17 @@ def build_extraction_assessment(
         "dense_image_pages": dense_image_pages,
         "type3_fonts": type3_fonts,
     }
-    assessment["routing"] = classify_pdf(assessment, blank_pages=blank_pages)
+    assessment["routing"] = classify_pdf(
+        assessment, blank_pages=blank_pages, no_heuristics=no_heuristics
+    )
     return assessment
 
 
 def classify_pdf(
-    assessment: Assessment | dict[str, Any], *, blank_pages: Collection[int] = ()
+    assessment: Assessment | dict[str, Any],
+    *,
+    blank_pages: Collection[int] = (),
+    no_heuristics: bool = False,
 ) -> RoutingVerdict:
     """Return a single routing verdict from an extraction assessment.
 
@@ -498,9 +594,12 @@ def classify_pdf(
     the signals behind the verdict so callers can explain the routing
     decision. Only OCR-driving signals feed ``pages_needing_ocr``
     (``image_only_pages``, ``unsafe_type3_pages``,
-    ``unmapped_glyph_pages``, ``low_text_pages``,
-    ``assessment_failed_pages``); ``tabular_pages_needing_visual_verification``
-    only appends a reason on an otherwise ``text_based`` verdict.
+    ``severe_unmapped_glyph_pages`` — falling back to ``unmapped_glyph_pages``
+    only when ``severe_unmapped_glyph_pages`` is omitted from a manual
+    assessment dict — ``low_text_pages``, ``corrupted_text_pages``, and
+    ``assessment_failed_pages``); isolated ``unmapped_glyph_pages`` and
+    ``tabular_pages_needing_visual_verification`` only append advisory reasons
+    on an otherwise ``text_based`` verdict.
 
     A blank page (``blank_pages``: neither text nor images, found by
     successful inspection) is left out
@@ -521,6 +620,9 @@ def classify_pdf(
             to empty).
         blank_pages: 1-indexed pages with neither text nor images, left
             out of the verdict. Not part of the assessment mapping.
+        no_heuristics: Route as ``--ocr-fallback --no-heuristics`` does:
+            ``low_text_pages`` and ``corrupted_text_pages`` neither route a
+            page nor appear in ``reasons``.
 
     Returns:
         dict[str, Any]: Mapping with ``verdict`` (``text_based``,
@@ -528,18 +630,58 @@ def classify_pdf(
         1-indexed page numbers), ``confidence`` (0.0–1.0), and
         ``reasons`` (signal names driving the verdict).
     """
-    ocr_pages: set[int] = set()
+    image_only = set(assessment.get("image_only_pages") or ())
+    unsafe_type3 = set(assessment.get("unsafe_type3_pages") or ())
+    unmapped_all = set(assessment.get("unmapped_glyph_pages") or ())
+    has_severe_key = "severe_unmapped_glyph_pages" in assessment
+    severe_unmapped = (
+        set(assessment.get("severe_unmapped_glyph_pages") or ())
+        if has_severe_key
+        else unmapped_all
+    )
+    low_text = set(assessment.get("low_text_pages") or ())
+    corrupted = set(assessment.get("corrupted_text_pages") or ())
+    failed = set(assessment.get("assessment_failed_pages") or ())
+
+    candidate_pages = (
+        image_only
+        | unsafe_type3
+        | unmapped_all
+        | severe_unmapped
+        | low_text
+        | corrupted
+        | failed
+    )
+    ocr_pages: set[int] = {
+        page_number
+        for page_number in candidate_pages
+        if page_number in failed
+        or should_route_page_to_ocr(
+            has_meaningful_text=page_number not in image_only,
+            has_readable_words=page_number not in low_text,
+            is_corrupted=page_number in corrupted,
+            has_unsafe_type3=page_number in unsafe_type3,
+            has_unmapped_glyphs=page_number in (unmapped_all | severe_unmapped),
+            is_broadly_unmapped=page_number in severe_unmapped,
+            has_images=page_number in image_only,
+            exclude_blank=True,
+            no_heuristics=no_heuristics,
+        )
+    }
+
+    unmapped_reason_key = (
+        "severe_unmapped_glyph_pages" if has_severe_key else "unmapped_glyph_pages"
+    )
     reasons: list[str] = []
-    for key in (
-        "image_only_pages",
-        "unsafe_type3_pages",
-        "unmapped_glyph_pages",
-        "low_text_pages",
-        "assessment_failed_pages",
+    for key, flagged in (
+        ("image_only_pages", image_only),
+        ("unsafe_type3_pages", unsafe_type3),
+        (unmapped_reason_key, severe_unmapped),
+        ("low_text_pages", set() if no_heuristics else low_text),
+        ("corrupted_text_pages", set() if no_heuristics else corrupted),
+        ("assessment_failed_pages", failed),
     ):
-        flagged = assessment.get(key) or []
         if flagged:
-            ocr_pages.update(flagged)
             reasons.append(key)
     flagged_tabular = assessment.get("tabular_pages_needing_visual_verification") or []
     blank = set(blank_pages) - ocr_pages
@@ -555,6 +697,8 @@ def classify_pdf(
         verdict = "mixed"
         ocr_share = len(pages_needing_ocr) / total_pages if total_pages else 1.0
         confidence = round(1.0 - ocr_share, 2)
+    if unmapped_all and verdict == "text_based":
+        reasons.append("unmapped_glyph_pages")
     if flagged_tabular and verdict == "text_based":
         reasons.append("tabular_pages_needing_visual_verification")
     return {
@@ -585,6 +729,7 @@ def get_pdf_metadata(
     assess: bool = True,
     pages: Sequence[int] | None = None,
     on_page: Callable[[int, int, int], None] | None = None,
+    no_heuristics: bool = False,
 ) -> dict[str, Any]:
     """Extract metadata and extraction assessment from a PDF file.
 
@@ -616,6 +761,8 @@ def get_pdf_metadata(
         on_page: Optional per-assessed-page progress callback invoked as
             ``on_page(page_number, pages_done, pages_total)``. Reporting
             only; stderr policy lives in cli.py.
+        no_heuristics: Forwarded to :func:`build_extraction_assessment` so the
+            routing verdict matches ``--ocr-fallback --no-heuristics``.
 
     Returns:
         A dict with 'path', 'file_size_bytes', 'page_count',
@@ -681,7 +828,11 @@ def get_pdf_metadata(
                 None
                 if needs_password
                 else build_extraction_assessment(
-                    doc, metadata, pages=pages, on_page=on_page
+                    doc,
+                    metadata,
+                    pages=pages,
+                    on_page=on_page,
+                    no_heuristics=no_heuristics,
                 )
             ),
         }
@@ -704,6 +855,7 @@ __all__ = [
     "RoutingVerdict",
     "format_pages",
     "parse_page_range",
+    "validate_page_range_syntax",
     "selected_page_numbers",
     "require_unlocked_pdf",
     "legacy_dvi_dvips_indicators",

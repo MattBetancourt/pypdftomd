@@ -19,6 +19,12 @@ UNMAPPED_GLYPH_WARNING = (
     "page may be corrupt — visually verify against the rendered page image -->"
 )
 
+OCR_REPLACED_UNMAPPED_GLYPH_WARNING = (
+    "<!-- extraction-warning: page contains {count} block(s) with unmapped glyphs "
+    "(font lacks ToUnicode mapping; page replaced by local OCR); equations/tables on "
+    "this page may be corrupt — visually verify against the rendered page image -->"
+)
+
 OCR_TIMEOUT_WARNING = (
     "<!-- extraction-warning: OCR timed out or failed on page {page_number}; "
     "embedded text retained (none if the page has no text layer) — retry with "
@@ -414,6 +420,7 @@ __all__ = [
     "LOW_CONFIDENCE_MARKER_WITH_IMAGE_TEMPLATE",
     "LOW_CONFIDENCE_MARKER_WITHOUT_IMAGE_TEMPLATE",
     "OCR_BACKEND_UNAVAILABLE_WARNING",
+    "OCR_REPLACED_UNMAPPED_GLYPH_WARNING",
     "OCR_TIMEOUT_WARNING",
     "OCR_PAGE_RENDER_FAILED_WARNING",
     "TYPE3_FONT_WARNING",

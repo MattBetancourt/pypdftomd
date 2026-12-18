@@ -101,6 +101,8 @@ class PageResult:
         has_readable_words: False when extracted text lacks readable words.
         provenance: Origin of ``text`` (``"embedded"`` or ``"ocr"`` during extraction;
             defaults to ``"native"`` on a bare dataclass instance).
+        has_severe_unmapped_glyphs: True when unmapped glyphs are broad enough
+            to justify full-page OCR rather than preserving native embedded text.
     """
 
     page_number: int
@@ -110,6 +112,7 @@ class PageResult:
     has_meaningful_text: bool = True
     has_readable_words: bool = True
     provenance: str = "native"
+    has_severe_unmapped_glyphs: bool = field(default=False, kw_only=True)
     # Actual generated embedded-image links, tracked separately from drawn text.
     _image_references: tuple[str, ...] = field(default=(), repr=False, kw_only=True)
 
@@ -141,6 +144,7 @@ class PageResult:
                 and self.has_meaningful_text == other.has_meaningful_text
                 and self.has_readable_words == other.has_readable_words
                 and self.provenance == other.provenance
+                and self.has_severe_unmapped_glyphs == other.has_severe_unmapped_glyphs
             )
         if isinstance(other, tuple) and len(other) == 2:
             return (self.page_number, self.text) == other

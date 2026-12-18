@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.resources
 import json
 import re
 import sys
@@ -13,6 +14,7 @@ from pypdftomd._version import __version__
 from pypdftomd.artifacts import (
     discard_new_artifacts_on_error,
     publish_output,
+    published_files,
     use_artifact_journal,
 )
 from pypdftomd.core import extract_with_tables
@@ -28,6 +30,7 @@ from pypdftomd.metadata import (
     format_page_ranges,
     get_pdf_metadata,
     selected_page_numbers,
+    validate_page_range_syntax,
 )
 from pypdftomd.ocr import DEFAULT_OCR_TIMEOUT, OCR_DPI
 from pypdftomd.probes import find_in_pdf, get_pdf_toc
@@ -66,6 +69,43 @@ def _print_stderr(message: object) -> None:
         print(message, file=sys.stderr)
 
 
+class _PrintSkillAction(argparse.Action):
+    """Print the bundled agent skill and exit, like ``--version``."""
+
+    def __init__(
+        self,
+        option_strings: list[str],
+        dest: str,
+        help: str | None = None,
+    ) -> None:
+        """Register a flag that takes no value and has no stored default."""
+        super().__init__(
+            option_strings, dest, nargs=0, default=argparse.SUPPRESS, help=help
+        )
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: object,
+        option_string: str | None = None,
+    ) -> None:
+        """Write the packaged ``SKILL.md`` to stdout, or exit 1 when it is absent."""
+        resource = (
+            importlib.resources.files("pypdftomd") / "skill" / "SKILL.md"
+        )
+        try:
+            text = resource.read_bytes().decode("utf-8")
+        except (OSError, UnicodeDecodeError) as error:
+            parser.exit(
+                1,
+                f"Error: --skill could not read the bundled skill/SKILL.md ({error}); "
+                "reinstall pypdftomd.\n",
+            )
+        sys.stdout.write(text)
+        parser.exit(0)
+
+
 def parse_args(argv: list[str]) -> argparse.Namespace:
     """Parse and return command-line arguments for the PDF extraction CLI.
 
@@ -102,6 +142,11 @@ Exit codes: 0 ok | 1 error | 2 CLI usage error | 3 warnings (--fail-on-warning)"
         "--version",
         action="version",
         version=f"%(prog)s {__version__}",
+    )
+    parser.add_argument(
+        "--skill",
+        action=_PrintSkillAction,
+        help="Print the bundled agent skill (SKILL.md for this version) and exit",
     )
 
     output_group = parser.add_argument_group("Output & Formatting")
@@ -464,6 +509,8 @@ def _run(argv: list[str]) -> int:
             require_positive_int(value, option)
         if args.workers is not None:
             require_positive_int(args.workers, "--workers")
+        if args.pages is not None:
+            validate_page_range_syntax(args.pages)
     except ValueError as exc:
         _print_stderr(f"Error: {exc}")
         return 2
@@ -501,6 +548,23 @@ def _run(argv: list[str]) -> int:
         or args.find is not None
         or args.toc
     )
+    if inspection or args.render_pages is not None:
+        unused_output_flags: list[str] = []
+        if args.output is not None:
+            unused_output_flags.append("-o/--output")
+        if args.output_dir is not None:
+            unused_output_flags.append("--output-dir")
+        if args.images_output is not None:
+            unused_output_flags.append("--images-output")
+        if args.contact_sheet is not None:
+            unused_output_flags.append("--contact-sheet")
+        if unused_output_flags:
+            active_mode = active_mode_families[0]
+            joined_flags = ", ".join(unused_output_flags)
+            _print_stderr(
+                f"Error: {active_mode} cannot be combined with unused output flags: {joined_flags}",
+            )
+            return 2
     try:
         sources = _discover_pdfs(args.pdf, recursive=args.recursive)
         multiple = len(sources) > 1
@@ -526,7 +590,7 @@ def _run(argv: list[str]) -> int:
             return 2
 
     try:
-        if args.output_dir is not None and not (inspection or args.render_pages):
+        if args.output_dir is not None:
             outputs = _report_paths(sources, args.output_dir.expanduser(), args.json)
         else:
             explicit_output = (
@@ -802,7 +866,10 @@ def _run_document(
         if args.metadata and not args.analyze:
             error_prefix = "Error reading PDF metadata"
             _report_inspection(
-                pdf_path, get_pdf_metadata(pdf_path), documents, sort_keys=True
+                pdf_path,
+                get_pdf_metadata(pdf_path, no_heuristics=args.no_heuristics),
+                documents,
+                sort_keys=True,
             )
             return 0
         if args.analyze:
@@ -817,7 +884,12 @@ def _run_document(
                 if args.quiet or sys.stderr is None
                 else _analyze_progress_printer()
             )
-            result = get_pdf_metadata(pdf_path, pages=selected, on_page=on_page)
+            result = get_pdf_metadata(
+                pdf_path,
+                pages=selected,
+                on_page=on_page,
+                no_heuristics=args.no_heuristics,
+            )
             assessment = result["extraction_assessment"]
             if assessment is None:
                 _print_stderr(
@@ -840,6 +912,7 @@ def _run_document(
                 "tabular_pages_needing_visual_verification": assessment[
                     "tabular_pages_needing_visual_verification"
                 ],
+                "unmapped_glyph_pages": assessment["unmapped_glyph_pages"],
             }
             _report_inspection(pdf_path, payload, documents, sort_keys=True)
             return 0
@@ -915,6 +988,32 @@ def _images_only(args: argparse.Namespace, output_file: Path | None) -> bool:
     )
 
 
+def _collected_image_paths(
+    images_output: Path | None,
+    output_file: Path | None,
+) -> list[Path]:
+    """Return extraction image paths sorted deterministically with caller spelling."""
+    images_dir = images_output.resolve() if images_output is not None else None
+    output_dir = output_file.parent.resolve() if output_file is not None else None
+    collected: list[Path] = []
+    for path in published_files():
+        parent = path.resolve().parent
+        if (
+            images_output is not None
+            and images_dir is not None
+            and parent == images_dir
+        ):
+            collected.append(images_output / path.name)
+        elif (
+            output_file is not None and output_dir is not None and parent == output_dir
+        ):
+            collected.append(output_file.parent / path.name)
+        else:
+            collected.append(path)
+    collected.sort(key=lambda path: (str(path.parent), path.name))
+    return collected
+
+
 def _extract_and_write(
     args: argparse.Namespace,
     pdf_path: Path,
@@ -972,10 +1071,10 @@ def _extract_and_write(
             include_summary=True,
             cache_dir=cache_dir,
         )
-        # Tables-only runs print no Markdown, so the table listing owns stdout.
-        status_stream = (
-            sys.stderr if output_file is None and not tables_only else sys.stdout
-        )
+        images_only = _images_only(args, output_file)
+        stdout_has_payload = output_file is None and not tables_only and not images_only
+        # Artifact-only runs print no Markdown or JSON payload, so status lines own stdout.
+        status_stream = sys.stderr if stdout_has_payload else sys.stdout
         on_progress = (
             None if args.quiet or sys.stderr is None else _extraction_progress_printer()
         )
@@ -985,6 +1084,7 @@ def _extract_and_write(
             text, tables = extract_text_and_tables(
                 pdf_path, options, on_progress=on_progress
             )
+            image_paths = _collected_image_paths(images_output, output_file)
             table_paths = _write_tables(
                 tables,
                 tables_output,
@@ -996,6 +1096,18 @@ def _extract_and_write(
             text = extract_with_tables(
                 pdf_path, options, collect_tables=False, on_progress=on_progress
             )[0]
+            image_paths = _collected_image_paths(images_output, output_file)
+
+        if images_output is not None and not args.quiet and status_stream is not None:
+            images_dir = images_output.resolve()
+            reported_images = [
+                path for path in image_paths if path.resolve().parent == images_dir
+            ]
+            if reported_images:
+                for img_path in reported_images:
+                    print(f"Wrote {img_path}", file=status_stream)
+            else:
+                print("No images found.", file=status_stream)
 
         summary_line = text.partition("\n")[0]
         pages_with_warnings, warning_counts = parse_extraction_summary(summary_line)
@@ -1052,6 +1164,7 @@ def _extract_and_write(
                 "artifacts": {
                     "tables": [str(path) for path in table_paths],
                     "contact_sheets": [str(path) for path in sheet_paths],
+                    "images": [str(path) for path in image_paths],
                 },
             }
             if documents is not None:
@@ -1067,7 +1180,7 @@ def _extract_and_write(
             if not args.quiet:
                 print(f"Wrote {output_file}")
         # Artifact-only runs with --images-output already wrote their export; skip Markdown on stdout.
-        elif not tables_only and not _images_only(args, output_file):
+        elif not tables_only and not images_only:
             print(text, end="")
 
         if (
