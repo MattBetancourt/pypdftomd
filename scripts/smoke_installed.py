@@ -35,6 +35,8 @@ def _check_distribution_metadata() -> None:
     pkg_file = Path(pypdftomd.__file__).resolve()
     assert "site-packages" in str(pkg_file), pkg_file
     assert (pkg_file.parent / "py.typed").is_file(), "py.typed marker missing from wheel"
+    assert (pkg_file.parent / "skill" / "SKILL.md").is_file(), "bundled SKILL.md missing from wheel"
+    assert (pkg_file.parent / "skill" / "LICENSE").is_file(), "bundled skill LICENSE missing from wheel"
 
     core_exports = {
         "__version__",
@@ -176,6 +178,12 @@ def main() -> None:
             [cli, "--version"], cwd=work, env=env, encoding="utf-8"
         )
         assert version.strip() == f"pypdftomd {pypdftomd.__version__}"
+
+        skill_text = subprocess.check_output(
+            [cli, "--skill"], cwd=work, env=env, encoding="utf-8"
+        )
+        assert "name: pypdftomd" in skill_text
+        assert f'pypdftomd-version: "{pypdftomd.__version__}"' in skill_text
 
         output_file = work / "report.md"
         subprocess.run(

@@ -42,8 +42,8 @@
 ### 5. Equations, superscripts/subscripts, and unmapped glyphs
 
 - **Cause:** Baseline-shifted or flagged runs convert to Unicode superscripts/subscripts, guarded against false conversion on mixed-size headings and normal prose. Complex 2D math (stacked fractions, matrices, multi-line equations) is not converted to LaTeX, and Type3 or custom-encoded math fonts may lack `/ToUnicode` tables.
-- **Symptom:** Affected pages emit `type3` or `unmapped_glyphs` (noting `\ufffd` replacement characters).
-- **Workaround:** Inspect warned pages with `--render-pages --dpi 300`, or run `--ocr-fallback` when a Type3 font lacks a usable text layer.
+- **Symptom:** Affected pages emit `type3` or `unmapped_glyphs` (noting `\ufffd` replacement characters when native text is kept, or noting local OCR replacement when a broadly unmapped page is OCRed). `--analyze` reports all pages with unresolved glyphs in `unmapped_glyph_pages`, while only broadly unmapped pages (`> 5%` suspect characters or no readable words) enter `pages_needing_ocr`.
+- **Workaround:** Inspect warned pages with `--render-pages --dpi 300` (or inspect `*_unmapped_fallback.png` when `--images-output` is set). Under `--ocr-fallback`, pages with isolated unmapped glyphs on readable prose/math stay native to avoid degrading clean text/math, while broadly unmapped or unsafe-Type3 pages route to local OCR automatically.
 
 ## Warning-marker glossary and sentinel formats
 
@@ -60,7 +60,7 @@
 | Key | Inline sentinel format | In `failed_pages`? | Meaning |
 |---|---|---|---|
 | `type3` | `<!-- extraction-warning: Type3 font lacks ToUnicode mapping; local OCR required -->` | No | Page uses a Type3 font without a usable `/ToUnicode` map. |
-| `unmapped_glyphs` | `<!-- extraction-warning: page contains {N} block(s) with unmapped glyphs (font lacks ToUnicode mapping; renderer shows �); equations/tables on this page may be corrupt — visually verify against the rendered page image -->` | No | One or more text blocks contain `\ufffd` replacement glyphs. |
+| `unmapped_glyphs` | `<!-- extraction-warning: page contains {N} block(s) with unmapped glyphs (font lacks ToUnicode mapping; renderer shows �); equations/tables on this page may be corrupt — visually verify against the rendered page image -->` (on OCR-replaced pages, `renderer shows \ufffd` becomes `page replaced by local OCR`) | No | One or more text blocks contain unresolved glyphs; isolated unmapped glyphs on readable pages stay native under `--ocr-fallback`, while broadly unmapped pages route to OCR. |
 | `chart_grid_table` | `<!-- extraction-warning: table reconstructed from chart-grid region; cell associations unreliable -->` | No | Table was built over chart-like vector marks. |
 | `unaligned_table` | `<!-- extraction-warning: unaligned numeric table or split label/value columns detected; row associations may be de-synced — visually verify against the rendered page image -->` | No | Abstained numeric table or side-by-side split label/value columns detected; verify visually. |
 | `low_confidence` | `<!-- extraction-confidence: low ({N}%) — scanned/low-quality page; visually verify ... -->` | No | Local OCR reported low recognition confidence. |

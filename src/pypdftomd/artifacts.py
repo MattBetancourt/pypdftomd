@@ -402,6 +402,40 @@ def current_artifact_journal() -> Path | None:
     return _JOURNAL.get()
 
 
+def published_files(directory: Path | None = None) -> list[Path]:
+    """Return existing files published in the active artifact scope.
+
+    Reads completed file events from the current scope's journal (including
+    nested and worker journals), deduplicates by resolved path, and optionally
+    filters to direct children of ``directory``.
+    """
+    journal = _JOURNAL.get()
+    if journal is None or not journal.is_dir():
+        return []
+    target_dir = directory.resolve() if directory is not None else None
+    seen: set[Path] = set()
+    paths: list[Path] = []
+    for entry in journal.rglob("*"):
+        if not entry.is_file() or entry.suffix == ".pending":
+            continue
+        with entry.open(encoding="utf-8") as source:
+            event: _Event = json.load(source)
+        if event["kind"] != "file":
+            continue
+        path = Path(event["path"])
+        if not path.is_file():
+            continue
+        resolved = path.resolve()
+        if target_dir is not None and resolved.parent != target_dir:
+            continue
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        paths.append(path)
+    paths.sort(key=lambda item: (str(item.parent), item.name))
+    return paths
+
+
 @contextlib.contextmanager
 def use_artifact_journal(journal: Path | None) -> Generator[None, None, None]:
     """Attach a process worker to its caller's ownership journal."""

@@ -167,7 +167,7 @@ gh skill install MattBetancourt/pypdftomd pypdftomd
 npx skills add MattBetancourt/pypdftomd --skill pypdftomd
 ```
 
-For a manual install, copy the `skills/pypdftomd` folder into your agent's skill directory (`.agents/skills/` in the project for Codex, or `.claude/skills/` for Claude Code). Make sure `pypdftomd` (or `uvx pypdftomd`) is runnable in the environment the agent uses to run commands.
+For a manual install, copy the `skills/pypdftomd` folder into your agent's skill directory (`.agents/skills/` in the project for Codex, or `.claude/skills/` for Claude Code), or print the version-matched bundled copy directly with `pypdftomd --skill`. Make sure `pypdftomd` (or `uvx pypdftomd`) is runnable in the environment the agent uses to run commands.
 
 Try asking your agent: "Use the pypdftomd skill to convert pages 3-7 of `report.pdf` to `report.md`."
 
@@ -276,4 +276,4 @@ Please report suspected security vulnerabilities privately following [SECURITY.m
 
 - **Library & CLI (`AGPL-3.0-or-later`):** See [LICENSE](https://github.com/MattBetancourt/pypdftomd/blob/main/LICENSE). `PyMuPDF` is used under its GNU AGPL-3.0 license rather than an Artifex commercial license, so `pypdftomd` retains `AGPL-3.0-or-later` copyleft obligations for distribution and network-service use (Section 13).
 - **Third-party notices:** [THIRD_PARTY_NOTICES.md](https://github.com/MattBetancourt/pypdftomd/blob/main/THIRD_PARTY_NOTICES.md) documents adapted upstream mechanisms (`liteparse`, `pdf-inspector`, `Docling`, and the `Adobe Glyph List`) and the AGPL-3.0-or-later PyMuPDF license note. Both license files are installed in the wheel's `licenses` metadata directory.
-- **Coding agent skill (`MIT`):** The skill files in [skills/pypdftomd/](https://github.com/MattBetancourt/pypdftomd/tree/main/skills/pypdftomd) are separately licensed under the [MIT License](https://github.com/MattBetancourt/pypdftomd/blob/main/skills/pypdftomd/LICENSE).
+- **Coding agent skill (`MIT`):** The skill files in [skills/pypdftomd/](https://github.com/MattBetancourt/pypdftomd/tree/main/skills/pypdftomd) and the bundled package copy (`src/pypdftomd/skill/SKILL.md` and `src/pypdftomd/skill/LICENSE`, also installed in the wheel's `licenses` metadata directory) are separately licensed under the [MIT License](https://github.com/MattBetancourt/pypdftomd/blob/main/skills/pypdftomd/LICENSE).

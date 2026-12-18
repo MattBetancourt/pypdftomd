@@ -38,7 +38,9 @@ from pypdftomd.paragraphs import (
 from pypdftomd.quality import (
     has_meaningful_text,
     has_readable_words,
+    is_broadly_unmapped,
     is_text_corrupted,
+    routing_text,
 )
 from pypdftomd.reading_order import terminal_results
 from pypdftomd.rendering import (
@@ -381,6 +383,7 @@ class PageImageContext:
     pdf_path: Path
     images_output: Path
     output_file: Path | None = None
+    emit_unmapped_fallback: bool = True
 
 
 class _ImageReference(str):
@@ -429,16 +432,23 @@ def _vector_figure_for_result(
     return None
 
 
-def _visual_fallback(context: PageImageContext, page_number: int) -> str | None:
+def _render_unmapped_page_fallback(
+    page: pymupdf.Page,
+    pdf_path: Path,
+    page_number: int,
+    images_output: Path,
+    output_file: Path | None = None,
+) -> str | None:
+    """Render and persist one 150-DPI visual fallback PNG for an unmapped-glyph page."""
     try:
-        pixmap = render_page_pixmap(context.page, dpi=150)
+        pixmap = render_page_pixmap(page, dpi=150)
         return write_ocr_page_visual_fallback(
             pixmap,
             page_number,
-            context.images_output,
-            context.output_file,
+            images_output,
+            output_file,
             fallback_stem=source_qualified_name(
-                context.pdf_path, f"page_{page_number:03d}_unmapped_fallback.png"
+                pdf_path, f"page_{page_number:03d}_unmapped_fallback.png"
             ).removesuffix(".png"),
         )
     except Exception as exc:
@@ -447,6 +457,82 @@ def _visual_fallback(context: PageImageContext, page_number: int) -> str | None:
             f"Warning: failed to render unmapped-glyph fallback for page {page_number}: {exc}",
         )
         return None
+
+
+def _visual_fallback(context: PageImageContext, page_number: int) -> str | None:
+    if not context.emit_unmapped_fallback:
+        return None
+    return _render_unmapped_page_fallback(
+        context.page,
+        context.pdf_path,
+        page_number,
+        context.images_output,
+        context.output_file,
+    )
+
+
+def render_unmapped_fallbacks(
+    pdf_path: Path,
+    page_numbers: Sequence[int],
+    images_output: Path,
+    output_file: Path | None = None,
+) -> dict[int, str]:
+    """Render and persist 150-DPI visual fallback PNGs for unmapped-glyph pages.
+
+    Opens the PDF once and returns a mapping of 1-indexed page numbers to their
+    Markdown image links. Document-open or per-page render failures emit a
+    warning and omit only the failed page(s).
+    """
+    if not page_numbers:
+        return {}
+    links: dict[int, str] = {}
+    try:
+        import pymupdf as fitz
+
+        with fitz.open(str(pdf_path)) as document:
+            for page_number in page_numbers:
+                try:
+                    if page_number < 1:
+                        raise IndexError(f"Page number must be >= 1, got {page_number}")
+                    page = document[page_number - 1]
+                except Exception as exc:
+                    emit_warning(
+                        logger,
+                        "Warning: failed to render unmapped-glyph fallback for "
+                        f"page {page_number}: {exc}",
+                    )
+                    continue
+                reference = _render_unmapped_page_fallback(
+                    page,
+                    pdf_path,
+                    page_number,
+                    images_output,
+                    output_file,
+                )
+                if reference:
+                    links[page_number] = reference
+    except Exception as exc:
+        emit_warning(
+            logger,
+            f"Warning: failed to render unmapped-glyph fallback for {pdf_path}: {exc}",
+        )
+    return links
+
+
+def render_unmapped_fallback(
+    pdf_path: Path,
+    page_number: int,
+    images_output: Path,
+    output_file: Path | None = None,
+) -> str | None:
+    """Render and persist a 150-DPI visual fallback PNG for one unmapped-glyph page.
+
+    Returns the Markdown image link on success, or ``None`` after emitting a
+    warning if the document cannot be opened or the page cannot be rendered.
+    """
+    return render_unmapped_fallbacks(
+        pdf_path, (page_number,), images_output, output_file
+    ).get(page_number)
 
 
 def render_page(
@@ -898,6 +984,20 @@ def _required_members(
     return required, required_atomics
 
 
+def _text_layer_routing_text(geometry: PageGeometry) -> str:
+    """Return the page's text-layer lines as the text that OCR routing scores.
+
+    The routing signals read the glyphs the page draws, not the rendered
+    Markdown, so heading prefixes, table syntax and line-end trimming cannot
+    move them.
+    """
+    line_of_span = {span.id: span.line_id for span in geometry.spans}
+    lines: dict[int, list[str]] = {}
+    for char in geometry.chars:
+        lines.setdefault(line_of_span[char.span_id], []).append(char.text)
+    return routing_text("".join(parts) for parts in lines.values())
+
+
 def _finish_flow_page(
     analysis: PageAnalysis,
     geometry: PageGeometry,
@@ -908,6 +1008,7 @@ def _finish_flow_page(
 ) -> PageResult:
     """Add the page-level warnings and the glyph fallback, then build the PageResult."""
     substantive = "\n\n".join(text_chunks)
+    layer_text = _text_layer_routing_text(geometry)
     prefixes: list[str] = []
     if analysis.failed:
         prefixes.append(
@@ -925,7 +1026,7 @@ def _finish_flow_page(
             UNMAPPED_GLYPH_WARNING.format(count=geometry.unresolved_glyph_blocks)
         )
         warnings.add("unmapped_glyphs")
-        if image_context is not None:
+        if image_context is not None and image_context.emit_unmapped_fallback:
             reference = _visual_fallback(image_context, geometry.page_number)
             if reference:
                 chunks.append(_ImageReference(reference))
@@ -933,10 +1034,13 @@ def _finish_flow_page(
         page_number=geometry.page_number,
         text="\n\n".join(chunk for chunk in (*prefixes, *chunks) if chunk).strip(),
         warnings=frozenset(warnings),
-        is_corrupted=is_text_corrupted(substantive),
+        is_corrupted=is_text_corrupted(layer_text),
         has_meaningful_text=has_meaningful_text(substantive),
-        has_readable_words=has_readable_words(substantive),
+        has_readable_words=has_readable_words(layer_text),
         provenance="embedded",
+        has_severe_unmapped_glyphs=(
+            bool(geometry.unresolved_glyph_blocks) and is_broadly_unmapped(layer_text)
+        ),
         _image_references=(
             tuple(str(chunk) for chunk in chunks if isinstance(chunk, _ImageReference))
             if image_context is not None

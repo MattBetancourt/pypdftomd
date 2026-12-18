@@ -28,6 +28,7 @@ from pypdftomd.markers import (
     EMPTY_OCR_MARKER,
     LOW_CONFIDENCE_MARKER_PREFIX,
     OCR_PAGE_RENDER_FAILED_WARNING,
+    OCR_REPLACED_UNMAPPED_GLYPH_WARNING,
     OCR_TIMEOUT_WARNING,
     _extraction_summary_body,
     format_extraction_summary,
@@ -52,10 +53,13 @@ from pypdftomd.ocr import (
     probe_ocr_backend,
     read_ocr_pages,
 )
+from pypdftomd.page_assembly import render_unmapped_fallbacks
 from pypdftomd.quality import (
     has_meaningful_text,
     has_readable_words,
+    is_broadly_unmapped,
     is_text_corrupted,
+    should_route_page_to_ocr,
 )
 from pypdftomd.types import (
     DEFAULT_CACHE_SENTINEL,
@@ -67,6 +71,24 @@ from pypdftomd.types import (
     require_positive_int_dpi,
 )
 
+_MARKER_COMMENT_LINE_RE = re.compile(r"(?m)^<!--[^\r\n]*?-->[ \t]*\r?\n?")
+_UNMAPPED_WARNING_COUNT_RE = re.compile(
+    r"^<!-- extraction-warning: page contains ([0-9]+) block\(s\) with unmapped glyphs\b.*-->$"
+)
+
+
+def _strip_marker_comments(text: str) -> str:
+    """Remove generated column-0 HTML marker lines before page quality checks."""
+    return _MARKER_COMMENT_LINE_RE.sub("", text)
+
+
+def _rewrite_ocr_replaced_warning(line: str) -> str:
+    """Update retained unmapped-glyph warning wording when OCR replaces a page."""
+    match = _UNMAPPED_WARNING_COUNT_RE.match(line)
+    if match is None:
+        return line
+    return OCR_REPLACED_UNMAPPED_GLYPH_WARNING.format(count=match.group(1))
+
 
 def _as_page_result(
     item: PageResult | tuple[int, str], *, check_corruption: bool
@@ -77,23 +99,28 @@ def _as_page_result(
     fallback routing reads ``is_corrupted``, so callers pass
     ``options.ocr_fallback`` and skip the check when nothing would read it.
     """
-    res = (
-        item
-        if isinstance(item, PageResult)
-        else PageResult(page_number=item[0], text=item[1])
-    )
+    is_legacy = not isinstance(item, PageResult)
+    res = PageResult(page_number=item[0], text=item[1]) if is_legacy else item
     res_warnings: set[WarningKind] = set(res.warnings)
     if "type3" not in res_warnings and has_type3_font_warning(res.text):
         res_warnings.add("type3")
     if "unmapped_glyphs" not in res_warnings and has_unmapped_glyph_warning(res.text):
         res_warnings.add("unmapped_glyphs")
     res.warnings = frozenset(res_warnings)
-    if check_corruption and not res.is_corrupted and is_text_corrupted(res.text):
-        res.is_corrupted = True
-    if res.has_meaningful_text and not has_meaningful_text(res.text):
-        res.has_meaningful_text = False
-    if res.has_readable_words and not has_readable_words(res.text):
-        res.has_readable_words = False
+    if is_legacy or res.provenance == "native":
+        body = _strip_marker_comments(res.text)
+        if check_corruption and not res.is_corrupted and is_text_corrupted(body):
+            res.is_corrupted = True
+        if res.has_meaningful_text and not has_meaningful_text(body):
+            res.has_meaningful_text = False
+        if res.has_readable_words and not has_readable_words(body):
+            res.has_readable_words = False
+        if (
+            "unmapped_glyphs" in res.warnings
+            and not res.has_severe_unmapped_glyphs
+            and is_broadly_unmapped(body)
+        ):
+            res.has_severe_unmapped_glyphs = True
     return res
 
 
@@ -119,14 +146,15 @@ def _route_ocr_pages(pages: list[PageResult], options: ExtractionOptions) -> lis
     return [
         page.page_number
         for page in pages
-        if (not page.has_meaningful_text)
-        or ("type3" in page.warnings)
-        or ("unmapped_glyphs" in page.warnings)
-        or (not options.no_heuristics and page.is_corrupted)
-        or (
-            not options.no_heuristics
-            and page.has_meaningful_text
-            and not page.has_readable_words
+        if should_route_page_to_ocr(
+            has_meaningful_text=page.has_meaningful_text,
+            has_readable_words=page.has_readable_words,
+            is_corrupted=page.is_corrupted,
+            has_unsafe_type3="type3" in page.warnings,
+            has_unmapped_glyphs="unmapped_glyphs" in page.warnings,
+            is_broadly_unmapped=page.has_severe_unmapped_glyphs,
+            exclude_blank=False,
+            no_heuristics=options.no_heuristics,
         )
     ]
 
@@ -159,18 +187,38 @@ def _is_failed_ocr_page(ocr_text: str) -> bool:
     return any(has_marker_line(ocr_text, prefix) for prefix in _OCR_FAILURE_PREFIXES)
 
 
-def _keep_embedded_text(embedded_text: str, failed_ocr_text: str) -> str:
+def _keep_embedded_text(
+    embedded_text: str,
+    failed_ocr_text: str,
+    *,
+    generated_references: tuple[str, ...] | None = None,
+) -> str:
     """Return the embedded text followed by a failed OCR page's markers.
 
     The failed result's image references are dropped because the embedded text
     already carries them; its failure marker and visual fallback link stay.
+    When the failed OCR result already carries an OCR visual fallback link, any
+    generated unmapped-glyph fallback link in the embedded text is omitted so
+    the page does not carry duplicate fallback images.
     """
     notes = [
         part
         for part in failed_ocr_text.split("\n\n")
         if part.strip() and not part.startswith("![Image")
     ]
-    return "\n\n".join(part for part in (embedded_text.rstrip(), *notes) if part)
+    base_text = embedded_text
+    if _has_ocr_fallback_link(failed_ocr_text):
+        if generated_references is not None:
+            base_text = _strip_unmapped_fallback_links(
+                embedded_text, generated_references
+            )
+        else:
+            base_text = "\n\n".join(
+                part
+                for part in embedded_text.split("\n\n")
+                if not _is_unmapped_fallback_link(part.strip())
+            )
+    return "\n\n".join(part for part in (base_text.rstrip(), *notes) if part)
 
 
 def _restore_native_headings(native_text: str, ocr_text: str) -> str:
@@ -215,7 +263,77 @@ def _page_has_recoverable_text(page: PageResult) -> bool:
 
 def _is_unmapped_fallback_link(line: str) -> bool:
     """Return whether a generated image reference is a glyph fallback link."""
-    return line.startswith("![Visual fallback") and "_unmapped_fallback.png" in line
+    return line.startswith("![Visual fallback") and line.endswith(
+        "_unmapped_fallback.png)"
+    )
+
+
+def _is_ocr_fallback_link(line: str) -> bool:
+    """Return whether a line is a generated OCR visual fallback link."""
+    return line.startswith("![Visual fallback") and line.endswith("_ocr_fallback.png)")
+
+
+def _has_ocr_fallback_link(text: str) -> bool:
+    """Return whether page text carries a generated OCR visual fallback link."""
+    return any(_is_ocr_fallback_link(line) for line in text.splitlines())
+
+
+def _strip_unmapped_fallback_links(text: str, references: tuple[str, ...]) -> str:
+    """Remove generated unmapped-glyph fallback links from page text."""
+    unmapped = Counter(link for link in references if _is_unmapped_fallback_link(link))
+    if not unmapped:
+        return text
+    kept_parts: list[str] = []
+    for part in text.split("\n\n"):
+        stripped = part.strip()
+        if unmapped[stripped]:
+            unmapped[stripped] -= 1
+            continue
+        kept_parts.append(part)
+    return "\n\n".join(kept_parts)
+
+
+def _emit_missing_unmapped_fallbacks(
+    pages: list[PageResult],
+    pdf_path: Path,
+    images_output: Path | None,
+    output_file: Path | None,
+    ocr_fallback_pages: set[int],
+) -> list[PageResult]:
+    """Render 150-DPI visual fallback PNGs for unmapped pages lacking an OCR fallback."""
+    if images_output is None:
+        return pages
+    missing_page_numbers = [
+        page.page_number
+        for page in pages
+        if "unmapped_glyphs" in page.warnings
+        and page.page_number not in ocr_fallback_pages
+        and not any(_is_unmapped_fallback_link(ref) for ref in page._image_references)
+    ]
+    if not missing_page_numbers:
+        return pages
+    fallbacks = render_unmapped_fallbacks(
+        pdf_path, missing_page_numbers, images_output, output_file
+    )
+    if not fallbacks:
+        return pages
+    updated: list[PageResult] = []
+    for page in pages:
+        reference = fallbacks.get(page.page_number)
+        if not reference:
+            updated.append(page)
+            continue
+        text = (
+            f"{page.text.rstrip()}\n\n{reference}" if page.text.strip() else reference
+        )
+        updated.append(
+            replace(
+                page,
+                text=text,
+                _image_references=(*page._image_references, reference),
+            )
+        )
+    return updated
 
 
 def _merge_ocr(
@@ -228,16 +346,42 @@ def _merge_ocr(
         if ocr is None:
             merged.append(page)
             continue
+        has_ocr_fallback = _has_ocr_fallback_link(ocr.text)
         if _is_failed_ocr_page(ocr.text):
-            merged.append(replace(page, text=_keep_embedded_text(page.text, ocr.text)))
+            kept_refs = (
+                tuple(
+                    link
+                    for link in page._image_references
+                    if not _is_unmapped_fallback_link(link)
+                )
+                if has_ocr_fallback
+                else page._image_references
+            )
+            merged.append(
+                replace(
+                    page,
+                    text=_keep_embedded_text(
+                        page.text,
+                        ocr.text,
+                        generated_references=page._image_references,
+                    ),
+                    _image_references=kept_refs,
+                )
+            )
             continue
-        generated = Counter(
-            link for link in page._image_references if _is_unmapped_fallback_link(link)
+        generated = (
+            Counter()
+            if has_ocr_fallback
+            else Counter(
+                link
+                for link in page._image_references
+                if _is_unmapped_fallback_link(link)
+            )
         )
         kept_lines: list[str] = []
         for line in page.text.splitlines():
             if line.startswith("<!-- extraction-warning"):
-                kept_lines.append(line)
+                kept_lines.append(_rewrite_ocr_replaced_warning(line))
             elif generated[line]:
                 generated[line] -= 1
                 kept_lines.append(line)
@@ -251,8 +395,14 @@ def _merge_ocr(
         ):
             merged.append(replace(page, provenance="ocr"))
             continue
-        preserved_references = tuple(
-            link for link in page._image_references if _is_unmapped_fallback_link(link)
+        preserved_references = (
+            ()
+            if has_ocr_fallback
+            else tuple(
+                link
+                for link in page._image_references
+                if _is_unmapped_fallback_link(link)
+            )
         )
         merged.append(
             replace(
@@ -459,6 +609,11 @@ def _extract_with_tables(
                 # Recovery re-extracts only the failed pages; the OCR output
                 # and order of the remaining pages stand. A recovered page
                 # keeps its embedded text and carries both warning sides.
+                ocr_fallback_pages = {
+                    p.page_number
+                    for p in extracted_pages
+                    if _has_ocr_fallback_link(p.text)
+                }
                 embedded_pages = {
                     p.page_number: p
                     for p in map(
@@ -471,6 +626,7 @@ def _extract_with_tables(
                             workers=workers,
                             fast=fast,
                             on_progress=on_progress,
+                            emit_unmapped_fallback=False,
                         ),
                     )
                 }
@@ -478,7 +634,11 @@ def _extract_with_tables(
                     PageResult(
                         page_number=p.page_number,
                         text=_keep_embedded_text(
-                            embedded_pages[p.page_number].text, p.text
+                            embedded_pages[p.page_number].text,
+                            p.text,
+                            generated_references=embedded_pages[
+                                p.page_number
+                            ]._image_references,
                         ),
                         warnings=p.warnings | embedded_pages[p.page_number].warnings,
                         provenance="embedded",
@@ -490,6 +650,13 @@ def _extract_with_tables(
                     else p
                     for p in extracted_pages
                 ]
+                extracted_pages = _emit_missing_unmapped_fallbacks(
+                    extracted_pages,
+                    pdf_path,
+                    images_output,
+                    output_file,
+                    ocr_fallback_pages,
+                )
     else:
         raw_pages = read_embedded_pages(
             pdf_path,
@@ -500,6 +667,7 @@ def _extract_with_tables(
             fast=fast,
             collect_tables=collect_tables,
             on_progress=on_progress,
+            emit_unmapped_fallback=not options.ocr_fallback,
         )
         if collect_tables:
             tables = collected_tables(raw_pages)
@@ -507,11 +675,21 @@ def _extract_with_tables(
             _as_page_result(p, check_corruption=options.ocr_fallback) for p in raw_pages
         ]
         pages_needing_ocr = _route_ocr_pages(page_results, options)
+        ocr_fallback_pages = set()
+        emit_unmapped = options.ocr_fallback and images_output is not None
         if pages_needing_ocr:
             backend_available, backend_message = probe_ocr_backend(ocr_engine)
             if not backend_available:
                 emit_backend_stderr(backend_message)
                 backend_degraded = True
+                if emit_unmapped:
+                    page_results = _emit_missing_unmapped_fallbacks(
+                        page_results,
+                        pdf_path,
+                        images_output,
+                        output_file,
+                        ocr_fallback_pages,
+                    )
                 extracted_pages = _append_unavailable_warnings(
                     page_results, set(pages_needing_ocr), ocr_engine
                 )
@@ -539,8 +717,25 @@ def _extract_with_tables(
                     _as_page_result(p, check_corruption=options.ocr_fallback)
                     for p in raw_ocr_pages
                 ]
+                ocr_fallback_pages = {
+                    p.page_number
+                    for p in ocr_results_list
+                    if _has_ocr_fallback_link(p.text)
+                }
                 ocr_results = {p.page_number: p for p in ocr_results_list}
+                if emit_unmapped:
+                    page_results = _emit_missing_unmapped_fallbacks(
+                        page_results,
+                        pdf_path,
+                        images_output,
+                        output_file,
+                        ocr_fallback_pages,
+                    )
                 extracted_pages = _merge_ocr(page_results, ocr_results)
+        elif emit_unmapped:
+            extracted_pages = _emit_missing_unmapped_fallbacks(
+                page_results, pdf_path, images_output, output_file, ocr_fallback_pages
+            )
         else:
             extracted_pages = page_results
     text = format_pages(extracted_pages, page_breaks=page_breaks)

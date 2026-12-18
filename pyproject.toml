@@ -4,11 +4,11 @@ build-backend = "hatchling.build"
 
 [project]
 name = "pypdftomd"
-version = "0.5.3"
+version = "0.6.0"
 description = "Local-first Python library and CLI for converting PDFs into layout-aware Markdown"
 readme = "README.md"
-license = "AGPL-3.0-or-later"
-license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
+license = "AGPL-3.0-or-later AND MIT"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md", "src/pypdftomd/skill/LICENSE"]
 authors = [{ name = "Matthew Betancourt", email = "me@mattbetancourt.com" }]
 keywords = ["pdf", "markdown", "ocr", "tables", "extraction", "cli", "pdf-to-markdown", "rag", "pymupdf", "table-extraction", "document-parsing", "llm"]
 classifiers = [

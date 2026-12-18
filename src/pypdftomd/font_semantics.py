@@ -38,9 +38,9 @@ glyph (fill plus clip) share a key.
 The per-character functions ``find_glyph_evidence``, ``restyle_characters`` and
 ``unresolved_block_count`` have two callers. ``page_geometry`` reads the evidence
 with styling on and applies the replacements to its characters.
-``count_unresolved_glyph_blocks`` (used by ``metadata``) reads it with styling off
-and repeats the same join without changing its input, so both count the same
-unresolved glyphs.
+``inspect_unresolved_glyphs`` (used by ``metadata``) reads it with styling off,
+repeats the same join without changing its input, and returns the recovered line
+text, so both count the same unresolved glyphs and score the same text.
 """
 
 from __future__ import annotations
@@ -1181,13 +1181,44 @@ def unresolved_block_count(
     )
 
 
+def _recovered_lines(
+    source_blocks: list[dict[str, Any]], replacements: Mapping[GlyphKey, str]
+) -> list[str]:
+    """Return each ``rawdict`` line's text with recovered glyphs substituted.
+
+    Spans that ``restyle_characters`` cannot join keep their own characters,
+    and lone surrogates read as U+FFFD, so the text matches what extraction
+    assembles from the same page.
+    """
+    lines: list[str] = []
+    for block in source_blocks:
+        for line in block.get("lines", []):
+            parts: list[str] = []
+            for span in line.get("spans", []):
+                characters = span.get("chars", [])
+                restyled = restyle_characters(
+                    [(char["c"], char["origin"]) for char in characters],
+                    replacements,
+                )
+                substitutes = restyled[0] if restyled else (None,) * len(characters)
+                for char, substitute in zip(characters, substitutes, strict=True):
+                    text = char["c"] if substitute is None else substitute
+                    parts.append(
+                        "�"
+                        if any(0xD800 <= ord(piece) <= 0xDFFF for piece in text)
+                        else text
+                    )
+            lines.append("".join(parts))
+    return lines
+
+
 def _inspect(
     page: Any,
     document: Any,
     raw_blocks: list[dict[str, Any]],
     *,
     op_cap: int | None = None,
-) -> int:
+) -> tuple[int, list[str] | None]:
     import pymupdf.mupdf as mupdf
 
     findings = find_glyph_evidence(
@@ -1199,7 +1230,7 @@ def _inspect(
     )
     if not findings.found:
         # Nothing to join: the count is zero, or fails closed.
-        return unresolved_block_count(findings, [], frozenset())
+        return unresolved_block_count(findings, [], frozenset()), None
     try:
         raw = page.get_text("rawdict", flags=0)
         source_blocks = raw.get("blocks", [])
@@ -1209,10 +1240,13 @@ def _inspect(
             else set()
         )
         # Metadata performs the same join without changing its input.
-        return unresolved_block_count(findings, source_blocks, applied)
+        return (
+            unresolved_block_count(findings, source_blocks, applied),
+            _recovered_lines(source_blocks, findings.replacements) if applied else None,
+        )
     except _inspection_errors(mupdf):
         logger.warning("Unable to inspect rendered glyphs", exc_info=True)
-        return findings.suspect_blocks
+        return findings.suspect_blocks, None
 
 
 def count_unresolved_glyph_blocks(
@@ -1231,5 +1265,23 @@ def count_unresolved_glyph_blocks(
     counts: the reliability warning fails closed. ``op_cap`` aborts the
     device pass past that many vector fill/stroke ops (``None`` runs the
     whole page); an aborted pass fails closed the same way.
+    """
+    return _inspect(page, document, raw_blocks, op_cap=op_cap)[0]
+
+
+def inspect_unresolved_glyphs(
+    page: Any,
+    document: Any,
+    raw_blocks: list[dict[str, Any]],
+    *,
+    op_cap: int | None = None,
+) -> tuple[int, list[str] | None]:
+    """Count unresolved-glyph blocks and return the text with recoveries applied.
+
+    The count is ``count_unresolved_glyph_blocks``'s. The second item holds
+    each line's text with every recovered glyph substituted, or None when no
+    recovery applied, so the page's own line text then stands. It comes from
+    the read the count already makes: a page without a suspect character
+    costs no extra read.
     """
     return _inspect(page, document, raw_blocks, op_cap=op_cap)
