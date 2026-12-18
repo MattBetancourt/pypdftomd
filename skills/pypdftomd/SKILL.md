@@ -11,9 +11,10 @@ metadata:
 
 ## Setup and on-demand help
 
-This skill documents pypdftomd 0.6.0. Compare the version of the exact command you will run (`pypdftomd --version`, `python -m pypdftomd --version`, or `uvx pypdftomd@latest --version`) with that stamp. On a mismatch, run that command with `--skill` and follow its output instead of this file. Runs make no network call except `uvx pypdftomd@latest`, which checks the package index. A tool that rejects `--skill` is older than 0.6.0. Upgrade an installed tool (`uv tool upgrade pypdftomd` / `pip install -U pypdftomd`) only if the user asks or a needed flag is unrecognized; otherwise run `uvx pypdftomd@latest ...` for the task instead of changing someone's environment. Use `uvx pypdftomd@latest` or `uvx --isolated --refresh pypdftomd`: plain `uvx --refresh` can reuse an older `uv tool` install. If missing, default to `uvx pypdftomd@latest ...` (or install with `uv tool install pypdftomd` / `pip install pypdftomd`). Tesseract OCR needs only the system `tesseract` binary (no extra Python packages). For RapidOCR via `uvx`, quote the extra: `uvx --from "pypdftomd[ocr-rapid]" pypdftomd ...`.
-
-Skip `pypdftomd --help` upfront; run it only for secondary flags (formatting, caching, contact sheets, OCR tuning, metadata).
+- Version check (pypdftomd 0.6.0): run `<cmd> --version` for the exact command you will run (`pypdftomd`, `python -m pypdftomd`, or `uvx pypdftomd@latest`). On a mismatch, run `<cmd> --skill` and follow its output instead (`--skill` rejected means `< 0.6.0`).
+- Missing or outdated: default to `uvx pypdftomd@latest ...` (not plain `uvx --refresh`). Install (`uv tool install pypdftomd` / `pip install pypdftomd`) or upgrade (`uv tool upgrade pypdftomd` / `pip install -U pypdftomd`) only if asked or a needed flag is unrecognized.
+- OCR extras: Tesseract uses the system `tesseract` binary (no Python extra); RapidOCR via `uvx` requires quoting: `uvx --from "pypdftomd[ocr-rapid]" pypdftomd ...`.
+- Help: skip `pypdftomd --help` upfront; run it only for secondary flags (formatting, caching, contact sheets, OCR tuning, metadata).
 
 ## Extract content
 
