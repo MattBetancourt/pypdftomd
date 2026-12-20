@@ -331,8 +331,13 @@ def publish_output(
     try:
         yield temporary
         with _directory_lock(target.parent) as locked:
-            if locked and preserve_mode and target.is_file():
-                temporary.chmod(stat.S_IMODE(target.stat().st_mode))
+            if locked and preserve_mode:
+                try:
+                    info = target.stat(follow_symlinks=follow_symlinks)
+                except FileNotFoundError:
+                    info = None
+                if info is not None and stat.S_ISREG(info.st_mode):
+                    temporary.chmod(stat.S_IMODE(info.st_mode))
             identity = _identity(temporary)
             if identity is None:
                 raise FileNotFoundError(temporary)

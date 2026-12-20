@@ -2,6 +2,14 @@
 
 User-facing changes and release history for pypdftomd.
 
+## 0.6.1 - 2026-12-19
+
+- Eliminate quadratic regex backtracking (ReDoS) in `neutralize_marker_lookalikes` by replacing the backtracking regex with a linear-time per-line scanner that splits strictly on `\r\n`, `\r`, and `\n`.
+- Stop `publish_output` from copying file permissions through a destination symlink when `follow_symlinks=False` (such as `--output-dir`), so replaced outputs keep the process `umask` mode instead of inheriting a symlink target's mode; regular-file and explicit `-o` symlink mode preservation are unchanged.
+- Validate `--contact-sheet` destinations before extraction (rejecting existing directories or paths that alias the source PDF), scope contact-sheet images to the current run's exported images, and treat a closed downstream `stdout` or `stderr` pipe (`BrokenPipeError` / Windows `ERROR_NO_DATA`) on single-document runs as a normal end of output while preserving published files.
+- Reject `--contact-sheet` without `--images-output` before any work (exit `2`, nothing written) instead of warning and skipping the sheet, and reject `-o`/`--output`, `--images-output` and `--contact-sheet` on `--check-ocr` (exit `2`). The usage error for a run with no input now names the input-free modes `--check-ocr` and `--skill`.
+- Update `skills/pypdftomd/SKILL.md` and CLI `--help`: pin the RapidOCR `uvx` example to the package version, note that directory outputs replace same-named files on re-runs, align `--help` and skill notes with runtime behavior (including `severe_unmapped_glyph_pages` under `--analyze`), and tighten the skill against the Agent Skills best-practices guide.
+
 ## 0.6.0 - 2026-12-17
 
 - Bundle the MIT-licensed agent skill (`pypdftomd/skill/SKILL.md`) in the package and print it with standalone `pypdftomd --skill` (exits `0`).

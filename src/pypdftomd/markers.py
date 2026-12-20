@@ -85,25 +85,82 @@ LOW_CONFIDENCE_MARKER_WITHOUT_IMAGE_TEMPLATE = (
 # looks like them is neutralised at its source, so a marker is only ever read
 # from the start of a line, never from the middle of prose.
 _LINE_START = r"(?:\A|(?<=[\r\n]))"
+_LINE_RE = re.compile(r"[^\r\n]+(?:\r\n|\r|\n)?|\r\n|\r|\n")
 _MARKER_COMMENT_RE = re.compile(_LINE_START + r"<!--[^\r\n]*?-->")
-_LINE_END = r"(?![^\r\n])"
-_LOOKALIKE = (
-    r"(?=<!--[ \t]*(?:Page\b|extraction)"
-    + rf"|(?:-[ \t]*){{3,}}{_LINE_END}"
-    + rf"|(?:\*[ \t]*){{3,}}{_LINE_END}"
-    + rf"|(?:_[ \t]*){{3,}}{_LINE_END})"
-)
-# GFM container prefixes that can hold a thematic break or an HTML comment:
-# block quote ``>``, bullet ``-``/``+``/``*`` and ordered ``1.``/``1)`` markers
-# followed by whitespace, in any nesting.
-_CONTAINER_PREFIX = r"(?:[ \t]*(?:>|[-+*](?=[ \t])|\d{1,9}[.)](?=[ \t])))+"
-_LOOKALIKE_RE = re.compile(
-    _LINE_START
-    + r"(?P<indent>[ \t]*"
-    + _LOOKALIKE
-    + rf"|{_CONTAINER_PREFIX}[ \t]*{_LOOKALIKE})"
-    + r"(?P<first>.)"
-)
+_COMMENT_LOOKALIKE_RE = re.compile(r"<!--[ \t]*(?:Page\b|extraction)")
+
+
+def _thematic_break_bounds(body: str) -> tuple[str, int, int]:
+    """Return ``(marker_char, run_start, third_last)`` for a trailing thematic break.
+
+    Scans backward from the end of ``body`` once so any suffix starting at
+    ``pos`` is a GFM thematic break (at least three ``-``, ``*``, or ``_``
+    characters separated by spaces or tabs) if and only if
+    ``third_last >= 0``, ``run_start <= pos <= third_last``, and
+    ``body[pos] == marker_char``.
+    """
+    index = len(body) - 1
+    while index >= 0 and body[index] in " \t":
+        index -= 1
+    if index < 0 or body[index] not in "-*_":
+        return "", -1, -1
+
+    marker = body[index]
+    count = 0
+    third_last = -1
+    while index >= 0:
+        char = body[index]
+        if char == marker:
+            count += 1
+            if count == 3:
+                third_last = index
+        elif char not in " \t":
+            break
+        index -= 1
+    return marker, index + 1, third_last
+
+
+def _neutralize_line(line: str) -> str:
+    """Neutralize a single line in linear time, preserving its line ending."""
+    body = line.rstrip("\r\n")
+    length = len(body)
+    if length == 0:
+        return line
+
+    tb_char, tb_start, third_last = _thematic_break_bounds(body)
+    pos = 0
+    while pos < length:
+        while pos < length and body[pos] in " \t":
+            pos += 1
+        if pos >= length:
+            return line
+
+        char = body[pos]
+        if (third_last >= 0 and tb_start <= pos <= third_last and char == tb_char) or (
+            char == "<" and _COMMENT_LOOKALIKE_RE.match(body, pos) is not None
+        ):
+            return line[:pos] + "\\" + line[pos:]
+
+        # GFM container prefixes that can hold a thematic break or HTML comment:
+        # block quote ``>``, bullet ``-``/``+``/``*`` and ordered ``1.``/``1)``
+        # markers followed by space or tab, in any nesting.
+        if char == ">":
+            pos += 1
+            continue
+        if char in "-+*" and pos + 1 < length and body[pos + 1] in " \t":
+            pos += 1
+            continue
+        if char.isdecimal():
+            end = pos + 1
+            limit = min(length, pos + 9)
+            while end < limit and body[end].isdecimal():
+                end += 1
+            if end + 1 < length and body[end] in ".)" and body[end + 1] in " \t":
+                pos = end + 1
+                continue
+        break
+
+    return line
 
 
 def neutralize_marker_lookalikes(text: str) -> str:
@@ -122,8 +179,8 @@ def neutralize_marker_lookalikes(text: str) -> str:
     Returns:
         str: ``text`` with a leading backslash on each lookalike line.
     """
-    return _LOOKALIKE_RE.sub(
-        lambda match: match.group("indent") + "\\" + match.group("first"), text
+    return "".join(
+        _neutralize_line(match.group(0)) for match in _LINE_RE.finditer(text)
     )
 
 

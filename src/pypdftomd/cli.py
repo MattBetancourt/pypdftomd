@@ -35,11 +35,16 @@ from pypdftomd.metadata import (
 from pypdftomd.ocr import DEFAULT_OCR_TIMEOUT, OCR_DPI
 from pypdftomd.probes import find_in_pdf, get_pdf_toc
 from pypdftomd.rendering import (
+    _validate_contact_sheet_destination,
     list_page_images,
     render_page_images,
     write_contact_sheets,
 )
-from pypdftomd.stderr_warnings import cli_diagnostics_to_stderr, utf8_lf_stream
+from pypdftomd.stderr_warnings import (
+    cli_diagnostics_to_stderr,
+    is_broken_pipe_error,
+    utf8_lf_stream,
+)
 from pypdftomd.table_format import (
     source_qualified_stem,
     write_extracted_tables,
@@ -66,7 +71,50 @@ if TYPE_CHECKING:
 def _print_stderr(message: object) -> None:
     """Write a diagnostic only when stderr is available."""
     if sys.stderr is not None:
-        print(message, file=sys.stderr)
+        try:
+            print(message, file=sys.stderr)
+        except OSError as exc:
+            if not is_broken_pipe_error(exc):
+                raise
+
+
+def _write_stream(
+    text: str,
+    *,
+    end: str = "\n",
+    stream: TextIO | None = None,
+) -> bool:
+    """Write ``text`` to ``stream`` (default ``sys.stdout``); return False on broken pipe."""
+    target = sys.stdout if stream is None else stream
+    if target is None:
+        return False
+    try:
+        print(text, end=end, file=target, flush=True)
+    except OSError as exc:
+        if is_broken_pipe_error(exc):
+            return False
+        raise
+    return True
+
+
+def _validate_output_path(target: Path, pdf_path: Path) -> None:
+    """Reject an output path that aliases ``pdf_path`` or is an existing directory.
+
+    Raises:
+        ValueError: If ``target`` refers to ``pdf_path`` or is an existing directory.
+    """
+    same_source = target.resolve() == pdf_path.resolve()
+    if not same_source:
+        try:
+            same_source = target.samefile(pdf_path)
+        except FileNotFoundError:
+            pass
+    if same_source:
+        msg = "Output path must not refer to the source PDF."
+        raise ValueError(msg)
+    if target.exists() and target.is_dir():
+        msg = f"Output path is a directory: {target}"
+        raise ValueError(msg)
 
 
 class _PrintSkillAction(argparse.Action):
@@ -102,7 +150,7 @@ class _PrintSkillAction(argparse.Action):
                 f"Error: --skill could not read the bundled skill/SKILL.md ({error}); "
                 "reinstall pypdftomd.\n",
             )
-        sys.stdout.write(text)
+        _write_stream(text, end="")
         parser.exit(0)
 
 
@@ -135,7 +183,7 @@ Exit codes: 0 ok | 1 error | 2 CLI usage error | 3 warnings (--fail-on-warning)"
         "pdf",
         type=Path,
         nargs="*",
-        help="PDF files or dirs (direct PDF children unless -r; omit only with --check-ocr)",
+        help="PDF files or dirs (direct PDF children unless -r; omit only with --check-ocr or --skill)",
     )
     parser.add_argument(
         "-V",
@@ -183,7 +231,7 @@ Exit codes: 0 ok | 1 error | 2 CLI usage error | 3 warnings (--fail-on-warning)"
     output_group.add_argument(
         "--json",
         action="store_true",
-        help="Emit JSON (schema_version 1) to stdout/-o/--output-dir; allows --tables-output",
+        help="Emit JSON (schema_version 1) to stdout/-o/--output-dir; allows --tables-output, --images-output, --contact-sheet",
     )
     output_group.add_argument(
         "--fail-on-warning",
@@ -316,12 +364,12 @@ Exit codes: 0 ok | 1 error | 2 CLI usage error | 3 warnings (--fail-on-warning)"
     inspection_group.add_argument(
         "--metadata",
         action="store_true",
-        help="Print PDF metadata and font-risk assessment as JSON and exit",
+        help="Print PDF metadata and font-risk assessment as JSON and exit; honors --no-heuristics",
     )
     inspection_group.add_argument(
         "--analyze",
         action="store_true",
-        help="Print routing verdict JSON (text_based/needs_ocr/mixed) and exit; honors --pages",
+        help="Print routing verdict JSON (text_based/needs_ocr/mixed) and exit; honors --pages, --no-heuristics",
     )
     inspection_group.add_argument(
         "--list-images",
@@ -345,7 +393,7 @@ Exit codes: 0 ok | 1 error | 2 CLI usage error | 3 warnings (--fail-on-warning)"
         "--render-page-images",
         type=Path,
         metavar="DIR",
-        help="Render PDF pages as PNGs to DIR (1-indexed)",
+        help="Render PDF pages as PNGs to DIR (1-indexed); honors --pages",
     )
     inspection_group.add_argument(
         "--dpi",
@@ -356,29 +404,29 @@ Exit codes: 0 ok | 1 error | 2 CLI usage error | 3 warnings (--fail-on-warning)"
     )
     args = parser.parse_intermixed_args(normalized_argv)
     if not args.pdf and not args.check_ocr:
-        parser.error("the following arguments are required: pdf")
+        parser.error(
+            "the following arguments are required: pdf "
+            "(or use an input-free mode: --check-ocr, --skill)"
+        )
     return args
 
 
-def _write_tables(
-    tables: list[tuple[int, int, list[list[str | None]]]],
-    directory: Path,
-    pdf_path: Path,
+def _report_tables(
+    table_paths: list[Path],
     *,
     quiet: bool = False,
     status_stream: TextIO | None = None,
-) -> list[Path]:
-    """Write the tables as CSV files into ``directory``, list the paths, return them."""
-    table_paths = write_extracted_tables(tables, directory, pdf_path=pdf_path)
+) -> None:
+    """Report written table CSV paths to ``status_stream`` (default ``sys.stdout``)."""
     if quiet:
-        return table_paths
+        return
     stream = sys.stdout if status_stream is None else status_stream
     if table_paths:
         for table_path in table_paths:
-            print(f"Wrote {table_path}", file=stream)
+            if not _write_stream(f"Wrote {table_path}", stream=stream):
+                return
     else:
-        print("No tables found.", file=stream)
-    return table_paths
+        _write_stream("No tables found.", stream=stream)
 
 
 _PAGE_MARKER_RE = re.compile(r"^<!-- Page (\d+) -->$", re.MULTILINE)
@@ -444,6 +492,9 @@ def _run_check_ocr(args: argparse.Namespace) -> int:
             ("--tables-output", args.tables_output is not None),
             ("--json", args.json),
             ("--output-dir", args.output_dir is not None),
+            ("-o/--output", args.output is not None),
+            ("--images-output", args.images_output is not None),
+            ("--contact-sheet", args.contact_sheet is not None),
         )
         if active
     ]
@@ -457,7 +508,7 @@ def _run_check_ocr(args: argparse.Namespace) -> int:
     except Exception as exc:
         _print_stderr(f"Error checking OCR backends: {exc}")
         return 1
-    print(json.dumps(report, indent=2, ensure_ascii=False))
+    _write_stream(json.dumps(report, indent=2, ensure_ascii=False))
     return 0 if available else 1
 
 
@@ -565,6 +616,9 @@ def _run(argv: list[str]) -> int:
                 f"Error: {active_mode} cannot be combined with unused output flags: {joined_flags}",
             )
             return 2
+    if args.contact_sheet is not None and args.images_output is None:
+        _print_stderr("Error: --contact-sheet requires --images-output.")
+        return 2
     try:
         sources = _discover_pdfs(args.pdf, recursive=args.recursive)
         multiple = len(sources) > 1
@@ -700,7 +754,7 @@ def _run_batch(
             if inspection
             else {"schema_version": 1, "version": __version__, "documents": documents}
         )
-        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        _write_stream(json.dumps(payload, indent=2, ensure_ascii=False))
     if not args.quiet:
         _print_stderr(
             f"Batch: {len(sources) - failed} succeeded, {failed} failed"
@@ -718,7 +772,9 @@ def _report_inspection(
 ) -> None:
     """Print the single-document format or collect a source-tagged result."""
     if documents is None:
-        print(json.dumps(result, indent=2, sort_keys=sort_keys, ensure_ascii=False))
+        _write_stream(
+            json.dumps(result, indent=2, sort_keys=sort_keys, ensure_ascii=False)
+        )
     else:
         documents.append({"source": str(pdf_path), "result": result})
 
@@ -851,18 +907,14 @@ def _run_document(
     error_prefix = "Error extracting PDF text"
     try:
         if output_file is not None:
-            same_source = output_file.resolve() == pdf_path.resolve()
-            if not same_source:
-                try:
-                    same_source = output_file.samefile(pdf_path)
-                except FileNotFoundError:
-                    pass
-            if same_source:
-                msg = "Output path must not refer to the source PDF."
-                raise ValueError(msg)
-            if output_file.exists() and output_file.is_dir():
-                msg = f"Output path is a directory: {output_file}"
-                raise ValueError(msg)
+            _validate_output_path(output_file, pdf_path)
+        if args.contact_sheet is not None:
+            contact_sheet = args.contact_sheet.expanduser()
+            _validate_contact_sheet_destination(contact_sheet, pdf_path)
+            if not contact_sheet.suffix:
+                _validate_contact_sheet_destination(
+                    contact_sheet.with_suffix(".png"), pdf_path
+                )
         if args.metadata and not args.analyze:
             error_prefix = "Error reading PDF metadata"
             _report_inspection(
@@ -941,18 +993,24 @@ def _run_document(
 
         if args.render_pages:
             error_prefix = "Error rendering PDF pages"
-            rendered_paths = render_page_images(
-                pdf_path,
-                args.render_pages.expanduser(),
-                pages=args.pages,
-                dpi=args.dpi,
-            )
-            if not args.quiet:
-                if rendered_paths:
-                    for img_path in rendered_paths:
-                        print(f"Wrote {img_path}")
-                else:
-                    print("No pages rendered.")
+            render_dir = args.render_pages.expanduser()
+            with discard_new_artifacts_on_error(
+                independent=True,
+                images_output=render_dir,
+            ):
+                rendered_paths = render_page_images(
+                    pdf_path,
+                    render_dir,
+                    pages=args.pages,
+                    dpi=args.dpi,
+                )
+                if not args.quiet:
+                    if rendered_paths:
+                        for img_path in rendered_paths:
+                            if not _write_stream(f"Wrote {img_path}"):
+                                break
+                    else:
+                        _write_stream("No pages rendered.")
             return 0
 
         if _tables_only(args, output_file):
@@ -1029,23 +1087,34 @@ def _extract_and_write(
     """
     images_output = args.images_output.expanduser() if args.images_output else None
     tables_output = args.tables_output.expanduser() if args.tables_output else None
+    contact_sheet = args.contact_sheet.expanduser() if args.contact_sheet else None
+    tables_only = tables_output is not None and _tables_only(args, output_file)
+    if tables_output is not None and tables_only and not args.fail_on_warning:
+        with discard_new_artifacts_on_error(
+            independent=True,
+            tables_output=tables_output,
+        ):
+            # Tables only: no Markdown is produced, so analyze the pages once here.
+            table_paths = write_extracted_tables(
+                extract_tables_from_pdf(pdf_path, pages=args.pages),
+                tables_output,
+                pdf_path=pdf_path,
+            )
+            _report_tables(table_paths, quiet=args.quiet)
+        return 0
+
+    images_only = _images_only(args, output_file)
+    stdout_has_payload = output_file is None and not tables_only and not images_only
+    # Artifact-only runs print no Markdown or JSON payload, so status lines own stdout.
+    status_stream = sys.stderr if stdout_has_payload else sys.stdout
+
     with discard_new_artifacts_on_error(
         independent=True,
         images_output=images_output,
         output_file=output_file,
         tables_output=tables_output,
-        contact_sheet=(args.contact_sheet.expanduser() if args.contact_sheet else None),
+        contact_sheet=contact_sheet,
     ):
-        tables_only = tables_output is not None and _tables_only(args, output_file)
-        if tables_output is not None and tables_only and not args.fail_on_warning:
-            # Tables only: no Markdown is produced, so analyze the pages once here.
-            _write_tables(
-                extract_tables_from_pdf(pdf_path, pages=args.pages),
-                tables_output,
-                pdf_path,
-                quiet=args.quiet,
-            )
-            return 0
         workers = getattr(args, "workers", None)
         cache_dir: Path | str | None = DEFAULT_CACHE_SENTINEL
         if args.no_cache:
@@ -1071,10 +1140,6 @@ def _extract_and_write(
             include_summary=True,
             cache_dir=cache_dir,
         )
-        images_only = _images_only(args, output_file)
-        stdout_has_payload = output_file is None and not tables_only and not images_only
-        # Artifact-only runs print no Markdown or JSON payload, so status lines own stdout.
-        status_stream = sys.stderr if stdout_has_payload else sys.stdout
         on_progress = (
             None if args.quiet or sys.stderr is None else _extraction_progress_printer()
         )
@@ -1085,12 +1150,10 @@ def _extract_and_write(
                 pdf_path, options, on_progress=on_progress
             )
             image_paths = _collected_image_paths(images_output, output_file)
-            table_paths = _write_tables(
+            table_paths = write_extracted_tables(
                 tables,
                 tables_output,
-                pdf_path,
-                quiet=args.quiet or status_stream is None,
-                status_stream=status_stream,
+                pdf_path=pdf_path,
             )
         else:
             text = extract_with_tables(
@@ -1098,58 +1161,36 @@ def _extract_and_write(
             )[0]
             image_paths = _collected_image_paths(images_output, output_file)
 
-        if images_output is not None and not args.quiet and status_stream is not None:
+        run_images_in_dir: list[Path] = []
+        if images_output is not None:
             images_dir = images_output.resolve()
-            reported_images = [
+            run_images_in_dir = [
                 path for path in image_paths if path.resolve().parent == images_dir
             ]
-            if reported_images:
-                for img_path in reported_images:
-                    print(f"Wrote {img_path}", file=status_stream)
-            else:
-                print("No images found.", file=status_stream)
 
         summary_line = text.partition("\n")[0]
         pages_with_warnings, warning_counts = parse_extraction_summary(summary_line)
         failed_pages = failed_page_numbers(text)
-        if pages_with_warnings:
-            _print_stderr(
-                summary_line.removeprefix("<!-- ").removesuffix(" -->"),
-            )
-        if failed_pages:
-            _print_stderr(f"failed_pages={failed_pages}")
-
-        if has_marker_line(text, LOW_CONFIDENCE_MARKER_PREFIX) or has_marker_line(
-            text, EMPTY_OCR_MARKER
-        ):
-            _print_stderr(
-                "Warning: Low confidence or empty OCR result detected on one or more pages. "
-                "Visually verify rendered fallback images before relying on numeric/tabular data.",
-            )
-
-        if has_marker_line(text, "<!-- extraction-warning:"):
-            _print_stderr(
-                "Warning: Extraction warnings detected on one or more pages. "
-                "Visually verify rendered page images (--render-pages) before relying on extracted text or equations.",
-            )
+        has_low_confidence_or_empty_ocr = has_marker_line(
+            text, LOW_CONFIDENCE_MARKER_PREFIX
+        ) or has_marker_line(text, EMPTY_OCR_MARKER)
+        has_extraction_warning = has_marker_line(text, "<!-- extraction-warning:")
 
         if not args.include_summary:
             text = strip_extraction_summary(text)
 
         sheet_paths: list[Path] = []
-        if args.contact_sheet and not images_output:
-            _print_stderr(
-                "Warning: --contact-sheet requires --images-output; skipping contact sheet.",
-            )
-        if args.contact_sheet and images_output:
+        if contact_sheet and images_output:
             sheet_paths = write_contact_sheets(
                 images_output,
-                args.contact_sheet.expanduser(),
+                contact_sheet,
                 cols=args.contact_sheet_cols,
                 max_per_sheet=args.contact_sheet_max,
                 pdf_path=pdf_path,
+                image_paths=run_images_in_dir,
             )
 
+        batch_document: dict[str, object] | None = None
         if args.json:
             document: dict[str, object] = {
                 "schema_version": 1,
@@ -1168,32 +1209,77 @@ def _extract_and_write(
                 },
             }
             if documents is not None:
-                documents.append(document)
-                return 3 if args.fail_on_warning and pages_with_warnings else 0
-            text = json.dumps(document, indent=2, ensure_ascii=False) + "\n"
+                batch_document = document
+            else:
+                text = json.dumps(document, indent=2, ensure_ascii=False) + "\n"
 
         if output_file is not None:
             with publish_output(
                 output_file, follow_symlinks=args.output_dir is None, preserve_mode=True
             ) as temporary:
                 temporary.write_text(text, encoding="utf-8", newline="\n")
+
+        # Every disk write above is committed; reporting runs inside rollback so
+        # a failed stdout write that is not a closed pipe still discards them.
+        if pages_with_warnings:
+            _print_stderr(
+                summary_line.removeprefix("<!-- ").removesuffix(" -->"),
+            )
+        if failed_pages:
+            _print_stderr(f"failed_pages={failed_pages}")
+
+        if has_low_confidence_or_empty_ocr:
+            _print_stderr(
+                "Warning: Low confidence or empty OCR result detected on one or more pages. "
+                "Visually verify rendered fallback images before relying on numeric/tabular data.",
+            )
+
+        if has_extraction_warning:
+            _print_stderr(
+                "Warning: Extraction warnings detected on one or more pages. "
+                "Visually verify rendered page images (--render-pages) before relying on extracted text or equations.",
+            )
+
+        if tables_output is not None:
+            _report_tables(
+                table_paths,
+                quiet=args.quiet or status_stream is None,
+                status_stream=status_stream,
+            )
+
+        if images_output is not None and not args.quiet and status_stream is not None:
+            if run_images_in_dir:
+                for img_path in run_images_in_dir:
+                    if not _write_stream(f"Wrote {img_path}", stream=status_stream):
+                        break
+            else:
+                _write_stream("No images found.", stream=status_stream)
+
+        if batch_document is not None and documents is not None:
+            documents.append(batch_document)
+            return 3 if args.fail_on_warning and pages_with_warnings else 0
+
+        if output_file is not None:
             if not args.quiet:
-                print(f"Wrote {output_file}")
+                _write_stream(f"Wrote {output_file}")
         # Artifact-only runs with --images-output already wrote their export; skip Markdown on stdout.
         elif not tables_only and not images_only:
-            print(text, end="")
+            _write_stream(text, end="")
 
         if (
-            args.contact_sheet
+            contact_sheet
             and images_output
             and not args.quiet
             and status_stream is not None
         ):
             if sheet_paths:
                 for sheet_path in sheet_paths:
-                    print(f"Wrote {sheet_path}", file=status_stream)
+                    if not _write_stream(f"Wrote {sheet_path}", stream=status_stream):
+                        break
             else:
-                print("No images found for contact sheet.", file=status_stream)
+                _write_stream(
+                    "No images found for contact sheet.", stream=status_stream
+                )
 
         # Every output above is already published; only the exit status changes.
         return 3 if args.fail_on_warning and pages_with_warnings else 0
