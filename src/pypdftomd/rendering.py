@@ -24,7 +24,7 @@ from pypdftomd.vector_art import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterable, Sequence
 
     import pymupdf
 
@@ -505,6 +505,27 @@ def list_page_images(pdf_path: Path, pages: str | None = None) -> list[dict[str,
     return inventory
 
 
+def _validate_contact_sheet_destination(target: Path, pdf_path: Path | None) -> None:
+    """Reject contact sheet destinations that are directories or alias ``pdf_path``.
+
+    Raises:
+        ValueError: If ``target`` is an existing directory or refers to ``pdf_path``.
+    """
+    if pdf_path is not None:
+        same_source = target.resolve() == pdf_path.resolve()
+        if not same_source:
+            try:
+                same_source = target.samefile(pdf_path)
+            except FileNotFoundError:
+                pass
+        if same_source:
+            msg = "Contact sheet path must not refer to the source PDF."
+            raise ValueError(msg)
+    if target.exists() and target.is_dir():
+        msg = f"Contact sheet path is a directory: {target}"
+        raise ValueError(msg)
+
+
 def write_contact_sheets(
     images_output: Path,
     out_path: Path,
@@ -512,6 +533,7 @@ def write_contact_sheets(
     thumb: int = 220,
     max_per_sheet: int = 48,
     pdf_path: Path | None = None,
+    image_paths: Sequence[Path] | None = None,
 ) -> list[Path]:
     """Render labeled grid montage contact sheets of extracted images.
 
@@ -535,18 +557,33 @@ def write_contact_sheets(
             creating a new one (default: 48).
         pdf_path: Optional source document; when given, only files carrying its
             source id are packed.
+        image_paths: Optional explicit sequence of candidate image files to pack.
+            When provided, only those paths are considered (still subject to file,
+            extension, ``pdf_path`` source-id, and filename-pattern filtering) instead
+            of scanning ``images_output``.
 
     Returns:
         list[Path]: List of paths to the generated contact sheet image files.
 
     Raises:
         RuntimeError: If Pillow is not installed.
-        ValueError: If ``cols`` or ``max_per_sheet`` is not a positive ``int``.
+        ValueError: If ``cols`` or ``max_per_sheet`` is not a positive ``int``, or
+            if ``out_path`` or any resolved sheet path is an existing directory or
+            refers to ``pdf_path``.
     """
     require_positive_int(cols, "cols")
     require_positive_int(max_per_sheet, "max_per_sheet")
-    if not images_output.exists() or not images_output.is_dir():
-        return []
+    _validate_contact_sheet_destination(out_path, pdf_path)
+    if not out_path.suffix:
+        _validate_contact_sheet_destination(out_path.with_suffix(".png"), pdf_path)
+
+    candidates: Iterable[Path]
+    if image_paths is None:
+        if not images_output.exists() or not images_output.is_dir():
+            return []
+        candidates = images_output.iterdir()
+    else:
+        candidates = image_paths
 
     # Match the id, not the whole prefix: the readable stem may be truncated.
     source_marker = (
@@ -571,9 +608,9 @@ def write_contact_sheets(
         return (2, 999999, 0, 999999, p.name)
 
     image_extensions = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tiff"}
-    image_paths = [
+    selected_images = [
         p
-        for p in images_output.iterdir()
+        for p in candidates
         if p.is_file()
         and p.suffix.lower() in image_extensions
         and (source_marker is None or source_marker.search(p.name))
@@ -583,9 +620,9 @@ def write_contact_sheets(
             or _FALLBACK_IMAGE_NAME.match(p.name)
         )
     ]
-    image_paths.sort(key=_img_sort_key)
+    selected_images.sort(key=_img_sort_key)
 
-    if not image_paths:
+    if not selected_images:
         return []
 
     try:
@@ -604,21 +641,22 @@ def write_contact_sheets(
     cell_height = thumb + label_height + 2 * cell_padding
 
     chunks = [
-        image_paths[i : i + max_per_sheet]
-        for i in range(0, len(image_paths), max_per_sheet)
+        selected_images[i : i + max_per_sheet]
+        for i in range(0, len(selected_images), max_per_sheet)
     ]
+    sheet_paths = [
+        (out_path if out_path.suffix else out_path.with_suffix(".png"))
+        if len(chunks) == 1
+        else out_path.parent / f"{out_path.stem}_{idx}{out_path.suffix or '.png'}"
+        for idx in range(1, len(chunks) + 1)
+    ]
+    for sheet_path in sheet_paths:
+        _validate_contact_sheet_destination(sheet_path, pdf_path)
 
     make_output_directory(out_path.parent)
     generated_paths: list[Path] = []
 
-    for idx, chunk in enumerate(chunks, 1):
-        if len(chunks) == 1:
-            sheet_path = out_path if out_path.suffix else out_path.with_suffix(".png")
-        else:
-            sheet_path = (
-                out_path.parent / f"{out_path.stem}_{idx}{out_path.suffix or '.png'}"
-            )
-
+    for sheet_path, chunk in zip(sheet_paths, chunks, strict=True):
         num_images = len(chunk)
         actual_cols = min(cols, num_images) if num_images > 0 else cols
         rows = (num_images + actual_cols - 1) // actual_cols
