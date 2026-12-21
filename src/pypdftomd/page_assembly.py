@@ -5,14 +5,13 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
-from functools import reduce
 from itertools import count
 from typing import TYPE_CHECKING, Any
 
 from pypdftomd.links import (
     join_inline,
+    join_wrapped_inlines,
     render_inline,
-    slice_inline,
     strip_inline,
     word_inline,
 )
@@ -594,6 +593,46 @@ def _render_table(
         tables.append(table)
 
 
+def _trailing_token(parts: list[str]) -> str:
+    chunks: list[str] = []
+    for piece in reversed(parts):
+        idx = len(piece) - 1
+        while idx >= 0 and not piece[idx].isspace():
+            idx -= 1
+        if idx >= 0:
+            chunks.append(piece[idx + 1 :])
+            break
+        chunks.append(piece)
+    chunks.reverse()
+    return "".join(chunks)
+
+
+def _join_wrapped_paragraph(lines: list[str]) -> str:
+    parts: list[str] = [lines[0]]
+    for following in lines[1:]:
+        while parts:
+            stripped = parts[-1].rstrip()
+            if stripped:
+                parts[-1] = stripped
+                break
+            parts.pop()
+        tail = following.strip()
+        if parts and parts[-1].endswith("-"):
+            suffix = _trailing_token(parts)
+            if join_wrapped_lines(suffix, tail) == suffix[:-1] + tail:
+                if len(parts[-1]) == 1:
+                    parts.pop()
+                else:
+                    parts[-1] = parts[-1][:-1]
+                if tail:
+                    parts.append(tail)
+                continue
+        parts.append(" ")
+        if tail:
+            parts.append(tail)
+    return "".join(parts)
+
+
 def _render_flow_page(
     analysis: PageAnalysis,
     flow: FlowLayout | None,
@@ -662,33 +701,21 @@ def _render_flow_page(
 
         def _flush() -> None:
             if paragraph:
+                has_links = any(item.linked for item in paragraph_inlines)
                 if fast:
                     _append(
                         " ".join(paragraph),
                         pending,
-                        join_inline(paragraph_inlines, " "),
+                        join_inline(paragraph_inlines, " ") if has_links else None,
                     )
                 else:
-                    combined = paragraph_inlines[0]
-                    for following in paragraph_inlines[1:]:
-                        joined = join_wrapped_lines(combined.text, following.text)
-                        head = slice_inline(combined, 0, len(combined.text.rstrip()))
-                        tail = slice_inline(
-                            following,
-                            len(following.text) - len(following.text.lstrip()),
-                            len(following.text.rstrip()),
-                        )
-                        # The existing plain join is the sole dehyphenation
-                        # decision; apply its exact deletion to provenance.
-                        if joined == head.text[:-1] + tail.text and head.text.endswith(
-                            "-"
-                        ):
-                            combined = join_inline(
-                                (slice_inline(head, 0, len(head.text) - 1), tail)
-                            )
-                        else:
-                            combined = join_inline((head, tail), " ")
-                    _append(reduce(join_wrapped_lines, paragraph), pending, combined)
+                    joined_text = _join_wrapped_paragraph(paragraph)
+                    combined = (
+                        join_wrapped_inlines(paragraph_inlines, join_wrapped_lines)
+                        if has_links
+                        else None
+                    )
+                    _append(joined_text, pending, combined)
                 paragraph.clear()
                 paragraph_inlines.clear()
                 pending.clear()

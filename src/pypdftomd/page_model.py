@@ -317,6 +317,10 @@ class InlineText:
 
     @property
     def text(self) -> str:
+        if not self.runs:
+            return ""
+        if len(self.runs) == 1:
+            return self.runs[0][0]
         return "".join(text for text, _ in self.runs)
 
     @property

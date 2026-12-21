@@ -203,9 +203,9 @@ Common flags:
 | `--pages SPEC` | 1-indexed page selection, e.g. `1-3,7` (default: all pages). |
 | `--ocr-fallback` / `--force-ocr` | Opt-in OCR on unreliable/wordless pages, or force whole-page OCR (mutually exclusive). |
 | `--json` | Emit structured reports with Markdown, page/warning details (`failed_pages`), and artifact paths. Multi-PDF stdout contains a `documents` array. |
-| `--analyze` / `--metadata` / `--list-images` / `--find QUERY` / `--toc` | Print JSON routing verdict (`--analyze`), full metadata/font-risk assessment (`--metadata`), embedded image inventory (`--list-images`), text-layer search matches (`--find`), or embedded outline (`--toc`) and exit. |
+| `--analyze` / `--metadata` / `--list-images` / `--find QUERY` / `--toc` | Print JSON routing verdict (`--analyze`), full metadata/font-risk assessment (`--metadata`), embedded image inventory (`--list-images`), text-layer search matches (`--find`), or embedded outline (`--toc`) and exit (`--analyze` and `--metadata` honor `--workers`). |
 | `--images-output DIR` | Export embedded rasters (`>=30` units) and dense vector PNGs (pair with `--contact-sheet PATH`); add `-o`, `--output-dir`, `-o -`, or `--json` to also emit a report. |
-| `--tables-output DIR` | Export detected tables as collision-safe CSV files; add `-o`, `--output-dir`, `-o -`, or `--json` to also emit a report. |
+| `--tables-output DIR` | Export detected tables as collision-safe CSV files (honors `--workers`, as does `--render-page-images`); add `-o`, `--output-dir`, `-o -`, or `--json` to also emit a report. |
 
 Run `pypdftomd --help` (or `python -m pypdftomd --help`) for the full option list.
 

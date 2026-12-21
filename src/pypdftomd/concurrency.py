@@ -233,6 +233,7 @@ def parallel_process_pages[PageT: PageResult | tuple[int, str]](
     *,
     workers: int | None = None,
     on_progress: Callable[[int, int], None] | None = None,
+    on_chunk_complete: Callable[[list[int]], None] | None = None,
     worker_failure_kind: Literal[
         "embedded_extraction_failed", "ocr_page_render_failed"
     ] = "embedded_extraction_failed",
@@ -253,6 +254,10 @@ def parallel_process_pages[PageT: PageResult | tuple[int, str]](
             ``on_progress(pages_done, pages_total)`` once at phase start
             (``0, total``) and again as each chunk completes. Never pickled
             or passed to worker processes.
+        on_chunk_complete: Optional parent-process-only callback invoked with
+            the list of 1-based page numbers in each chunk as it completes
+            (in completion order, including sequential fallback and isolated
+            single-page retries). Never pickled or passed to worker processes.
         worker_failure_kind: Page failure used only if an isolated retry worker
             also terminates. OCR callers select their render-failure marker.
         **kwargs: Extra keyword arguments passed to worker_fn.
@@ -299,6 +304,8 @@ def parallel_process_pages[PageT: PageResult | tuple[int, str]](
             done += len(chunk)
             if on_progress is not None:
                 on_progress(done, total_pages)
+            if on_chunk_complete is not None:
+                on_chunk_complete(list(chunk))
         seq_results.sort(key=lambda item: item[0])
         return seq_results
 
@@ -356,6 +363,8 @@ def parallel_process_pages[PageT: PageResult | tuple[int, str]](
             done += len(chunk)
             if on_progress is not None:
                 on_progress(done, total_pages)
+            if on_chunk_complete is not None:
+                on_chunk_complete(list(chunk))
 
         def failed_page(number: int) -> list[PageT]:
             template = (

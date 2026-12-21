@@ -47,7 +47,7 @@ from __future__ import annotations
 
 import logging
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from pypdftomd.glyph_list import glyphname2unicode
@@ -158,6 +158,19 @@ class _FontResource:
     letter_family: str | None
     # A Symbol family font under its built-in encoding, and where its glyphs come from.
     symbol: _SymbolSource | None = None
+
+
+@dataclass(slots=True)
+class DocumentFontCache:
+    """Per-document cache of immutable font identity checks keyed by PDF xref.
+
+    Only indirect font objects (``xref > 0``) are cached; inline font
+    dictionaries share ``xref == 0`` and are always inspected fresh. Live
+    MuPDF C font descriptors are never cached across pages.
+    """
+
+    type1_letter_families: dict[int, str | None] = field(default_factory=dict)
+    symbol_sources: dict[int, _SymbolSource | None] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -815,10 +828,12 @@ def _glyph_evidence(
     symbol_private_use: bool,
     suspect: bool,
     op_cap: int | None = None,
+    font_cache: DocumentFontCache | None = None,
 ) -> _GlyphEvidence | None:
     """Return letter replacements and unresolved glyph origins, or None on failure."""
     pdf = mupdf.PdfDocument(document.this)
     descriptors: dict[int, Any] = {}
+    font_types: dict[int, str] = {}
     type3_maps: dict[int, Any] = {}
     type3_names: dict[int, dict[int, str]] = {}
     try:
@@ -863,30 +878,56 @@ def _glyph_evidence(
                 )
                 continue
             descriptors[xref] = descriptor
+            font_types[xref] = record[2]
 
         resource_pointers: dict[int, list[_FontResource]] = {}
         for xref, descriptor in descriptors.items():
             family = None
-            if style_families:
-                try:
-                    _, extension, subtype, program = document.extract_font(xref)
-                except _inspection_errors(mupdf):
-                    logger.warning(
-                        "Unable to inspect font letter identity %s", xref, exc_info=True
-                    )
+            if style_families and font_types.get(xref) == "Type1":
+                if (
+                    font_cache is not None
+                    and xref > 0
+                    and xref in font_cache.type1_letter_families
+                ):
+                    family = font_cache.type1_letter_families[xref]
                 else:
-                    if subtype == "Type1" and program:
-                        # PDF /BaseFont names can rename an unrelated embedded face.
-                        # Corroborate with the embedded program's own font name.
-                        family = _letter_family(_program_font_name(extension, program))
+                    try:
+                        _, extension, subtype, program = document.extract_font(xref)
+                    except _inspection_errors(mupdf):
+                        logger.warning(
+                            "Unable to inspect font letter identity %s",
+                            xref,
+                            exc_info=True,
+                        )
+                    else:
+                        if subtype == "Type1" and program:
+                            # PDF /BaseFont names can rename an unrelated embedded face.
+                            # Corroborate with the embedded program's own font name.
+                            family = _letter_family(
+                                _program_font_name(extension, program)
+                            )
+                        if font_cache is not None and xref > 0:
+                            font_cache.type1_letter_families[xref] = family
             symbol = None
             if symbol_private_use:
-                try:
-                    symbol = _symbol_source(document, xref, descriptor, mupdf)
-                except _inspection_errors(mupdf):
-                    logger.warning(
-                        "Unable to inspect font Symbol identity %s", xref, exc_info=True
-                    )
+                if (
+                    font_cache is not None
+                    and xref > 0
+                    and xref in font_cache.symbol_sources
+                ):
+                    symbol = font_cache.symbol_sources[xref]
+                else:
+                    try:
+                        symbol = _symbol_source(document, xref, descriptor, mupdf)
+                    except _inspection_errors(mupdf):
+                        logger.warning(
+                            "Unable to inspect font Symbol identity %s",
+                            xref,
+                            exc_info=True,
+                        )
+                    else:
+                        if font_cache is not None and xref > 0:
+                            font_cache.symbol_sources[xref] = symbol
             resource_pointers.setdefault(int(descriptor.font.this), []).append(
                 _FontResource(
                     descriptor=descriptor,
@@ -1008,6 +1049,8 @@ def find_glyph_evidence(
     *,
     style: bool,
     op_cap: int | None = None,
+    font_records: Sequence[Any] | None = None,
+    font_cache: DocumentFontCache | None = None,
 ) -> GlyphFindings:
     """Run the device pass over a page's drawn glyphs when its text calls for it.
 
@@ -1042,7 +1085,9 @@ def find_glyph_evidence(
         return nothing
     texts = [text for span_texts in block_span_texts for text in span_texts]
     try:
-        records = page.get_fonts(full=True)
+        records = (
+            page.get_fonts(full=True) if font_records is None else list(font_records)
+        )
         families = {"cmsy", "msbm"}
         if any(_OLDSTYLE_VALUES.search(text) for text in texts):
             families.add("cmmi")
@@ -1071,6 +1116,7 @@ def find_glyph_evidence(
             symbol_private_use=may_symbol,
             suspect=bool(suspect_blocks),
             op_cap=op_cap,
+            font_cache=font_cache,
         )
     except _inspection_errors(mupdf):
         logger.warning("Unable to inspect rendered glyphs", exc_info=True)
@@ -1218,6 +1264,8 @@ def _inspect(
     raw_blocks: list[dict[str, Any]],
     *,
     op_cap: int | None = None,
+    font_records: Sequence[Any] | None = None,
+    font_cache: DocumentFontCache | None = None,
 ) -> tuple[int, list[str] | None]:
     import pymupdf.mupdf as mupdf
 
@@ -1227,6 +1275,8 @@ def _inspect(
         [[span.get("text", "") for span in _spans([block])] for block in raw_blocks],
         style=False,
         op_cap=op_cap,
+        font_records=font_records,
+        font_cache=font_cache,
     )
     if not findings.found:
         # Nothing to join: the count is zero, or fails closed.
@@ -1255,6 +1305,8 @@ def count_unresolved_glyph_blocks(
     raw_blocks: list[dict[str, Any]],
     *,
     op_cap: int | None = None,
+    font_records: Sequence[Any] | None = None,
+    font_cache: DocumentFontCache | None = None,
 ) -> int:
     """Count unresolved-glyph blocks without styling any text.
 
@@ -1266,7 +1318,14 @@ def count_unresolved_glyph_blocks(
     device pass past that many vector fill/stroke ops (``None`` runs the
     whole page); an aborted pass fails closed the same way.
     """
-    return _inspect(page, document, raw_blocks, op_cap=op_cap)[0]
+    return _inspect(
+        page,
+        document,
+        raw_blocks,
+        op_cap=op_cap,
+        font_records=font_records,
+        font_cache=font_cache,
+    )[0]
 
 
 def inspect_unresolved_glyphs(
@@ -1275,6 +1334,8 @@ def inspect_unresolved_glyphs(
     raw_blocks: list[dict[str, Any]],
     *,
     op_cap: int | None = None,
+    font_records: Sequence[Any] | None = None,
+    font_cache: DocumentFontCache | None = None,
 ) -> tuple[int, list[str] | None]:
     """Count unresolved-glyph blocks and return the text with recoveries applied.
 
@@ -1284,4 +1345,11 @@ def inspect_unresolved_glyphs(
     the read the count already makes: a page without a suspect character
     costs no extra read.
     """
-    return _inspect(page, document, raw_blocks, op_cap=op_cap)
+    return _inspect(
+        page,
+        document,
+        raw_blocks,
+        op_cap=op_cap,
+        font_records=font_records,
+        font_cache=font_cache,
+    )

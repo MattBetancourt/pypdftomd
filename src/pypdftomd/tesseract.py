@@ -272,6 +272,21 @@ def _run_tesseract(cmd: list[str], timeout: int, purpose: str) -> None:
         )
 
 
+_BMP_SUPPORTED_MODES: frozenset[str] = frozenset({"1", "L", "P", "RGB", "RGBA"})
+
+
+def _save_tesseract_input(image: Any, workdir: str) -> str:
+    """Serialize *image* into *workdir* as uncompressed BMP when Pillow supports its mode, else PNG."""
+    mode = getattr(image, "mode", None)
+    if mode is None or mode in _BMP_SUPPORTED_MODES:
+        input_path = os.path.join(workdir, "input.bmp")
+        image.save(input_path, format="BMP")
+        return input_path
+    input_path = os.path.join(workdir, "input.png")
+    image.save(input_path, format="PNG")
+    return input_path
+
+
 def tesseract_recognition(
     image: Any,
     config: str | None = None,
@@ -289,9 +304,8 @@ def tesseract_recognition(
     command = resolve_tesseract_command()
     config_tokens = shlex.split(config or "", posix=(os.name != "nt"))
     with tempfile.TemporaryDirectory(prefix="tess_") as workdir:
-        input_path = os.path.join(workdir, "input.png")
+        input_path = _save_tesseract_input(image, workdir)
         output_base = os.path.join(workdir, "output")
-        image.save(input_path, format="PNG")
         cmd = [
             command,
             input_path,
@@ -326,9 +340,8 @@ def tesseract_orientation(image: Any, timeout: int = 60) -> str:
     """
     command = resolve_tesseract_command()
     with tempfile.TemporaryDirectory(prefix="tess_") as workdir:
-        input_path = os.path.join(workdir, "input.png")
+        input_path = _save_tesseract_input(image, workdir)
         output_base = os.path.join(workdir, "output")
-        image.save(input_path, format="PNG")
         cmd = [command, input_path, output_base, "-l", "osd", "--psm", "0"]
         _run_tesseract(cmd, timeout, "orientation detection")
         osd_path = f"{output_base}.osd"

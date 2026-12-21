@@ -2,6 +2,14 @@
 
 User-facing changes and release history for pypdftomd.
 
+## 0.6.2 - 2026-12-21
+
+- Speed up layout and table analysis on dense pages by indexing hyperlink annotation matching, banded-line region scans, and vertical-rule intersection checks, reusing the page line map across recursive region interpretation, and eliminating quadratic string joining during paragraph assembly.
+- Reduce per-page MuPDF and font-inspection overhead by enabling `TEXT_PRESERVE_IMAGES` on `rawdict` only when image bytes are actually collected (reading image bounding boxes via `extractBLOCKS()` otherwise) and caching per-document indirect font-object checks (`xref > 0`) across pages.
+- Parallelize preflight assessment and metadata inspection (`--analyze` / `--metadata` / `get_pdf_metadata`), table-only extraction (`--tables-output` / `extract_tables_from_pdf`), and page rendering (`--render-page-images` / `render_page_images`), adding optional `workers` support to those Python APIs and wiring CLI `--workers` through to each mode.
+- Speed up local OCR and page rendering pipelines by caching RapidOCR engines per process (PID-keyed and thread-safe), passing uncompressed BMP images to Tesseract subprocesses (falling back to PNG for non-BMP modes), skipping redundant PDF unlock checks when already verified by the caller, periodically shrinking MuPDF's internal store during page rendering, and reporting clean render-specific errors on worker crashes.
+- Update `skills/pypdftomd/SKILL.md` version stamp and RapidOCR `uvx` pin to `0.6.2`.
+
 ## 0.6.1 - 2026-12-19
 
 - Eliminate quadratic regex backtracking (ReDoS) in `neutralize_marker_lookalikes` by replacing the backtracking regex with a linear-time per-line scanner that splits strictly on `\r\n`, `\r`, and `\n`.

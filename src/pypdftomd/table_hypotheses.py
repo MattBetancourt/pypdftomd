@@ -311,9 +311,12 @@ class _VerticalRuleIndex:
     __slots__ = (
         "_chains_by_x",
         "_fallback",
+        "_intersect_by_x",
         "_mid_xs",
         "_raw_by_x",
         "_rules",
+        "_v_by_y0_starts",
+        "_v_prefix_max_y1",
         "_v_segments",
     )
 
@@ -323,6 +326,9 @@ class _VerticalRuleIndex:
             float, tuple[tuple[float, ...], tuple[float, ...]] | None
         ] = {}
         self._raw_by_x: dict[float, tuple[tuple[float, float], ...]] = {}
+        self._intersect_by_x: dict[
+            float, tuple[tuple[float, ...], tuple[float, ...]]
+        ] = {}
 
         v_segments: list[tuple[float, float, float]] = []
         for rule in rules:
@@ -336,6 +342,8 @@ class _VerticalRuleIndex:
                 self._fallback = True
                 self._mid_xs: tuple[float, ...] = ()
                 self._v_segments: tuple[tuple[float, float, float], ...] = ()
+                self._v_by_y0_starts: tuple[float, ...] = ()
+                self._v_prefix_max_y1: tuple[float, ...] = ()
                 return
             if rule.orientation == "v":
                 mid_x = (bbox[0] + bbox[2]) / 2
@@ -343,6 +351,8 @@ class _VerticalRuleIndex:
                     self._fallback = True
                     self._mid_xs = ()
                     self._v_segments = ()
+                    self._v_by_y0_starts = ()
+                    self._v_prefix_max_y1 = ()
                     return
                 v_segments.append((mid_x, bbox[1], bbox[3]))
 
@@ -350,6 +360,15 @@ class _VerticalRuleIndex:
         v_segments.sort(key=lambda seg: seg[0])
         self._v_segments = tuple(v_segments)
         self._mid_xs = tuple(seg[0] for seg in v_segments)
+        by_y0 = sorted(((y0, y1) for _, y0, y1 in v_segments), key=lambda seg: seg[0])
+        self._v_by_y0_starts = tuple(y0 for y0, _ in by_y0)
+        prefix_max: list[float] = []
+        running = -math.inf
+        for _, y1 in by_y0:
+            if y1 > running:
+                running = y1
+            prefix_max.append(running)
+        self._v_prefix_max_y1 = tuple(prefix_max)
 
     def _populate_x(
         self, x: float
@@ -407,6 +426,118 @@ class _VerticalRuleIndex:
             if y1 >= reach:
                 reach = y1
         return reach >= bottom - _RULE_JOIN_PT
+
+    def has_spanning_rule(self, top: float, bottom: float) -> bool:
+        """Return whether any vertical rule spans ``[top, bottom]``."""
+        if self._fallback or not (math.isfinite(top) and math.isfinite(bottom)):
+            return any(
+                rule.orientation == "v"
+                and rule.bbox[1] <= top
+                and rule.bbox[3] >= bottom
+                for rule in self._rules
+            )
+        idx = bisect.bisect_right(self._v_by_y0_starts, top)
+        return idx > 0 and self._v_prefix_max_y1[idx - 1] >= bottom
+
+    def intersects(self, x: float, y0: float, y1: float) -> bool:
+        """Return whether any vertical rule near ``x`` intersects ``(y0, y1)``."""
+        if self._fallback or not (
+            math.isfinite(x) and math.isfinite(y0) and math.isfinite(y1)
+        ):
+            return any(
+                r.orientation == "v"
+                and abs((r.bbox[0] + r.bbox[2]) / 2 - x) <= _RULE_JOIN_PT
+                and r.bbox[1] < y1
+                and r.bbox[3] > y0
+                for r in self._rules
+            )
+        cached = self._intersect_by_x.get(x)
+        if cached is None:
+            margin = _RULE_JOIN_PT + max(1.0, abs(x)) * 1e-12
+            lo = bisect.bisect_left(self._mid_xs, x - margin)
+            hi = bisect.bisect_right(self._mid_xs, x + margin)
+            matched = sorted(
+                (
+                    (seg_y0, seg_y1)
+                    for mid_x, seg_y0, seg_y1 in self._v_segments[lo:hi]
+                    if abs(mid_x - x) <= _RULE_JOIN_PT
+                ),
+                key=lambda interval: interval[0],
+            )
+            starts = tuple(seg_y0 for seg_y0, _ in matched)
+            prefix_max: list[float] = []
+            running = -math.inf
+            for _, seg_y1 in matched:
+                if seg_y1 > running:
+                    running = seg_y1
+                prefix_max.append(running)
+            cached = (starts, tuple(prefix_max))
+            self._intersect_by_x[x] = cached
+        starts, prefix_max_y1 = cached
+        idx = bisect.bisect_left(starts, y1)
+        return idx > 0 and prefix_max_y1[idx - 1] > y0
+
+
+class _HorizontalRuleIndex:
+    """Reusable spatial index over horizontal rules sorted by vertical midpoint."""
+
+    __slots__ = ("_fallback", "_h_mid_ys", "_h_segments", "_rules")
+
+    def __init__(self, rules: Sequence[Rule]) -> None:
+        self._rules: Sequence[Rule] = rules
+        h_segments: list[tuple[float, float, float]] = []
+        for rule in rules:
+            bbox = rule.bbox
+            if not (
+                math.isfinite(bbox[0])
+                and math.isfinite(bbox[1])
+                and math.isfinite(bbox[2])
+                and math.isfinite(bbox[3])
+            ):
+                self._fallback = True
+                self._h_mid_ys: tuple[float, ...] = ()
+                self._h_segments: tuple[tuple[float, float, float], ...] = ()
+                return
+            if rule.orientation == "h":
+                mid_y = (bbox[1] + bbox[3]) / 2
+                if not math.isfinite(mid_y):
+                    self._fallback = True
+                    self._h_mid_ys = ()
+                    self._h_segments = ()
+                    return
+                h_segments.append((mid_y, bbox[0], bbox[2]))
+        self._fallback = False
+        h_segments.sort(key=lambda seg: seg[0])
+        self._h_segments = tuple(h_segments)
+        self._h_mid_ys = tuple(seg[0] for seg in h_segments)
+
+    def segments_in_y(
+        self, y_lo: float, y_hi: float
+    ) -> list[tuple[float, float]] | None:
+        """Return ``(x0, x1)`` for horizontal rules with ``y_lo <= mid_y <= y_hi``."""
+        if self._fallback or not (math.isfinite(y_lo) and math.isfinite(y_hi)):
+            return None
+        if y_lo > y_hi:
+            return []
+        eps = max(1.0, abs(y_lo), abs(y_hi)) * 1e-12
+        lo = bisect.bisect_left(self._h_mid_ys, y_lo - eps)
+        hi = bisect.bisect_right(self._h_mid_ys, y_hi + eps)
+        return [
+            (x0, x1)
+            for mid_y, x0, x1 in self._h_segments[lo:hi]
+            if y_lo <= mid_y <= y_hi
+        ]
+
+
+def _has_near_barrier(sorted_barriers: Sequence[float], edge: float) -> bool:
+    if not sorted_barriers:
+        return False
+    if not math.isfinite(edge):
+        return any(abs(y - edge) <= _RULE_JOIN_PT for y in sorted_barriers)
+    idx = bisect.bisect_left(sorted_barriers, edge)
+    if idx < len(sorted_barriers) and abs(sorted_barriers[idx] - edge) <= _RULE_JOIN_PT:
+        return True
+    return idx > 0 and abs(sorted_barriers[idx - 1] - edge) <= _RULE_JOIN_PT
 
 
 def _covers_rule(rules: Sequence[Rule], x: float, top: float, bottom: float) -> bool:
@@ -621,6 +752,8 @@ def _rule_between(
     columns: set[int | None],
     upper: float,
     lower: float,
+    *,
+    h_index: _HorizontalRuleIndex | None = None,
 ) -> bool:
     """Whether a horizontal rule separates two physical rows in these columns.
 
@@ -631,6 +764,16 @@ def _rule_between(
     end, like a cell border. A shorter underline does not divide the rows.
     """
     widths = [spans[column] for column in columns if column is not None]
+    if not widths:
+        return False
+    if h_index is not None:
+        segs = h_index.segments_in_y(upper - _RULE_JOIN_PT, lower + _RULE_JOIN_PT)
+        if segs is not None:
+            return any(
+                x0 <= left + _RULE_JOIN_PT and x1 >= right - _RULE_JOIN_PT
+                for x0, x1 in segs
+                for left, right in widths
+            )
     return any(
         rule.orientation == "h"
         and upper - _RULE_JOIN_PT <= (rule.bbox[1] + rule.bbox[3]) / 2
@@ -805,6 +948,8 @@ def _subdivide_runs(
     xs: Sequence[float],
     rules: Sequence[Rule],
     occupied: Set[int | None] | None,
+    *,
+    h_index: _HorizontalRuleIndex | None = None,
 ) -> list[tuple[list[list[Word]], float, float]]:
     """Split a ruled band's visual rows into runs, one per logical row.
 
@@ -888,7 +1033,14 @@ def _subdivide_runs(
                 or valued
                 or (
                     bool(row_cols)
-                    and _rule_between(rules, ranges, row_cols, prev_bottom, row_top)
+                    and _rule_between(
+                        rules,
+                        ranges,
+                        row_cols,
+                        prev_bottom,
+                        row_top,
+                        h_index=h_index,
+                    )
                 )
             )
         if start_new:
@@ -1085,6 +1237,9 @@ def _rowspan_mask(
     rules: Sequence[Rule],
     edges: Sequence[float],
     boundaries: Sequence[tuple[float, float]],
+    *,
+    v_index: _VerticalRuleIndex | None = None,
+    h_index: _HorizontalRuleIndex | None = None,
 ) -> list[list[bool]]:
     """Per-cell 'merged with the cell above' mask, read from the rules.
 
@@ -1094,26 +1249,52 @@ def _rowspan_mask(
     centre. Used only as a density excuse, never to merge rows or emit spans.
     """
     tol = TABLE_GRID_CLUSTER_PT
-    mask = [[False] * (len(edges) - 1) for _ in range(len(boundaries))]
+    num_cols = len(edges) - 1
+    mask = [[False] * num_cols for _ in range(len(boundaries))]
+    centres = [(edges[c] + edges[c + 1]) / 2 for c in range(num_cols)]
     for r in range(1, len(boundaries)):
         upper, lower = boundaries[r]
-        continues = any(
-            rule.orientation == "v"
-            and rule.bbox[1] <= upper - tol
-            and rule.bbox[3] >= lower + tol
-            for rule in rules
+        continues = (
+            v_index.has_spanning_rule(upper - tol, lower + tol)
+            if v_index is not None
+            else any(
+                rule.orientation == "v"
+                and rule.bbox[1] <= upper - tol
+                and rule.bbox[3] >= lower + tol
+                for rule in rules
+            )
         )
         if not continues:
             continue
-        for c in range(len(edges) - 1):
-            centre = (edges[c] + edges[c + 1]) / 2
-            stroked = any(
-                rule.orientation == "h"
-                and upper - tol <= (rule.bbox[1] + rule.bbox[3]) / 2 <= lower + tol
-                and rule.bbox[0] <= centre <= rule.bbox[2]
-                for rule in rules
-            )
-            mask[r][c] = not stroked
+        segs = (
+            h_index.segments_in_y(upper - tol, lower + tol)
+            if h_index is not None
+            else None
+        )
+        if segs is not None:
+            valid_segs = sorted((x0, x1) for x0, x1 in segs if x0 <= x1)
+            starts: list[float] = []
+            ends: list[float] = []
+            for x0, x1 in valid_segs:
+                if ends and x0 <= ends[-1]:
+                    if x1 > ends[-1]:
+                        ends[-1] = x1
+                else:
+                    starts.append(x0)
+                    ends.append(x1)
+            for c, centre in enumerate(centres):
+                idx = bisect.bisect_right(starts, centre) - 1
+                stroked = idx >= 0 and ends[idx] >= centre
+                mask[r][c] = not stroked
+        else:
+            for c, centre in enumerate(centres):
+                stroked = any(
+                    rule.orientation == "h"
+                    and upper - tol <= (rule.bbox[1] + rule.bbox[3]) / 2 <= lower + tol
+                    and rule.bbox[0] <= centre <= rule.bbox[2]
+                    for rule in rules
+                )
+                mask[r][c] = not stroked
     return mask
 
 
@@ -1211,11 +1392,70 @@ def _without_header_frame(rules: Sequence[Rule], frame: BBox) -> tuple[Rule, ...
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _HypothesisContext:
+    by_line: Mapping[int, TextLine]
+    ids: set[int]
+    rules: tuple[Rule, ...]
+    xs: tuple[float, ...]
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    ruled: bool
+    single_column: bool
+    visual_rows: tuple[tuple[Word, ...], ...]
+    v_index: _VerticalRuleIndex | None
+    h_index: _HorizontalRuleIndex | None
+
+
+def _prepare_hypothesis_context(
+    region: Region,
+    words: Sequence[Word],
+    lines: Sequence[TextLine],
+    geometry: PageGeometry,
+    by_line: Mapping[int, TextLine] | None,
+) -> TableHypothesis | _HypothesisContext:
+    def failed(reason: AbstentionReason) -> TableHypothesis:
+        return TableHypothesis(None, reason)
+
+    validated = _validated_inputs(region, words, lines, failed, by_line=by_line)
+    if isinstance(validated, TableHypothesis):
+        return validated
+    resolved_by_line, ids = validated
+    rules = _region_rules(region, geometry)
+    x0, y0, x1, y1 = region.bbox
+    rules, vertical, xs = _vertical_rule_columns(rules, x0, y0, x1, y1)
+    x0, y0, x1, y1, xs, ruled, single_column = _ruled_frame(
+        region, words, geometry, rules, vertical, xs, x0, y0, x1, y1, True
+    )
+    visual_rows = baseline_rows(words, resolved_by_line)
+    v_index = _VerticalRuleIndex(rules) if rules else None
+    h_index = _HorizontalRuleIndex(rules) if rules else None
+    return _HypothesisContext(
+        by_line=resolved_by_line,
+        ids=ids,
+        rules=rules,
+        xs=xs,
+        x0=x0,
+        y0=y0,
+        x1=x1,
+        y1=y1,
+        ruled=ruled,
+        single_column=single_column,
+        visual_rows=visual_rows,
+        v_index=v_index,
+        h_index=h_index,
+    )
+
+
 def build_table_hypothesis(
     region: Region,
     words: Sequence[Word],
     lines: Sequence[TextLine],
     geometry: PageGeometry,
+    *,
+    by_line: Mapping[int, TextLine] | None = None,
 ) -> TableHypothesis:
     """Check every owned word against one complete region-local grid.
 
@@ -1228,13 +1468,16 @@ def build_table_hypothesis(
     pass succeeds, a two-row fallback retries inferred tracks with body-length
     floors lifted, subject to ``_two_row_plausible``.
     """
-    hypothesis = _hypothesis(region, words, lines, geometry, True, False)
+    ctx = _prepare_hypothesis_context(region, words, lines, geometry, by_line)
+    if isinstance(ctx, TableHypothesis):
+        return ctx
+    hypothesis = _hypothesis(region, words, lines, geometry, True, False, _ctx=ctx)
     if hypothesis is None:
-        hypothesis = _hypothesis(region, words, lines, geometry, False, False)
+        hypothesis = _hypothesis(region, words, lines, geometry, False, False, _ctx=ctx)
     # Only the inferred pass bails; the normal pass always decides.
     hypothesis = hypothesis or TableHypothesis(None, "row_overlap")
-    if hypothesis.table is None:
-        retry = _hypothesis(region, words, lines, geometry, True, True)
+    if hypothesis.table is None and (not ctx.ruled or ctx.single_column):
+        retry = _hypothesis(region, words, lines, geometry, True, True, _ctx=ctx)
         if retry is not None and retry.table is not None:
             return retry
     return hypothesis
@@ -1317,6 +1560,8 @@ def _hypothesis(
     inferred: bool,
     two_row: bool,
     single_column_ok: bool = True,
+    *,
+    _ctx: _HypothesisContext | None = None,
 ) -> TableHypothesis | None:
     """`build_table_hypothesis` with or without the inferred pass.
 
@@ -1328,17 +1573,19 @@ def _hypothesis(
     def failed(reason: AbstentionReason) -> TableHypothesis:
         return TableHypothesis(None, reason)
 
-    validated = _validated_inputs(region, words, lines, failed)
-    if isinstance(validated, TableHypothesis):
-        return validated
-    by_line, ids = validated
-    rules = _region_rules(region, geometry)
-    x0, y0, x1, y1 = region.bbox
-    rules, vertical, xs = _vertical_rule_columns(rules, x0, y0, x1, y1)
-    x0, y0, x1, y1, xs, ruled, single_column = _ruled_frame(
-        region, words, geometry, rules, vertical, xs, x0, y0, x1, y1, single_column_ok
-    )
-    visual_rows = baseline_rows(words, by_line)
+    if _ctx is None:
+        prepared = _prepare_hypothesis_context(region, words, lines, geometry, None)
+        if isinstance(prepared, TableHypothesis):
+            return prepared
+        _ctx = prepared
+    by_line = _ctx.by_line
+    ids = _ctx.ids
+    rules = _ctx.rules
+    xs = _ctx.xs
+    x0, y0, x1, y1 = _ctx.x0, _ctx.y0, _ctx.x1, _ctx.y1
+    ruled = _ctx.ruled
+    single_column = _ctx.single_column
+    visual_rows = _ctx.visual_rows
     # When a one-column ruled frame contains text that seeds a valid
     # multi-column borderless table (>= TABLE_MIN_COLUMNS), prefer that
     # multi-column table; otherwise keep the one-column frame.
@@ -1350,7 +1597,7 @@ def _hypothesis(
         seed = seed_tracks(visual_rows, inferred, two_row)
         if seed is not None and len(seed.tracks) >= TABLE_MIN_COLUMNS:
             tracked = _hypothesis(
-                region, words, lines, geometry, inferred, two_row, False
+                region, words, lines, geometry, inferred, two_row, False, _ctx=_ctx
             )
             if tracked is None or (
                 tracked.table is not None
@@ -1380,10 +1627,13 @@ def _hypothesis(
     wrap_only: set[int] = set()
     spans: list[tuple[float, float]] = list(itertools.pairwise(xs))
     v_index = (
-        _VerticalRuleIndex(rules)
+        _ctx.v_index
+        if _ctx.v_index is not None
+        else _VerticalRuleIndex(rules)
         if ruled or (seeded is None and not single_column)
         else None
     )
+    h_index = _ctx.h_index if ruled else None
     homes = (
         _merged_homes(visual_rows, xs, rules, v_index=v_index)
         if seeded is None and not single_column
@@ -1424,7 +1674,9 @@ def _hypothesis(
         # sides beyond clearance (`_RULE_JOIN_PT` for drawn dividers,
         # `TABLE_TRACK_TOLERANCE_PT` for two-column gutter cuts).
         if ruled:
-            if any(_ruled_straddles(word, xs, rules) for word in words):
+            if any(
+                _ruled_straddles(word, xs, rules, v_index=v_index) for word in words
+            ):
                 return failed("split_word")
         else:
             clearance = TABLE_TRACK_TOLERANCE_PT
@@ -1485,9 +1737,7 @@ def _hypothesis(
         by_band: dict[int, list[Word]] = {}
         for word in row:
             y = min(max((word.bbox[1] + word.bbox[3]) / 2, ys[0]), ys[-1])
-            index = next(
-                k for k, (a, b) in enumerate(itertools.pairwise(ys)) if a <= y <= b
-            )
+            index = min(max(bisect.bisect_left(ys, y) - 1, 0), len(ys) - 2)
             by_band.setdefault(index, []).append(word)
         for index, band_words in by_band.items():
             bands[index].append(tuple(band_words))
@@ -1500,7 +1750,7 @@ def _hypothesis(
     # A band is drawn when both edges lie on a horizontal barrier; an open
     # outer band takes its edge from the vertical rules alone.
     drawn_bands = [
-        all(any(abs(y - edge) <= _RULE_JOIN_PT for y in horizontal) for edge in edges)
+        all(_has_near_barrier(horizontal, edge) for edge in edges)
         for edges in itertools.pairwise(ys)
     ]
     row_ruled = ruled and boundaries >= 3 and sum(1 for band in bands if band) >= 2
@@ -1530,7 +1780,7 @@ def _hypothesis(
             above_bottom: float | None = None
             runs: list[list[Word]] = []
             for run_rows, run_top, run_bottom in _subdivide_runs(
-                band, xs, rules, occupied if row_ruled else None
+                band, xs, rules, occupied if row_ruled else None, h_index=h_index
             ):
                 run = [word for row in run_rows for word in row]
                 runs.append(run)
@@ -1540,8 +1790,7 @@ def _hypothesis(
                     (top, top) if above_bottom is None else (above_bottom, run_top)
                 )
                 drawn_starts.append(
-                    above_bottom is None
-                    and any(abs(y - top) <= _RULE_JOIN_PT for y in horizontal)
+                    above_bottom is None and _has_near_barrier(horizontal, top)
                 )
                 above_bottom = run_bottom
             if _track_overlap(runs, column, count):
@@ -1707,7 +1956,7 @@ def _hypothesis(
             stat_cols.pop()
         # Excuse empty spanned cells only when the head of their vertical merge
         # carries text, using drawn row boundaries rather than word tops.
-        mask_full = _rowspan_mask(rules, xs, bounds)
+        mask_full = _rowspan_mask(rules, xs, bounds, v_index=v_index, h_index=h_index)
         mask = [[row[c] for c in stat_cols] for row in mask_full]
         stat_rows = [
             r for r, row in enumerate(cell_words) if any(row[c] for c in stat_cols)
@@ -1769,28 +2018,34 @@ def _validated_inputs(
     words: Sequence[Word],
     lines: Sequence[TextLine],
     failed: Callable[[AbstentionReason], TableHypothesis],
-) -> TableHypothesis | tuple[dict[int, TextLine], set[int]]:
+    *,
+    by_line: Mapping[int, TextLine] | None = None,
+) -> TableHypothesis | tuple[Mapping[int, TextLine], set[int]]:
     """Phase 0 of `_hypothesis`: the abstention for bad input, else (by_line, ids)."""
     if not words:
         return failed("too_few_rows")
-    by_line = {line.id: line for line in lines}
+    resolved_by_line: Mapping[int, TextLine] = (
+        by_line if by_line is not None else {line.id: line for line in lines}
+    )
     if not all(
         all(math.isfinite(value) for value in word.bbox)
         and _inside(word.bbox, region.bbox)
-        and word.line_id in by_line
+        and word.line_id in resolved_by_line
         for word in words
     ) or not all(math.isfinite(value) for value in region.bbox):
         return failed("invalid_geometry")
     ids = {word.id for word in words}
-    if any(not set(by_line[word.line_id].word_ids) <= ids for word in words):
-        return failed("mixed_line")
-    if any(
-        not math.isfinite(by_line[word.line_id].baseline)
-        or not all(math.isfinite(value) for value in by_line[word.line_id].bbox)
-        for word in words
-    ):
-        return failed("invalid_geometry")
-    return by_line, ids
+    seen_lines = {word.line_id for word in words}
+    for line_id in seen_lines:
+        if not all(wid in ids for wid in resolved_by_line[line_id].word_ids):
+            return failed("mixed_line")
+    for line_id in seen_lines:
+        line = resolved_by_line[line_id]
+        if not math.isfinite(line.baseline) or not all(
+            math.isfinite(value) for value in line.bbox
+        ):
+            return failed("invalid_geometry")
+    return resolved_by_line, ids
 
 
 def _region_rules(region: Region, geometry: PageGeometry) -> tuple[Rule, ...]:
@@ -1971,21 +2226,38 @@ def _ruled_frame(
     return x0, y0, x1, y1, xs, ruled, single_column
 
 
-def _ruled_straddles(word: Word, xs: tuple[float, ...], rules: Sequence[Rule]) -> bool:
+def _ruled_straddles(
+    word: Word,
+    xs: tuple[float, ...],
+    rules: Sequence[Rule],
+    *,
+    v_index: _VerticalRuleIndex | None = None,
+) -> bool:
     """Whether the word straddles an interior divider with a drawn rule through it."""
-    for divider in xs[1:-1]:
-        if (
-            word.bbox[0] < divider - _RULE_JOIN_PT
-            and word.bbox[2] > divider + _RULE_JOIN_PT
-        ):
+    if len(xs) <= 2:
+        return False
+    w_left, w_top, w_right, w_bot = word.bbox
+    if math.isfinite(w_left) and math.isfinite(w_right):
+        eps = max(1.0, abs(w_left), abs(w_right)) * 1e-12
+        lo = bisect.bisect_right(xs, w_left + _RULE_JOIN_PT - eps, 1, len(xs) - 1)
+        hi = bisect.bisect_left(xs, w_right - _RULE_JOIN_PT + eps, lo, len(xs) - 1)
+        dividers = xs[lo:hi]
+    else:
+        dividers = xs[1:-1]
+    for divider in dividers:
+        if w_left < divider - _RULE_JOIN_PT and w_right > divider + _RULE_JOIN_PT:
             # Only veto if a vertical rule actually exists at this divider
             # intersecting the word's vertical span.
-            if any(
-                r.orientation == "v"
-                and abs((r.bbox[0] + r.bbox[2]) / 2 - divider) <= _RULE_JOIN_PT
-                and r.bbox[1] < word.bbox[3]
-                and r.bbox[3] > word.bbox[1]
-                for r in rules
+            if (
+                v_index.intersects(divider, w_top, w_bot)
+                if v_index is not None
+                else any(
+                    r.orientation == "v"
+                    and abs((r.bbox[0] + r.bbox[2]) / 2 - divider) <= _RULE_JOIN_PT
+                    and r.bbox[1] < w_bot
+                    and r.bbox[3] > w_top
+                    for r in rules
+                )
             ):
                 return True
     return False

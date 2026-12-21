@@ -337,7 +337,7 @@ Exit codes: 0 ok | 1 error | 2 CLI usage error | 3 warnings (--fail-on-warning)"
         "--tables-output",
         type=Path,
         metavar="DIR",
-        help="Export detected tables to DIR as CSV; artifact-only unless -o/--output-dir/--json",
+        help="Export detected tables to DIR as CSV; artifact-only unless -o/--output-dir/--json; honors --workers",
     )
     export_group.add_argument(
         "--contact-sheet",
@@ -364,12 +364,12 @@ Exit codes: 0 ok | 1 error | 2 CLI usage error | 3 warnings (--fail-on-warning)"
     inspection_group.add_argument(
         "--metadata",
         action="store_true",
-        help="Print PDF metadata and font-risk assessment as JSON and exit; honors --no-heuristics",
+        help="Print PDF metadata and font-risk assessment as JSON and exit; honors --no-heuristics, --workers",
     )
     inspection_group.add_argument(
         "--analyze",
         action="store_true",
-        help="Print routing verdict JSON (text_based/needs_ocr/mixed) and exit; honors --pages, --no-heuristics",
+        help="Print routing verdict JSON (text_based/needs_ocr/mixed) and exit; honors --pages, --no-heuristics, --workers",
     )
     inspection_group.add_argument(
         "--list-images",
@@ -393,7 +393,7 @@ Exit codes: 0 ok | 1 error | 2 CLI usage error | 3 warnings (--fail-on-warning)"
         "--render-page-images",
         type=Path,
         metavar="DIR",
-        help="Render PDF pages as PNGs to DIR (1-indexed); honors --pages",
+        help="Render PDF pages as PNGs to DIR (1-indexed); honors --pages, --workers",
     )
     inspection_group.add_argument(
         "--dpi",
@@ -919,7 +919,11 @@ def _run_document(
             error_prefix = "Error reading PDF metadata"
             _report_inspection(
                 pdf_path,
-                get_pdf_metadata(pdf_path, no_heuristics=args.no_heuristics),
+                get_pdf_metadata(
+                    pdf_path,
+                    no_heuristics=args.no_heuristics,
+                    workers=args.workers,
+                ),
                 documents,
                 sort_keys=True,
             )
@@ -941,6 +945,7 @@ def _run_document(
                 pages=selected,
                 on_page=on_page,
                 no_heuristics=args.no_heuristics,
+                workers=args.workers,
             )
             assessment = result["extraction_assessment"]
             if assessment is None:
@@ -1003,6 +1008,7 @@ def _run_document(
                     render_dir,
                     pages=args.pages,
                     dpi=args.dpi,
+                    workers=args.workers,
                 )
                 if not args.quiet:
                     if rendered_paths:
@@ -1096,7 +1102,9 @@ def _extract_and_write(
         ):
             # Tables only: no Markdown is produced, so analyze the pages once here.
             table_paths = write_extracted_tables(
-                extract_tables_from_pdf(pdf_path, pages=args.pages),
+                extract_tables_from_pdf(
+                    pdf_path, pages=args.pages, workers=args.workers
+                ),
                 tables_output,
                 pdf_path=pdf_path,
             )

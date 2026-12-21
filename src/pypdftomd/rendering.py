@@ -15,9 +15,17 @@ from pypdftomd.artifacts import (
     make_output_directory,
     publish_output,
 )
+from pypdftomd.concurrency import (
+    parallel_process_pages,
+    resolve_worker_count,
+)
 from pypdftomd.stderr_warnings import emit_warning
 from pypdftomd.table_format import source_id, source_qualified_name
-from pypdftomd.types import require_positive_int, require_positive_int_dpi
+from pypdftomd.types import (
+    PageResult,
+    require_positive_int,
+    require_positive_int_dpi,
+)
 from pypdftomd.vector_art import (
     detect_dense_vector_figures,
     is_dense_image_page,
@@ -717,8 +725,42 @@ def write_contact_sheets(
     return generated_paths
 
 
+_RENDER_STORE_SHRINK_PAGES = 4
+
+
+def _render_page_chunk(
+    pdf_path: Path,
+    page_chunk: list[int],
+    *,
+    images_output: Path,
+    dpi: int,
+) -> list[tuple[int, str]]:
+    """Render a slice of 1-indexed PDF pages to PNGs in ``images_output``."""
+    import pymupdf
+
+    chunk_results: list[tuple[int, str]] = []
+    with pymupdf.open(str(pdf_path)) as doc:
+        for index, page_number in enumerate(page_chunk, start=1):
+            page = doc[page_number - 1]
+            pix = render_page_pixmap(page, dpi=dpi)
+            img_path = images_output / source_qualified_name(
+                pdf_path, f"page_{page_number:03}.png"
+            )
+            with publish_output(img_path) as temporary:
+                pix.save(str(temporary))
+            chunk_results.append((page_number, str(img_path)))
+            del pix
+            if index % _RENDER_STORE_SHRINK_PAGES == 0:
+                pymupdf.TOOLS.store_shrink(100)
+    return chunk_results
+
+
 def render_page_images(
-    pdf_path: Path, output_dir: Path, pages: str | None = None, dpi: int = 150
+    pdf_path: Path,
+    output_dir: Path,
+    pages: str | None = None,
+    dpi: int = 150,
+    workers: int | None = None,
 ) -> list[Path]:
     """Render full PDF pages directly to PNG images in output_dir.
 
@@ -731,17 +773,25 @@ def render_page_images(
         pages: Optional comma-separated page range string (e.g., '1-3,5'). If
             None, all pages in the PDF are rendered.
         dpi: Dots per inch resolution for rendering (default: 150).
+        workers: Optional positive integer worker process count for parallel
+            multi-page rendering, or None to select automatically based on
+            page count, CPUs, and available memory.
 
     Returns:
-        list[Path]: List of file paths to the rendered PNG images.
+        list[Path]: List of file paths to the rendered PNG images in ascending
+            document page order.
 
     Raises:
         RuntimeError: If PyMuPDF (fitz) is not installed, the PDF is
-            password-protected, or a page exceeds the raster limit.
-        ValueError: If ``dpi`` is not a positive ``int``, or pages contains invalid numbers,
-            malformed ranges, or out-of-bounds page numbers.
+            password-protected, a page exceeds the raster limit, or a render
+            worker crashes during parallel rendering.
+        ValueError: If ``dpi`` or ``workers`` is not a positive ``int``, or
+            pages contains invalid numbers, malformed ranges, or out-of-bounds
+            page numbers.
     """
     require_positive_int_dpi(dpi, "dpi")
+    if workers is not None:
+        require_positive_int(workers, "workers")
 
     try:
         import pymupdf as fitz  # pymupdf is canonical; fitz is the deprecated alias
@@ -765,16 +815,43 @@ def render_page_images(
         make_output_directory(output_dir)
         rendered_paths: list[Path] = []
 
-        with fitz.open(str(pdf_path)) as doc:
-            for page_number in page_numbers:
-                page = doc[page_number - 1]
-                pix = render_page_pixmap(page, dpi=dpi)
-                img_path = output_dir / source_qualified_name(
-                    pdf_path, f"page_{page_number:03}.png"
-                )
-                with publish_output(img_path) as temporary:
-                    pix.save(str(temporary))
-                rendered_paths.append(img_path)
+        if (
+            len(page_numbers) > 1
+            and resolve_worker_count(workers, len(page_numbers)) > 1
+        ):
+            results = parallel_process_pages(
+                _render_page_chunk,
+                pdf_path,
+                page_numbers,
+                workers=workers,
+                worker_failure_kind="ocr_page_render_failed",
+                images_output=output_dir,
+                dpi=dpi,
+            )
+            valid_results: list[tuple[int, str]] = []
+            for item in results:
+                if isinstance(item, PageResult):
+                    raise RuntimeError(
+                        f"Page rendering worker could not load or render page {item.page_number}; "
+                        "check the PDF and file access before retrying."
+                    )
+                valid_results.append(item)
+            valid_results.sort(key=lambda pair: pair[0])
+            rendered_paths = [Path(path) for _, path in valid_results]
+        else:
+            with fitz.open(str(pdf_path)) as doc:
+                for index, page_number in enumerate(page_numbers, start=1):
+                    page = doc[page_number - 1]
+                    pix = render_page_pixmap(page, dpi=dpi)
+                    img_path = output_dir / source_qualified_name(
+                        pdf_path, f"page_{page_number:03}.png"
+                    )
+                    with publish_output(img_path) as temporary:
+                        pix.save(str(temporary))
+                    rendered_paths.append(img_path)
+                    del pix
+                    if index % _RENDER_STORE_SHRINK_PAGES == 0:
+                        fitz.TOOLS.store_shrink(100)
 
     return rendered_paths
 

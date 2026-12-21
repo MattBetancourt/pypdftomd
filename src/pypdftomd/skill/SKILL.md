@@ -4,16 +4,16 @@ description: Convert PDF to Markdown locally (pdf-to-markdown) for RAG/LLM inges
 license: MIT
 compatibility: Python 3.12+ with pypdftomd installed or runnable via `pypdftomd`, `python -m pypdftomd`, or `uvx pypdftomd`. Needs local filesystem reads and writes for output files/directories. OCR needs optional local Tesseract or RapidOCR.
 metadata:
-  pypdftomd-version: "0.6.1"
+  pypdftomd-version: "0.6.2"
 ---
 
 # pypdftomd — Local PDF to Markdown
 
 ## Setup and on-demand help
 
-- Version check (pypdftomd 0.6.1): run `<cmd> --version` for the exact command you will run (`pypdftomd`, `python -m pypdftomd`, or `uvx pypdftomd@latest`). On a mismatch, run `<cmd> --skill` and follow its output instead (`--skill` rejected means `< 0.6.0`).
+- Version check (pypdftomd 0.6.2): run `<cmd> --version` for the exact command you will run (`pypdftomd`, `python -m pypdftomd`, or `uvx pypdftomd@latest`). On a mismatch, run `<cmd> --skill` and follow its output instead (`--skill` rejected means `< 0.6.0`).
 - Missing or outdated: default to `uvx pypdftomd@latest ...` (not plain `uvx --refresh`). Install or upgrade (`uv tool` or `pip`) only if asked or a needed flag is unrecognized.
-- OCR backends: Tesseract needs the system `tesseract` binary on `PATH` or `TESSERACT_CMD` (no Python extra). RapidOCR needs the quoted `ocr-rapid` extra: `uvx --from "pypdftomd[ocr-rapid]==0.6.1" pypdftomd ...` or `pip install "pypdftomd[ocr-rapid]"`.
+- OCR backends: Tesseract needs the system `tesseract` binary on `PATH` or `TESSERACT_CMD` (no Python extra). RapidOCR needs the quoted `ocr-rapid` extra: `uvx --from "pypdftomd[ocr-rapid]==0.6.2" pypdftomd ...` or `pip install "pypdftomd[ocr-rapid]"`.
 - Help: skip `pypdftomd --help` upfront; run it only for secondary flags (formatting, caching, contact sheets, OCR tuning, metadata).
 
 ## Extract content

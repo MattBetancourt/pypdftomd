@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 # TeX bold fonts (cmbx, cmb, cmssbx, msbm, eufb, wncyb, ...): PyMuPDF
 # reports flags=0/20 without TEXT_FONT_BOLD and names carry no 'bold'
@@ -111,12 +114,20 @@ def font_has_to_unicode(document: Any, xref: int) -> bool:
         return False
 
 
-def page_type3_font_diagnostics(page: Any, document: Any) -> list[dict[str, Any]]:
+def page_type3_font_diagnostics(
+    page: Any,
+    document: Any,
+    *,
+    font_records: Sequence[Any] | None = None,
+) -> list[dict[str, Any]]:
     """Return local diagnostics for Type3 fonts used by one PyMuPDF page.
 
     Args:
         page: PyMuPDF Page object to inspect for embedded fonts.
         document: PyMuPDF Document object containing the page and font xrefs.
+        font_records: Optional pre-fetched result of ``page.get_fonts(full=True)``.
+            When ``None`` (the default), queries ``page.get_fonts(full=True)``;
+            passing an empty sequence suppresses that fallback call.
 
     Returns:
         list[dict[str, Any]]: List of diagnostic dictionaries for each Type 3
@@ -126,7 +137,8 @@ def page_type3_font_diagnostics(page: Any, document: Any) -> list[dict[str, Any]
     """
     try:
         diagnostics = []
-        for font in page.get_fonts(full=True):
+        records = page.get_fonts(full=True) if font_records is None else font_records
+        for font in records:
             if len(font) <= 2 or "type3" not in str(font[2]).lower():
                 continue
             xref = int(font[0])

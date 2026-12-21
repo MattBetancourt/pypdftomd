@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Final
 
 from pypdftomd.banded_tables import (
     BandedLine,
+    BandedPiece,
     BandedSpan,
     BandedWord,
     detect_banded_table,
@@ -990,6 +991,92 @@ def _continued(
     return grown, taken
 
 
+class _BandedLineIndex:
+    """Midpoint-sorted index of eligible unclaimed lines with lazy BandedLine cache."""
+
+    def __init__(self, page: Page, words: Sequence[Word] | None) -> None:
+        unclaimed = words if words is not None else page.words
+        self.unclaimed: Sequence[Word] = unclaimed
+        self.unclaimed_by_id: dict[int, Word] = {w.id: w for w in unclaimed}
+        unclaimed_by_id = self.unclaimed_by_id
+        pairs: list[tuple[float, TextLine]] = []
+        for line in page.lines.values():
+            if not line.word_ids or not all(
+                wid in unclaimed_by_id for wid in line.word_ids
+            ):
+                continue
+            mid_y = (line.bbox[1] + line.bbox[3]) / 2.0
+            if math.isfinite(mid_y):
+                pairs.append((mid_y, line))
+        pairs.sort(key=lambda item: item[0])
+        self._mids: list[float] = [item[0] for item in pairs]
+        self._lines: list[TextLine] = [item[1] for item in pairs]
+        self._banded_cache: dict[int, BandedLine] = {}
+        self._pieces_cache: dict[int, tuple[BandedPiece, ...]] = {}
+
+    def candidates(self, y0: float, y1: float, x0: float, x1: float) -> list[TextLine]:
+        start = bisect_right(self._mids, y0)
+        end = bisect_left(self._mids, y1)
+        if start >= end:
+            return []
+        min_x = x0 - _RULE_JOIN_PT
+        max_x = x1 + _RULE_JOIN_PT
+        cand = [
+            line
+            for line in self._lines[start:end]
+            if line.bbox[2] >= min_x and line.bbox[0] <= max_x
+        ]
+        cand.sort(key=lambda line: (line.bbox[1], line.bbox[0]))
+        return cand
+
+    def banded_line(self, line: TextLine) -> BandedLine:
+        cached = self._banded_cache.get(line.id)
+        if cached is not None:
+            return cached
+        unclaimed_by_id = self.unclaimed_by_id
+        lwords = [unclaimed_by_id[wid] for wid in line.word_ids]
+        lwords.sort(key=lambda w: w.bbox[0])
+        bwords = tuple(
+            BandedWord(
+                text=w.text,
+                x=w.bbox[0],
+                width=max(w.bbox[2] - w.bbox[0], 0.0),
+                ids=(w.id,),
+            )
+            for w in lwords
+        )
+        min_x = lwords[0].bbox[0]
+        max_x = max(w.bbox[2] for w in lwords)
+        bspan = BandedSpan(
+            text=line.text,
+            x=min_x,
+            width=max_x - min_x,
+            height=line.bbox[3] - line.bbox[1],
+            font=line.size,
+            bold=line.any_bold or any(w.bold for w in lwords),
+            words=bwords,
+            source_id=line.id,
+        )
+        bl = BandedLine(
+            x=bspan.x,
+            y=line.bbox[1],
+            height=bspan.height,
+            font=line.size,
+            spans=(bspan,),
+            source_id=line.id,
+        )
+        self._banded_cache[line.id] = bl
+        return bl
+
+    def pieces(self, line: TextLine) -> tuple[BandedPiece, ...]:
+        cached = self._pieces_cache.get(line.id)
+        if cached is not None:
+            return cached
+        result = tuple(line_pieces(self.banded_line(line)))
+        self._pieces_cache[line.id] = result
+        return result
+
+
 def recover_banded_table(
     page: Page,
     rules: Sequence[Drawn],
@@ -999,6 +1086,7 @@ def recover_banded_table(
     obstacles: Sequence[BBox],
     shared: bool = False,
     words: Sequence[Word] | None = None,
+    _index: _BandedLineIndex | None = None,
 ) -> tuple[_RuleBand | None, list[int]]:
     """Recover two-column banded tables with blank response cells.
 
@@ -1009,9 +1097,9 @@ def recover_banded_table(
     """
     if shared:
         return None, []
-    unclaimed = words if words is not None else page.words
-    unclaimed_by_id = {w.id: w for w in unclaimed}
-    unclaimed_ids = set(unclaimed_by_id)
+    index = _index if _index is not None else _BandedLineIndex(page, words)
+    unclaimed = index.unclaimed
+    unclaimed_by_id = index.unclaimed_by_id
     rule_top = rules[top]
     for below in range(top + 1, len(rules)):
         if below in used:
@@ -1045,64 +1133,15 @@ def recover_banded_table(
         if any(_overlap(rule_box, other) for other in obstacles):
             continue
 
-        cand_lines = [
-            line
-            for line in page.lines.values()
-            if line.word_ids
-            and all(wid in unclaimed_ids for wid in line.word_ids)
-            and y0 < (line.bbox[1] + line.bbox[3]) / 2.0 < y1
-            and line.bbox[2] >= rule_box[0] - _RULE_JOIN_PT
-            and line.bbox[0] <= rule_box[2] + _RULE_JOIN_PT
-        ]
-        cand_lines.sort(key=lambda l: (l.bbox[1], l.bbox[0]))
+        cand_lines = index.candidates(y0, y1, rule_box[0], rule_box[2])
         if len(cand_lines) < 3:
             continue
 
-        all_banded: list[BandedLine] = []
-        for cl in cand_lines:
-            lwords = [
-                unclaimed_by_id[wid] for wid in cl.word_ids if wid in unclaimed_by_id
-            ]
-            lwords.sort(key=lambda w: w.bbox[0])
-            if not lwords:
-                continue
-            bwords = tuple(
-                BandedWord(
-                    text=w.text,
-                    x=w.bbox[0],
-                    width=max(w.bbox[2] - w.bbox[0], 0.0),
-                    ids=(w.id,),
-                )
-                for w in lwords
-            )
-            bspan = BandedSpan(
-                text=cl.text,
-                x=min(w.bbox[0] for w in lwords),
-                width=max(w.bbox[2] for w in lwords) - min(w.bbox[0] for w in lwords),
-                height=cl.bbox[3] - cl.bbox[1],
-                font=cl.size,
-                bold=cl.any_bold or any(w.bold for w in lwords),
-                words=bwords,
-                source_id=cl.id,
-            )
-            all_banded.append(
-                BandedLine(
-                    x=bspan.x,
-                    y=cl.bbox[1],
-                    height=bspan.height,
-                    font=cl.size,
-                    spans=(bspan,),
-                    source_id=cl.id,
-                )
-            )
-
-        if len(all_banded) < 3:
-            continue
-
-        pieces = line_pieces(all_banded[0])
+        pieces = index.pieces(cand_lines[0])
         if len(pieces) != 2:
             continue
 
+        all_banded = [index.banded_line(cl) for cl in cand_lines]
         x_tab_0 = min(p.x for p in pieces)
         x_tab_1 = max(p.end_x for p in pieces)
 
@@ -1198,6 +1237,7 @@ def find_rule_bands(
     either, so ruled lines of prose cost one pass.
     """
     index = _WordIndex(words)
+    banded_index: _BandedLineIndex | None = None
     kept: list[_RuleBand] = []
     used: set[int] = set()
     spent: set[int] = set()
@@ -1219,6 +1259,8 @@ def find_rule_bands(
             shared,
         )
         if band is None:
+            if not shared and banded_index is None:
+                banded_index = _BandedLineIndex(page, words)
             band, recovered = recover_banded_table(
                 page,
                 rules,
@@ -1232,6 +1274,7 @@ def find_rule_bands(
                 ],
                 shared=shared,
                 words=words,
+                _index=banded_index,
             )
             if band is not None:
                 members = recovered

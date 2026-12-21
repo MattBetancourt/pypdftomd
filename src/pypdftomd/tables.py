@@ -5,18 +5,17 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
-from pypdftomd.concurrency import MAX_PAGES_PER_CHUNK
 from pypdftomd.core import extract_with_tables
 from pypdftomd.embedded import (
-    document_font_stats,
-    document_furniture_keys,
-    process_embedded_chunk,
+    collected_tables,
+    read_embedded_pages,
 )
 from pypdftomd.metadata import (
     get_pdf_metadata,
     require_unlocked_pdf,
     selected_page_numbers,
 )
+from pypdftomd.types import require_positive_int
 
 if TYPE_CHECKING:
     from pypdftomd.page_model import TableGrid
@@ -47,22 +46,33 @@ class DetectedTable(NamedTuple):
 def extract_tables_with_bboxes(
     pdf_path: Path | str,
     pages: str | list[int] | None = None,
+    workers: int | None = None,
 ) -> list[DetectedTable]:
     """Extract the tables the Markdown output renders inline, with bounding boxes.
 
     Each selected page is analyzed and rendered exactly as the embedded
-    Markdown path does, and the tables it renders inline are returned in
-    page and output order, so both outputs share one table source and one
-    empty-table filter. Empty cells are ``""``. A page whose analysis or
-    rendering fails contributes no tables, as it contributes none inline.
-    Pages are analyzed in bounded chunks of at most ``MAX_PAGES_PER_CHUNK``;
-    the document font statistics are read once over all selected pages and the
-    running-furniture map once over all pages.
+    Markdown path does, via a fused document pre-pass (font statistics,
+    heading sequences, sidebar labels, and running furniture when all pages
+    are selected) and bounded parallel page chunks. The tables rendered inline
+    are returned in page and output order, so both outputs share one table
+    source and one empty-table filter. Empty cells are ``""``. A page whose
+    analysis or rendering fails contributes no tables, as it contributes none
+    inline.
+
+    Args:
+        pdf_path: Path to the input PDF file.
+        pages: Optional 1-indexed page selector string (e.g. ``"1-3,5"``),
+            list of 1-indexed page numbers, or ``None`` for all pages.
+        workers: Explicit worker process count, or ``None`` for automatic
+            RAM-capped sizing.
 
     Raises:
         RuntimeError: If the PDF is password-protected.
-        ValueError: If the page range specification is invalid or out of bounds.
+        ValueError: If ``workers`` is not a positive integer, or if the page
+            range specification is invalid or out of bounds.
     """
+    if workers is not None:
+        require_positive_int(workers, "workers")
     pdf_path = Path(pdf_path)
     metadata = get_pdf_metadata(pdf_path, assess=False)
     require_unlocked_pdf(pdf_path, metadata)
@@ -75,21 +85,13 @@ def extract_tables_with_bboxes(
     if not page_numbers:
         return []
 
-    base_size, heading_tiers = document_font_stats(pdf_path, page_numbers)
-    furniture = document_furniture_keys(pdf_path)
-    detected: list[DetectedTable] = []
-    for start in range(0, len(page_numbers), MAX_PAGES_PER_CHUNK):
-        rendered: list[tuple[int, TableGrid]] = []
-        process_embedded_chunk(
-            pdf_path,
-            page_numbers[start : start + MAX_PAGES_PER_CHUNK],
-            base_size=base_size,
-            heading_tiers=heading_tiers,
-            tables=rendered,
-            furniture=furniture,
-        )
-        detected.extend(_detected_tables(rendered))
-    return detected
+    extracted_pages = read_embedded_pages(
+        pdf_path,
+        page_numbers,
+        workers=workers,
+        collect_tables=True,
+    )
+    return _detected_tables(collected_tables(extracted_pages))
 
 
 def _detected_tables(rendered: list[tuple[int, TableGrid]]) -> list[DetectedTable]:
@@ -118,15 +120,25 @@ def _numbered_tables(
 
 
 def extract_tables_from_pdf(
-    pdf_path: Path, *, pages: str | None = None
+    pdf_path: Path, *, pages: str | None = None, workers: int | None = None
 ) -> list[tuple[int, int, list[list[str | None]]]]:
     """Extract detected tables locally, returning page number, table number, and rows.
 
+    Args:
+        pdf_path: Path to the input PDF file.
+        pages: Optional 1-indexed page selector string (e.g. ``"1-3,5"``), or
+            ``None`` for all pages.
+        workers: Explicit worker process count, or ``None`` for automatic
+            RAM-capped sizing.
+
     Raises:
         RuntimeError: If the PDF is password-protected.
-        ValueError: If the page range specification is invalid or out of bounds.
+        ValueError: If ``workers`` is not a positive integer, or if the page
+            range specification is invalid or out of bounds.
     """
-    return _numbered_tables(extract_tables_with_bboxes(pdf_path, pages=pages))
+    return _numbered_tables(
+        extract_tables_with_bboxes(pdf_path, pages=pages, workers=workers)
+    )
 
 
 def extract_text_and_tables(
@@ -151,7 +163,9 @@ def extract_text_and_tables(
         pdf_path, options, collect_tables=True, on_progress=on_progress
     )
     if rendered is None:
-        detected = extract_tables_with_bboxes(pdf_path, pages=options.pages)
+        detected = extract_tables_with_bboxes(
+            pdf_path, pages=options.pages, workers=options.workers
+        )
     else:
         detected = _detected_tables(rendered)
     return text, _numbered_tables(detected)

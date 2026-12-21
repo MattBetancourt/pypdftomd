@@ -13,6 +13,7 @@ if TYPE_CHECKING:
     from pypdftomd.page_model import SequenceHeading, SidebarHeading, TableGrid
 
 from pypdftomd.concurrency import parallel_process_pages
+from pypdftomd.font_semantics import DocumentFontCache
 from pypdftomd.fontstats import (
     extract_document_font_stats,
     extract_document_statistics,
@@ -108,6 +109,7 @@ def process_embedded_chunk(
     pages: list[PageResult] = []
     doc = fitz.open(str(pdf_path))
     with doc:
+        font_cache = DocumentFontCache()
         if furniture is None:
             furniture = scan_document_furniture(doc)
         selected_pages = page_numbers or list(range(1, len(doc) + 1))
@@ -124,6 +126,7 @@ def process_embedded_chunk(
                     collect_vector_figures=images_output is not None,
                     collect_images=images_output is not None,
                     furniture=furniture,
+                    font_cache=font_cache,
                 )
                 image_context = (
                     PageImageContext(
