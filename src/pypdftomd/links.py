@@ -357,7 +357,8 @@ def join_wrapped_inlines(
                     runs[-1] = (last_text[:-1], last_target)
                 runs.extend(tail_runs)
                 continue
-        runs.append((" ", None))
+        if runs and tail_runs:
+            runs.append((" ", None))
         runs.extend(tail_runs)
     return InlineText(_coalesce_runs(runs))
 

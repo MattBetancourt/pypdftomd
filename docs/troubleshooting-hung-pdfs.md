@@ -19,7 +19,7 @@ Complex or malformed PDFs can still run slowly, spike memory, or terminate a wor
 
 Do not treat `--analyze` as a hang detector or runtime guarantee.
 
-`--analyze` honors `--pages` and (along with `get_pdf_metadata(...)["extraction_assessment"]`) reports sorted 1-indexed `dense_vector_pages` (`> 5000` vector ops), `dense_image_pages` (`> 500` image ops), and `tabular_pages_needing_visual_verification`, plus range-compressed `assessed_pages`, `page_count`, `confidence`, and `reasons`. To locate target pages on a large PDF before extracting, use `--toc` or `--find QUERY`.
+`--analyze` honors `--pages` and `--workers` and (along with `get_pdf_metadata(...)["extraction_assessment"]`) reports sorted 1-indexed `dense_vector_pages` (`> 5000` vector ops), `dense_image_pages` (`> 500` image ops), and `tabular_pages_needing_visual_verification`, plus range-compressed `assessed_pages`, `page_count`, `confidence`, and `reasons`. To locate target pages on a large PDF before extracting, use `--toc` or `--find QUERY`.
 
 OCR routing (`verdict`, `pages_needing_ocr`, `reasons`) is independent of artwork density: it checks whether pages lack usable embedded text, not render cost. A `text_based` verdict does not guarantee fast extraction.
 
@@ -27,7 +27,7 @@ OCR routing (`verdict`, `pages_needing_ocr`, `reasons`) is independent of artwor
 
 - Check `--json` (`failed_pages`) and `--analyze` (`dense_vector_pages`, `dense_image_pages`) to pinpoint failing or artwork-heavy pages; pass `--fail-on-warning` to exit `3` on salvaged runs.
 - Bisect with `--pages` (e.g. `--pages 1-15` vs. `--pages 16-31`, then a single page) to extract healthy pages and isolate the offender.
-- Run with `--workers 1` to reduce peak memory and surface deterministic per-page errors.
+- Run with `--workers 1` to reduce peak memory and surface deterministic per-page errors (also applies to `--analyze`, `--metadata`, `--tables-output`, and `--render-page-images`).
 - Pass `--fast` to skip the whole-document font pre-pass (omits heading classification) and test whether a stall happens before page extraction.
 - Pass `--no-cache` while diagnosing so timings, progress lines, and warnings reflect a live run.
 
