@@ -597,6 +597,7 @@ def _extract_with_tables(
                 ocr_dpi=ocr_dpi,
                 ocr_engine=ocr_engine,
                 ocr_timeout=ocr_timeout,
+                check_unlocked=False,
             )
             extracted_pages = [
                 _as_page_result(p, check_corruption=options.ocr_fallback)
@@ -712,6 +713,7 @@ def _extract_with_tables(
                     ocr_dpi=ocr_dpi,
                     ocr_engine=ocr_engine,
                     ocr_timeout=ocr_timeout,
+                    check_unlocked=False,
                 )
                 ocr_results_list = [
                     _as_page_result(p, check_corruption=options.ocr_fallback)

@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict
 
-from pypdftomd.font_semantics import inspect_unresolved_glyphs
+from pypdftomd.concurrency import (
+    parallel_process_pages,
+    resolve_worker_count,
+)
+from pypdftomd.font_semantics import (
+    DocumentFontCache,
+    _is_suspect_character,
+    inspect_unresolved_glyphs,
+)
 from pypdftomd.fonts import page_type3_font_diagnostics
 from pypdftomd.quality import (
     has_readable_words,
@@ -16,16 +25,313 @@ from pypdftomd.quality import (
     should_route_page_to_ocr,
 )
 from pypdftomd.stderr_warnings import emit_warning
+from pypdftomd.types import PageResult, require_positive_int
 from pypdftomd.vector_art import scan_dense_artwork
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Collection, Iterable, Iterator, Sequence
     from pathlib import Path
 
-    from pypdftomd.types import PageResult
-
 
 logger = logging.getLogger(__name__)
+
+_ASSESS_PARALLEL_MIN_PAGES = 16
+_STORE_SHRINK_PAGES = 50
+
+
+def _shrink_mupdf_store() -> None:
+    """Release cached MuPDF page resources to bound RSS on large documents."""
+    try:
+        import pymupdf
+
+        pymupdf.TOOLS.store_shrink(100)
+    except Exception:  # noqa: BLE001 - best-effort cache release
+        pass
+
+
+def _assess_single_page(
+    page: Any,
+    document: Any,
+    page_number: int,
+    *,
+    font_cache: DocumentFontCache | None = None,
+) -> dict[str, Any]:
+    """Assess one page into a JSON-serializable per-page record."""
+    record: dict[str, Any] = {
+        "page_number": page_number,
+        "type3_diagnostics": [],
+        "dense_vector": False,
+        "dense_images": False,
+        "image_only": False,
+        "low_text": False,
+        "blank": False,
+        "corrupted_text": False,
+        "tabular": False,
+        "unmapped_glyph": False,
+        "severe_unmapped_glyph": False,
+        "assessment_failed": False,
+    }
+    image_info_failed = False
+    try:
+        font_records: list[Any] | None
+        font_scan_failed = False
+        try:
+            font_records = list(page.get_fonts(full=True))
+        except Exception:  # noqa: BLE001 - font scan is advisory for Type3, fail-closed for unresolved glyphs
+            font_records = None
+            font_scan_failed = True
+
+        diagnostics = (
+            []
+            if font_scan_failed
+            else page_type3_font_diagnostics(page, document, font_records=font_records)
+        )
+        if diagnostics:
+            record["type3_diagnostics"] = diagnostics
+
+        page_text, blocks, raw_dict = _page_text_views(page)
+        clean_text = page_text.strip()
+        char_count = len(clean_text)
+        layer_text = routing_text(
+            "".join(
+                str(span.get("text", ""))
+                for span in line.get("spans") or ()
+                if isinstance(span, dict)
+            )
+            for block in raw_dict.get("blocks") or ()
+            if isinstance(block, dict)
+            for line in block.get("lines") or ()
+            if isinstance(line, dict)
+        ) or routing_text(clean_text.splitlines())
+
+        raw_blocks = raw_dict.get("blocks") or []
+        if font_scan_failed:
+            unresolved_blocks = sum(
+                1
+                for block in raw_blocks
+                if isinstance(block, dict)
+                and any(
+                    _is_suspect_character(ch)
+                    for line in block.get("lines") or ()
+                    if isinstance(line, dict)
+                    for span in line.get("spans") or ()
+                    if isinstance(span, dict)
+                    for ch in str(span.get("text", ""))
+                )
+            )
+            recovered_lines = None
+        else:
+            unresolved_blocks, recovered_lines = inspect_unresolved_glyphs(
+                page,
+                document,
+                raw_blocks,
+                op_cap=5000,
+                font_records=font_records,
+                font_cache=font_cache,
+            )
+        if recovered_lines is not None:
+            layer_text = routing_text(recovered_lines) or layer_text
+
+        artwork = scan_dense_artwork(page)
+        if artwork.dense_vector:
+            record["dense_vector"] = True
+        if artwork.dense_images:
+            record["dense_images"] = True
+
+        images: list[Any] = []
+        dense_image_only = False
+        if char_count == 0:
+            if artwork.dense_images:
+                dense_image_only = True
+            elif artwork.has_images and hasattr(page, "get_image_info"):
+                try:
+                    images = page.get_image_info(xrefs=True)
+                except Exception as exc:
+                    image_info_failed = True
+                    emit_warning(
+                        logger,
+                        f"[extract_pdf_text] Image inspection failed for page "
+                        f"{page_number}: {type(exc).__name__}: {exc}",
+                    )
+            elif artwork.has_images and hasattr(page, "get_images"):
+                try:
+                    images = page.get_images()
+                except Exception as exc:
+                    image_info_failed = True
+                    emit_warning(
+                        logger,
+                        f"[extract_pdf_text] Image inspection failed for page "
+                        f"{page_number}: {type(exc).__name__}: {exc}",
+                    )
+
+        if image_info_failed:
+            record["assessment_failed"] = True
+
+        has_images = dense_image_only or len(images) > 0
+
+        if char_count == 0 and has_images:
+            record["image_only"] = True
+        elif char_count > 0 and not has_readable_words(layer_text):
+            record["low_text"] = True
+        elif char_count == 0 and not has_images and not image_info_failed:
+            record["blank"] = True
+
+        if char_count > 0 and is_text_corrupted(layer_text):
+            record["corrupted_text"] = True
+
+        line_bboxes: list[tuple[float, float, float, float]] = []
+        line_texts: list[str] = []
+        for block in raw_dict.get("blocks") or ():
+            if not isinstance(block, dict):
+                continue
+            for line in block.get("lines") or ():
+                bbox = line.get("bbox") if isinstance(line, dict) else None
+                if (
+                    bbox is not None
+                    and len(bbox) >= 4
+                    and bbox[2] >= bbox[0]
+                    and bbox[3] >= bbox[1]
+                ):
+                    line_bboxes.append(
+                        (
+                            float(bbox[0]),
+                            float(bbox[1]),
+                            float(bbox[2]),
+                            float(bbox[3]),
+                        )
+                    )
+                    spans = line.get("spans") or ()
+                    line_texts.append(
+                        "".join(
+                            str(span.get("text", ""))
+                            for span in spans
+                            if isinstance(span, dict)
+                        )
+                    )
+        if not line_bboxes:
+            line_bboxes = [
+                (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
+                for b in blocks
+                if len(b) >= 4 and b[2] >= b[0] and b[3] >= b[1]
+            ]
+            line_texts = [
+                str(b[4]) if len(b) > 4 else ""
+                for b in blocks
+                if len(b) >= 4 and b[2] >= b[0] and b[3] >= b[1]
+            ]
+        if is_tabular_page(page_text, line_bboxes, line_texts=line_texts):
+            record["tabular"] = True
+        if unresolved_blocks:
+            record["unmapped_glyph"] = True
+            if is_broadly_unmapped(layer_text):
+                record["severe_unmapped_glyph"] = True
+    except Exception as exc:
+        if not image_info_failed:
+            record["assessment_failed"] = True
+        emit_warning(
+            logger,
+            f"[extract_pdf_text] Assessment failed for page {page_number}: "
+            f"{type(exc).__name__}: {exc}",
+        )
+    return record
+
+
+def _aggregate_assessment(
+    records: Sequence[dict[str, Any]],
+    metadata: dict[str, Any],
+    *,
+    page_count: int,
+    no_heuristics: bool = False,
+) -> Assessment:
+    """Aggregate per-page assessment records in page order into an Assessment."""
+    type3_fonts: dict[str, dict[str, Any]] = {}
+    type3_pages: list[int] = []
+    unsafe_type3_pages: list[int] = []
+    tabular_pages: list[int] = []
+    tabular_pages_needing_visual_verification: list[int] = []
+    image_only_pages: list[int] = []
+    low_text_pages: list[int] = []
+    blank_pages: list[int] = []
+    assessment_failed_pages: list[int] = []
+    unmapped_glyph_pages: list[int] = []
+    severe_unmapped_glyph_pages: list[int] = []
+    corrupted_text_pages: list[int] = []
+    dense_vector_pages: list[int] = []
+    dense_image_pages: list[int] = []
+
+    for rec in sorted(records, key=lambda item: int(item["page_number"])):
+        page_number = int(rec["page_number"])
+        diagnostics = rec.get("type3_diagnostics") or ()
+        if diagnostics:
+            type3_pages.append(page_number)
+            if any(not font["has_to_unicode"] for font in diagnostics):
+                unsafe_type3_pages.append(page_number)
+            for font in diagnostics:
+                type3_fonts.setdefault(str(font["xref"]), font)
+        if rec.get("dense_vector"):
+            dense_vector_pages.append(page_number)
+        if rec.get("dense_images"):
+            dense_image_pages.append(page_number)
+        if rec.get("assessment_failed"):
+            assessment_failed_pages.append(page_number)
+        if rec.get("image_only"):
+            image_only_pages.append(page_number)
+        elif rec.get("low_text"):
+            low_text_pages.append(page_number)
+        elif rec.get("blank"):
+            blank_pages.append(page_number)
+        if rec.get("corrupted_text"):
+            corrupted_text_pages.append(page_number)
+        if rec.get("tabular"):
+            tabular_pages.append(page_number)
+            tabular_pages_needing_visual_verification.append(page_number)
+        if rec.get("unmapped_glyph"):
+            unmapped_glyph_pages.append(page_number)
+            if rec.get("severe_unmapped_glyph"):
+                severe_unmapped_glyph_pages.append(page_number)
+
+    assessment: Assessment = {
+        "font_diagnostics_available": True,
+        "page_count": page_count,
+        "legacy_dvi_dvips_indicators": legacy_dvi_dvips_indicators(metadata),
+        "type3_pages": type3_pages,
+        "unsafe_type3_pages": unsafe_type3_pages,
+        "unmapped_glyph_pages": unmapped_glyph_pages,
+        "severe_unmapped_glyph_pages": severe_unmapped_glyph_pages,
+        "corrupted_text_pages": corrupted_text_pages,
+        "tabular_pages": tabular_pages,
+        "tabular_pages_needing_visual_verification": tabular_pages_needing_visual_verification,
+        "image_only_pages": image_only_pages,
+        "low_text_pages": low_text_pages,
+        "assessment_failed_pages": assessment_failed_pages,
+        "dense_vector_pages": dense_vector_pages,
+        "dense_image_pages": dense_image_pages,
+        "type3_fonts": type3_fonts,
+    }
+    assessment["routing"] = classify_pdf(
+        assessment, blank_pages=blank_pages, no_heuristics=no_heuristics
+    )
+    return assessment
+
+
+def _assess_page_chunk(
+    pdf_path: Path, page_numbers: list[int]
+) -> list[tuple[int, str]]:
+    """Worker entry point: assess one chunk of pages and return JSON records."""
+    import pymupdf as fitz
+
+    results: list[tuple[int, str]] = []
+    font_cache = DocumentFontCache()
+    with fitz.open(str(pdf_path)) as doc:
+        for idx, page_number in enumerate(page_numbers, start=1):
+            record = _assess_single_page(
+                doc[page_number - 1], doc, page_number, font_cache=font_cache
+            )
+            results.append((page_number, json.dumps(record)))
+            if idx % _STORE_SHRINK_PAGES == 0:
+                _shrink_mupdf_store()
+    _shrink_mupdf_store()
+    return results
 
 
 class RoutingVerdict(TypedDict):
@@ -368,20 +674,6 @@ def build_extraction_assessment(
             greater than ``len(document)``.
     """
 
-    type3_fonts: dict[str, dict[str, Any]] = {}
-    type3_pages: list[int] = []
-    unsafe_type3_pages: list[int] = []
-    tabular_pages: list[int] = []
-    tabular_pages_needing_visual_verification: list[int] = []
-    image_only_pages: list[int] = []
-    low_text_pages: list[int] = []
-    blank_pages: list[int] = []  # internal: feeds the verdict, not returned
-    assessment_failed_pages: list[int] = []
-    unmapped_glyph_pages: list[int] = []
-    severe_unmapped_glyph_pages: list[int] = []
-    corrupted_text_pages: list[int] = []
-    dense_vector_pages: list[int] = []
-    dense_image_pages: list[int] = []
     selected_pages: list[int] | None = (
         None if pages is None else _normalize_assessment_pages(len(document), pages)
     )
@@ -393,159 +685,18 @@ def build_extraction_assessment(
         indexed_pages = (
             (page_number, document[page_number - 1]) for page_number in selected_pages
         )
+    font_cache = DocumentFontCache()
+    records: list[dict[str, Any]] = []
     page_count = 0
     pages_done = 0
     for page_number, page in indexed_pages:
         pages_done += 1
         page_count = page_number
-        image_info_failed = False
-        try:
-            diagnostics = page_type3_font_diagnostics(page, document)
-            if diagnostics:
-                type3_pages.append(page_number)
-                if any(not font["has_to_unicode"] for font in diagnostics):
-                    unsafe_type3_pages.append(page_number)
-                for font in diagnostics:
-                    type3_fonts.setdefault(str(font["xref"]), font)
-
-            page_text, blocks, raw_dict = _page_text_views(page)
-            clean_text = page_text.strip()
-            char_count = len(clean_text)
-            layer_text = routing_text(
-                "".join(
-                    str(span.get("text", ""))
-                    for span in line.get("spans") or ()
-                    if isinstance(span, dict)
-                )
-                for block in raw_dict.get("blocks") or ()
-                if isinstance(block, dict)
-                for line in block.get("lines") or ()
-                if isinstance(line, dict)
-            ) or routing_text(clean_text.splitlines())
-
-            # Unmapped-glyph scan: the shared read above keeps flags=0, which
-            # disables MuPDF's default suppression of unmapped glyphs and
-            # surfaces them as U+FFFD. The page is flagged exactly when
-            # extraction would warn: the same rendered-glyph evidence decides,
-            # and only pages with a suspect character run the device pass.
-            # The pass aborts past 5000 vector ops like is_dense_vector_page
-            # and fails closed to its suspect-block count. Glyphs it recovers
-            # read as their recovered text, as they do in extraction, before
-            # any routing signal scores the layer.
-            unresolved_blocks, recovered_lines = inspect_unresolved_glyphs(
-                page, document, raw_dict.get("blocks") or [], op_cap=5000
-            )
-            if recovered_lines is not None:
-                layer_text = routing_text(recovered_lines) or layer_text
-
-            artwork = scan_dense_artwork(page)
-            if artwork.dense_vector:
-                dense_vector_pages.append(page_number)
-            if artwork.dense_images:
-                dense_image_pages.append(page_number)
-
-            images: list[Any] = []
-            dense_image_only = False
-            if char_count == 0:
-                # Images only decide image-only versus blank pages, so pages
-                # with text skip image enumeration. Dense tiled image pages
-                # short-circuit without enumerating; image-free pages skip it.
-                if artwork.dense_images:
-                    dense_image_only = True
-                elif artwork.has_images and hasattr(page, "get_image_info"):
-                    try:
-                        images = page.get_image_info(xrefs=True)
-                    except Exception as exc:
-                        image_info_failed = True
-                        emit_warning(
-                            logger,
-                            f"[extract_pdf_text] Image inspection failed for page "
-                            f"{page_number}: {type(exc).__name__}: {exc}",
-                        )
-                elif artwork.has_images and hasattr(page, "get_images"):
-                    try:
-                        images = page.get_images()
-                    except Exception as exc:
-                        image_info_failed = True
-                        emit_warning(
-                            logger,
-                            f"[extract_pdf_text] Image inspection failed for page "
-                            f"{page_number}: {type(exc).__name__}: {exc}",
-                        )
-
-            if image_info_failed:
-                assessment_failed_pages.append(page_number)
-
-            has_images = dense_image_only or len(images) > 0
-
-            if char_count == 0 and has_images:
-                image_only_pages.append(page_number)
-            elif char_count > 0 and not has_readable_words(layer_text):
-                low_text_pages.append(page_number)
-            elif char_count == 0 and not has_images and not image_info_failed:
-                blank_pages.append(page_number)
-
-            if char_count > 0 and is_text_corrupted(layer_text):
-                corrupted_text_pages.append(page_number)
-
-            # get_textpage(flags=0) disables TEXT_MEDIABOX_CLIP, so off-mediabox
-            # text can emit inverted FZ_EMPTY_RECT sentinels (x1 < x0 or y1 < y0).
-            line_bboxes: list[tuple[float, float, float, float]] = []
-            line_texts: list[str] = []
-            for block in raw_dict.get("blocks") or ():
-                if not isinstance(block, dict):
-                    continue
-                for line in block.get("lines") or ():
-                    bbox = line.get("bbox") if isinstance(line, dict) else None
-                    if (
-                        bbox is not None
-                        and len(bbox) >= 4
-                        and bbox[2] >= bbox[0]
-                        and bbox[3] >= bbox[1]
-                    ):
-                        line_bboxes.append(
-                            (
-                                float(bbox[0]),
-                                float(bbox[1]),
-                                float(bbox[2]),
-                                float(bbox[3]),
-                            )
-                        )
-                        spans = line.get("spans") or ()
-                        line_texts.append(
-                            "".join(
-                                str(span.get("text", ""))
-                                for span in spans
-                                if isinstance(span, dict)
-                            )
-                        )
-            if not line_bboxes:
-                line_bboxes = [
-                    (float(b[0]), float(b[1]), float(b[2]), float(b[3]))
-                    for b in blocks
-                    if len(b) >= 4 and b[2] >= b[0] and b[3] >= b[1]
-                ]
-                line_texts = [
-                    str(b[4]) if len(b) > 4 else ""
-                    for b in blocks
-                    if len(b) >= 4 and b[2] >= b[0] and b[3] >= b[1]
-                ]
-            if is_tabular_page(page_text, line_bboxes, line_texts=line_texts):
-                tabular_pages.append(page_number)
-                tabular_pages_needing_visual_verification.append(page_number)
-            if unresolved_blocks:
-                unmapped_glyph_pages.append(page_number)
-                if is_broadly_unmapped(layer_text):
-                    severe_unmapped_glyph_pages.append(page_number)
-        except Exception as exc:
-            if not image_info_failed and page_number not in assessment_failed_pages:
-                assessment_failed_pages.append(page_number)
-            emit_warning(
-                logger,
-                f"[extract_pdf_text] Assessment failed for page {page_number}: "
-                f"{type(exc).__name__}: {exc}",
-            )
-
+        records.append(
+            _assess_single_page(page, document, page_number, font_cache=font_cache)
+        )
+        if pages_done % _STORE_SHRINK_PAGES == 0:
+            _shrink_mupdf_store()
         if on_page is not None:
             on_page(page_number, pages_done, pages_total)
 
@@ -555,28 +706,9 @@ def build_extraction_assessment(
         # to the assessed pages.
         page_count = len(selected_pages)
 
-    assessment: Assessment = {
-        "font_diagnostics_available": True,
-        "page_count": page_count,
-        "legacy_dvi_dvips_indicators": legacy_dvi_dvips_indicators(metadata),
-        "type3_pages": type3_pages,
-        "unsafe_type3_pages": unsafe_type3_pages,
-        "unmapped_glyph_pages": unmapped_glyph_pages,
-        "severe_unmapped_glyph_pages": severe_unmapped_glyph_pages,
-        "corrupted_text_pages": corrupted_text_pages,
-        "tabular_pages": tabular_pages,
-        "tabular_pages_needing_visual_verification": tabular_pages_needing_visual_verification,
-        "image_only_pages": image_only_pages,
-        "low_text_pages": low_text_pages,
-        "assessment_failed_pages": assessment_failed_pages,
-        "dense_vector_pages": dense_vector_pages,
-        "dense_image_pages": dense_image_pages,
-        "type3_fonts": type3_fonts,
-    }
-    assessment["routing"] = classify_pdf(
-        assessment, blank_pages=blank_pages, no_heuristics=no_heuristics
+    return _aggregate_assessment(
+        records, metadata, page_count=page_count, no_heuristics=no_heuristics
     )
-    return assessment
 
 
 def classify_pdf(
@@ -730,6 +862,7 @@ def get_pdf_metadata(
     pages: Sequence[int] | None = None,
     on_page: Callable[[int, int, int], None] | None = None,
     no_heuristics: bool = False,
+    workers: int | None = None,
 ) -> dict[str, Any]:
     """Extract metadata and extraction assessment from a PDF file.
 
@@ -759,10 +892,18 @@ def get_pdf_metadata(
             None (the default) assesses the whole document. Forwarded to
             :func:`build_extraction_assessment`.
         on_page: Optional per-assessed-page progress callback invoked as
-            ``on_page(page_number, pages_done, pages_total)``. Reporting
-            only; stderr policy lives in cli.py.
+            ``on_page(page_number, pages_done, pages_total)``. In parallel
+            mode, pages may be reported out of ascending page order as worker
+            chunks complete, while still reporting each assessed page's real
+            1-based page number once with monotonically increasing
+            ``pages_done``. Reporting only; stderr policy lives in cli.py.
         no_heuristics: Forwarded to :func:`build_extraction_assessment` so the
             routing verdict matches ``--ocr-fallback --no-heuristics``.
+        workers: Optional worker process count for parallel per-page assessment
+            when at least ``_ASSESS_PARALLEL_MIN_PAGES`` pages are assessed
+            and :func:`resolve_worker_count` selects more than one worker.
+            None (the default) auto-selects workers; 1 forces the single-open
+            sequential path.
 
     Returns:
         A dict with 'path', 'file_size_bytes', 'page_count',
@@ -778,8 +919,10 @@ def get_pdf_metadata(
     Raises:
         FileNotFoundError: If ``pdf_path`` does not exist.
         RuntimeError: If PyMuPDF is not installed in the active environment.
-        ValueError: If ``assess`` is True and ``pages`` contains any page
-            number less than 1 or greater than the document's page count.
+        ValueError: If ``workers`` is not a positive integer (checked
+            unconditionally before ``pdf_path.exists()`` or ``assess=False``),
+            or if ``assess`` is True and ``pages`` contains any page number
+            less than 1 or greater than the document's page count.
     """
     try:
         import pymupdf as fitz  # pymupdf is canonical; fitz is the deprecated alias
@@ -790,6 +933,8 @@ def get_pdf_metadata(
             "`pymupdf` in your active environment."
         ) from exc
 
+    if workers is not None:
+        require_positive_int(workers, "workers")
     if not pdf_path.exists():
         raise FileNotFoundError(f"PDF file not found: {pdf_path}")
     file_size = pdf_path.stat().st_size
@@ -798,6 +943,8 @@ def get_pdf_metadata(
     except fitz.FileNotFoundError as exc:
         raise FileNotFoundError(str(exc)) from exc
 
+    target_pages: list[int] = []
+    doc_page_count = 0
     with doc_ctx as doc:
         # PyMuPDF keeps ``is_encrypted`` True only while the document is
         # still locked; owner-only files auto-authenticate with the empty
@@ -805,10 +952,11 @@ def get_pdf_metadata(
         needs_password = bool(doc.is_encrypted)
         raw_metadata = {} if needs_password else (doc.metadata or {})
         is_encrypted = needs_password or bool(raw_metadata.get("encryption"))
+        doc_page_count = len(doc)
         header = {
             "path": str(pdf_path),
             "file_size_bytes": file_size,
-            "page_count": len(doc),
+            "page_count": doc_page_count,
             "is_encrypted": is_encrypted,
             "needs_password": needs_password,
         }
@@ -821,21 +969,92 @@ def get_pdf_metadata(
             for key, value in raw_metadata.items()
             if value is not None and value != ""
         }
-        return {
-            **header,
-            "metadata": metadata,
-            "extraction_assessment": (
-                None
-                if needs_password
-                else build_extraction_assessment(
+        if needs_password:
+            return {
+                **header,
+                "metadata": metadata,
+                "extraction_assessment": None,
+            }
+        selected_pages = (
+            None
+            if pages is None
+            else _normalize_assessment_pages(doc_page_count, pages)
+        )
+        candidate_pages = (
+            list(range(1, doc_page_count + 1))
+            if selected_pages is None
+            else selected_pages
+        )
+        use_parallel = (
+            workers != 1
+            and len(candidate_pages) >= _ASSESS_PARALLEL_MIN_PAGES
+            and resolve_worker_count(workers, len(candidate_pages)) > 1
+        )
+        if not use_parallel:
+            return {
+                **header,
+                "metadata": metadata,
+                "extraction_assessment": build_extraction_assessment(
                     doc,
                     metadata,
-                    pages=pages,
+                    pages=selected_pages,
                     on_page=on_page,
                     no_heuristics=no_heuristics,
-                )
-            ),
-        }
+                ),
+            }
+        target_pages = candidate_pages
+
+    running_done = 0
+    total_pages = len(target_pages)
+
+    def _on_chunk_complete(chunk_pages: list[int]) -> None:
+        nonlocal running_done
+        if on_page is None:
+            return
+        for page_number in chunk_pages:
+            running_done += 1
+            on_page(page_number, running_done, total_pages)
+
+    chunk_items = parallel_process_pages(
+        _assess_page_chunk,
+        pdf_path,
+        target_pages,
+        workers=workers,
+        on_chunk_complete=_on_chunk_complete if on_page is not None else None,
+    )
+    records: list[dict[str, Any]] = []
+    for item in chunk_items:
+        if isinstance(item, PageResult):
+            records.append(
+                {
+                    "page_number": item.page_number,
+                    "type3_diagnostics": [],
+                    "dense_vector": False,
+                    "dense_images": False,
+                    "image_only": False,
+                    "low_text": False,
+                    "blank": False,
+                    "corrupted_text": False,
+                    "tabular": False,
+                    "unmapped_glyph": False,
+                    "severe_unmapped_glyph": False,
+                    "assessment_failed": True,
+                }
+            )
+        else:
+            records.append(json.loads(item[1]))
+
+    assessment_page_count = len(target_pages) if pages is not None else doc_page_count
+    return {
+        **header,
+        "metadata": metadata,
+        "extraction_assessment": _aggregate_assessment(
+            records,
+            metadata,
+            page_count=assessment_page_count,
+            no_heuristics=no_heuristics,
+        ),
+    }
 
 
 def has_extracted_content(text: str) -> bool:

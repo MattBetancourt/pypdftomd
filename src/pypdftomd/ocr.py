@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import os
+import threading
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -308,14 +310,21 @@ def read_ocr_pages(
     ocr_dpi: int = OCR_DPI,
     ocr_engine: Literal["tesseract", "rapid"] = "tesseract",
     ocr_timeout: int = DEFAULT_OCR_TIMEOUT,
+    *,
+    check_unlocked: bool = True,
 ) -> list[tuple[int, str]]:
     """Return tuple-compatible worker results with recovery evidence attached.
 
     The returned list contains PageResult objects. The tuple annotation matches
     the page worker interface.
 
+    Args:
+        check_unlocked: Verify that ``pdf_path`` is unlocked before OCR. Set to
+            ``False`` only when the caller has already verified the document.
+
     Raises:
-        RuntimeError: If the PDF is locked or the OCR backend cannot run.
+        RuntimeError: If the PDF is locked (when ``check_unlocked`` is ``True``)
+            or the OCR backend cannot run.
         ValueError: If the engine, DPI, or ``ocr_timeout`` is invalid.
     """
     with discard_new_artifacts_on_error(
@@ -331,6 +340,7 @@ def read_ocr_pages(
                 ocr_dpi,
                 ocr_engine,
                 ocr_timeout,
+                check_unlocked=check_unlocked,
             ),
         )
 
@@ -343,6 +353,8 @@ def _extract_ocr_pages(
     ocr_dpi: int,
     ocr_engine: Literal["tesseract", "rapid"],
     ocr_timeout: int = DEFAULT_OCR_TIMEOUT,
+    *,
+    check_unlocked: bool = True,
 ) -> list[PageResult]:
     """OCR the pages for :func:`extract_ocr_pages`, leaving cleanup to it."""
     if ocr_engine not in ("tesseract", "rapid"):
@@ -350,10 +362,16 @@ def _extract_ocr_pages(
     require_positive_int(ocr_timeout, "ocr_timeout")
     if ocr_engine == "rapid":
         return _extract_rapid_pages(
-            pdf_path, page_numbers, images_output, output_file, ocr_dpi
+            pdf_path,
+            page_numbers,
+            images_output,
+            output_file,
+            ocr_dpi,
+            check_unlocked=check_unlocked,
         )
     require_positive_int_dpi(ocr_dpi, "ocr_dpi")
-    require_unlocked_pdf(pdf_path, get_pdf_metadata(pdf_path, assess=False))
+    if check_unlocked:
+        require_unlocked_pdf(pdf_path, get_pdf_metadata(pdf_path, assess=False))
 
     try:
         import pymupdf as fitz
@@ -517,16 +535,42 @@ def _rapid_result_values(result: Any, field: str) -> list[Any]:
     return list(values) if values is not None else []
 
 
+_RAPID_OCR_CACHE: tuple[int, Any, Any] | None = None
+_RAPID_OCR_CACHE_LOCK = threading.Lock()
+
+
+def _get_rapid_ocr_engine(rapid_ocr_cls: Any) -> Any:
+    """Return a cached RapidOCR instance for ``rapid_ocr_cls`` in this process.
+
+    Keyed by ``(os.getpid(), rapid_ocr_cls)`` so forked child workers never
+    inherit a parent-initialized ONNXRuntime session and monkeypatched or
+    reloaded classes never receive a stale instance. Failed initializations
+    are not cached.
+    """
+    global _RAPID_OCR_CACHE
+    pid = os.getpid()
+    with _RAPID_OCR_CACHE_LOCK:
+        cache = _RAPID_OCR_CACHE
+        if cache is not None and cache[0] == pid and cache[1] is rapid_ocr_cls:
+            return cache[2]
+        engine = rapid_ocr_cls()
+        _RAPID_OCR_CACHE = (pid, rapid_ocr_cls, engine)
+        return engine
+
+
 def _extract_rapid_pages(
     pdf_path: Path,
     page_numbers: list[int],
     images_output: Path | None,
     output_file: Path | None,
     ocr_dpi: int,
+    *,
+    check_unlocked: bool = True,
 ) -> list[PageResult]:
     """OCR the pages for :func:`extract_rapid_pages`, leaving cleanup to it."""
     require_positive_int_dpi(ocr_dpi, "ocr_dpi")
-    require_unlocked_pdf(pdf_path, get_pdf_metadata(pdf_path, assess=False))
+    if check_unlocked:
+        require_unlocked_pdf(pdf_path, get_pdf_metadata(pdf_path, assess=False))
     try:
         import pymupdf as fitz
     except ImportError as exc:
@@ -549,7 +593,7 @@ def _extract_rapid_pages(
         ) from exc
 
     try:
-        engine = RapidOCR()
+        engine = _get_rapid_ocr_engine(RapidOCR)
     except Exception as exc:
         raise RuntimeError(
             "Rapid OCR engine initialization failed "
@@ -678,7 +722,7 @@ def _extract_ocr_text(
     if page_numbers is None:
         page_numbers = list(range(1, meta["page_count"] + 1))
     pages = parallel_process_pages(
-        extract_ocr_pages,
+        read_ocr_pages,
         pdf_path,
         page_numbers,
         workers=workers,
@@ -688,6 +732,7 @@ def _extract_ocr_text(
         ocr_dpi=ocr_dpi,
         ocr_engine=ocr_engine,
         ocr_timeout=ocr_timeout,
+        check_unlocked=False,
     )
     return format_pages(pages, page_breaks=page_breaks)
 

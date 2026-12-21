@@ -17,7 +17,7 @@ from pypdftomd.table_hypotheses import (
 MAX_SPLIT_DEPTH: Final = 1
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from pypdftomd.page_model import (
         AbstentionReason,
@@ -41,7 +41,8 @@ def interpret_region(
     uses owned ids only, even when a source line has several owners. A
     figure is wordless by the ownership stage's contract.
     """
-    return _interpret(region, words, lines, geometry, depth=0)
+    line_map = {line.id: line for line in lines}
+    return _interpret(region, words, lines, geometry, depth=0, line_map=line_map)
 
 
 def _interpret(
@@ -52,11 +53,13 @@ def _interpret(
     *,
     depth: int,
     leftover: bool = False,
+    line_map: Mapping[int, TextLine] | None = None,
 ) -> RegionResult:
     by_line: dict[int, list[Word]] = {}
     for word in words:
         by_line.setdefault(word.line_id, []).append(word)
-    line_map = {line.id: line for line in lines}
+    if line_map is None:
+        line_map = {line.id: line for line in lines}
 
     def line_order(line_id: int) -> tuple[float, int]:
         line = line_map.get(line_id)
@@ -83,7 +86,9 @@ def _interpret(
         # text rather than being proposed again as a table.
         reason = "split_word"
     else:
-        hypothesis = build_table_hypothesis(region, words, lines, geometry)
+        hypothesis = build_table_hypothesis(
+            region, words, lines, geometry, by_line=line_map
+        )
         if hypothesis.table is not None:
             return RegionResult(
                 region,
@@ -107,10 +112,10 @@ def _interpret(
         visual = baseline_rows(words, line_map)
         if geometry.drawings_ok and depth < MAX_SPLIT_DEPTH:
             parts = (
-                _split_at(region, words, cut, lines, geometry, depth)
+                _split_at(region, words, cut, lines, geometry, depth, line_map)
                 if cut is not None
                 else ()
-            ) or _split(region, visual, lines, geometry, depth)
+            ) or _split(region, visual, lines, geometry, depth, line_map)
             if parts:
                 return RegionResult(
                     region, "split", None, line_ids, text_rows, reason, parts, depth
@@ -149,6 +154,7 @@ def _split_at(
     lines: Sequence[TextLine],
     geometry: PageGeometry,
     depth: int,
+    line_map: Mapping[int, TextLine],
 ) -> tuple[RegionResult, ...]:
     """Cut at a header stop's gap; retain the cut only with a table below it.
 
@@ -169,6 +175,7 @@ def _split_at(
             geometry,
             depth=depth + 1,
             leftover=True,
+            line_map=line_map,
         ),
         _interpret(
             region.with_bbox((x0, cut, x1, y1)),
@@ -176,6 +183,7 @@ def _split_at(
             lines,
             geometry,
             depth=depth + 1,
+            line_map=line_map,
         ),
     )
     return parts if parts[1].table is not None else ()
@@ -187,6 +195,7 @@ def _split(
     lines: Sequence[TextLine],
     geometry: PageGeometry,
     depth: int,
+    line_map: Mapping[int, TextLine],
 ) -> tuple[RegionResult, ...]:
     """Try only the widest positive horizontal gap; retain it only with a table.
 
@@ -216,6 +225,7 @@ def _split(
             lines,
             geometry,
             depth=depth + 1,
+            line_map=line_map,
         ),
         _interpret(
             region.with_bbox((x0, cut, x1, y1)),
@@ -223,6 +233,7 @@ def _split(
             lines,
             geometry,
             depth=depth + 1,
+            line_map=line_map,
         ),
     )
     return parts if any(part.table is not None for part in parts) else ()

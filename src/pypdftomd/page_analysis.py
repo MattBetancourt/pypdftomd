@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
     import pymupdf
 
+    from pypdftomd.font_semantics import DocumentFontCache
     from pypdftomd.geometry import BBox
     from pypdftomd.page_model import PageGeometry, PageText, Word
     from pypdftomd.running_furniture import FurnitureKeys
@@ -229,6 +230,7 @@ def analyze_page(
     collect_vector_figures: bool = False,
     collect_images: bool = False,
     furniture: FurnitureKeys | None = None,
+    font_cache: DocumentFontCache | None = None,
 ) -> PageAnalysis:
     """Analyze one page without formatting or writes.
 
@@ -245,6 +247,7 @@ def analyze_page(
         document,
         collect_vector_figures=collect_vector_figures,
         collect_images=collect_images,
+        font_cache=font_cache,
     )
     text = build_text(geometry)
     text = suppress_running_furniture(text, geometry.page_number, page, furniture)

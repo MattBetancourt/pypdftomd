@@ -14,19 +14,21 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from bisect import bisect_left, bisect_right
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from pypdftomd.page_model import InlineText, LinkAnnotation
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Sequence
+    from collections.abc import Callable, Iterable, Sequence
 
     from pypdftomd.geometry import BBox
     from pypdftomd.page_model import Word
 
 _NUMBERS = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)")
 _BLOCK_PREFIX = re.compile(r"(?: {0,3}(?:>[ \t]?|(?:[-+*]|\d{1,9}[.)]|#{1,6})[ \t]+))+")
+_MAX_WORD_CENTER_Y_SPAN = 20.0
 
 
 def _numbers(value: tuple[str, str]) -> tuple[float, ...]:
@@ -130,23 +132,68 @@ def glyph_targets(
     annotations: Sequence[LinkAnnotation], words: Sequence[Word]
 ) -> dict[int, str]:
     """Port peer gather/height/first-target guards with glyph-center admission."""
+    if not annotations or not words:
+        return {}
+    # Precompute glyph midpoints and center envelopes once per page.
+    normal: list[
+        tuple[float, float, float, float, float, tuple[tuple[int, float, float], ...]]
+    ] = []
+    overflow: list[
+        tuple[float, float, float, float, float, tuple[tuple[int, float, float], ...]]
+    ] = []
+    max_normal_span = 0.0
+    for word in words:
+        glyphs = tuple(
+            (char_id, (box[0] + box[2]) / 2.0, (box[1] + box[3]) / 2.0)
+            for char_id, box in zip(word.char_ids, word.char_bboxes, strict=True)
+        )
+        if not glyphs:
+            continue
+        min_cx = min(cx for _, cx, _ in glyphs)
+        max_cx = max(cx for _, cx, _ in glyphs)
+        min_cy = min(cy for _, _, cy in glyphs)
+        max_cy = max(cy for _, _, cy in glyphs)
+        height = word.bbox[3] - word.bbox[1]
+        entry = (min_cy, max_cy, min_cx, max_cx, height, glyphs)
+        if (
+            math.isfinite(min_cy)
+            and math.isfinite(max_cy)
+            and max_cy - min_cy <= _MAX_WORD_CENTER_Y_SPAN
+        ):
+            span = max_cy - min_cy
+            if span > max_normal_span:
+                max_normal_span = span
+            normal.append(entry)
+        else:
+            overflow.append(entry)
+
+    normal.sort(key=lambda item: item[0])
+    starts = [item[0] for item in normal]
+
     targets: dict[int, str] = {}
     for annotation in annotations:
         for x0, y0, x1, y1 in annotation.rectangles:
             covered: list[int] = []
             heights: list[float] = []
-            for word in words:
-                ids = [
-                    char_id
-                    for char_id, box in zip(
-                        word.char_ids, word.char_bboxes, strict=True
-                    )
-                    if x0 <= (box[0] + box[2]) / 2 <= x1
-                    and y0 <= (box[1] + box[3]) / 2 <= y1
-                ]
-                if ids:
-                    covered.extend(ids)
-                    heights.append(word.bbox[3] - word.bbox[1])
+            if math.isfinite(y0) and math.isfinite(y1):
+                eps = max(1.0, abs(y0), max_normal_span) * 1e-12
+                lo = bisect_left(starts, y0 - max_normal_span - eps)
+                hi = bisect_right(starts, y1)
+                candidates = normal[lo:hi]
+            else:
+                candidates = normal
+            for group in (candidates, overflow):
+                for min_cy, max_cy, min_cx, max_cx, height, glyphs in group:
+                    if max_cx < x0 or min_cx > x1 or max_cy < y0 or min_cy > y1:
+                        continue
+                    ids = [
+                        char_id
+                        for char_id, cx, cy in glyphs
+                        if x0 <= cx <= x1 and y0 <= cy <= y1
+                    ]
+                    if ids:
+                        covered.extend(ids)
+                        heights.append(height)
             if not covered:
                 continue
             heights.sort()
@@ -158,13 +205,37 @@ def glyph_targets(
     return targets
 
 
+def _coalesce_runs(
+    runs: Iterable[tuple[str, str | None]],
+) -> tuple[tuple[str, str | None], ...]:
+    """Coalesce adjacent runs that share the same link target in linear time."""
+    merged: list[tuple[str, str | None]] = []
+    buf: list[str] = []
+    current_target: str | None = None
+    has_current = False
+    for text, target in runs:
+        if not text:
+            continue
+        if has_current and target == current_target:
+            buf.append(text)
+        else:
+            if has_current:
+                merged.append(("".join(buf), current_target))
+            buf = [text]
+            current_target = target
+            has_current = True
+    if has_current:
+        merged.append(("".join(buf), current_target))
+    return tuple(merged)
+
+
 def join_inline(values: Iterable[InlineText], separator: str = "") -> InlineText:
     runs: list[tuple[str, str | None]] = []
     for value in values:
         if runs and separator:
             runs.append((separator, None))
         runs.extend(value.runs)
-    return InlineText(tuple(runs))
+    return InlineText(_coalesce_runs(runs))
 
 
 def word_inline(
@@ -186,7 +257,7 @@ def word_inline(
     allowed = None if char_ids is None else frozenset(char_ids)
     targets = word.glyph_targets or (None,) * len(texts)
     return InlineText(
-        tuple(
+        _coalesce_runs(
             (text, target)
             for char_id, text, target in zip(word.char_ids, texts, targets, strict=True)
             if allowed is None or char_id in allowed
@@ -223,6 +294,74 @@ def joined_inline(first: InlineText, second: InlineText, plain: str) -> InlineTe
     return join_inline((head, tail), " ")
 
 
+def _trailing_run_token(runs: list[tuple[str, str | None]]) -> str:
+    """Return the trailing non-whitespace suffix across accumulated runs."""
+    chunks: list[str] = []
+    for text, _ in reversed(runs):
+        idx = len(text) - 1
+        while idx >= 0 and not text[idx].isspace():
+            idx -= 1
+        if idx >= 0:
+            chunks.append(text[idx + 1 :])
+            break
+        chunks.append(text)
+    chunks.reverse()
+    return "".join(chunks)
+
+
+def join_wrapped_inlines(
+    values: Sequence[InlineText], join_fn: Callable[[str, str], str]
+) -> InlineText:
+    """Join wrapped paragraph lines in linear time, matching plain dehyphenation."""
+    if not values:
+        return InlineText()
+    runs: list[tuple[str, str | None]] = [
+        (text, target) for text, target in values[0].runs if text
+    ]
+    for following in values[1:]:
+        while runs:
+            text, target = runs[-1]
+            stripped = text.rstrip()
+            if stripped:
+                if stripped != text:
+                    runs[-1] = (stripped, target)
+                break
+            runs.pop()
+        tail_runs: list[tuple[str, str | None]] = [
+            (text, target) for text, target in following.runs if text
+        ]
+        while tail_runs:
+            text, target = tail_runs[0]
+            stripped = text.lstrip()
+            if stripped:
+                if stripped != text:
+                    tail_runs[0] = (stripped, target)
+                break
+            tail_runs.pop(0)
+        while tail_runs:
+            text, target = tail_runs[-1]
+            stripped = text.rstrip()
+            if stripped:
+                if stripped != text:
+                    tail_runs[-1] = (stripped, target)
+                break
+            tail_runs.pop()
+        tail_text = "".join(text for text, _ in tail_runs)
+        if runs and runs[-1][0].endswith("-"):
+            suffix = _trailing_run_token(runs)
+            if join_fn(suffix, tail_text) == suffix[:-1] + tail_text:
+                last_text, last_target = runs[-1]
+                if len(last_text) == 1:
+                    runs.pop()
+                else:
+                    runs[-1] = (last_text[:-1], last_target)
+                runs.extend(tail_runs)
+                continue
+        runs.append((" ", None))
+        runs.extend(tail_runs)
+    return InlineText(_coalesce_runs(runs))
+
+
 def normalize_cell(value: InlineText) -> InlineText:
     """Collapse whitespace globally, retaining spaces across target boundaries."""
     chars: list[tuple[str, str | None]] = []
@@ -236,7 +375,7 @@ def normalize_cell(value: InlineText) -> InlineText:
                     chars.append((" ", None))
                 chars.append((char, target))
                 pending = False
-    return InlineText(tuple(chars))
+    return InlineText(_coalesce_runs(chars))
 
 
 _INLINE_ESCAPES = frozenset("\\|`*_~[]<>&")

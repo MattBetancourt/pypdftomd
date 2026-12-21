@@ -43,7 +43,7 @@ logger = logging.getLogger(__name__)
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from pypdftomd.font_semantics import GlyphKey
+    from pypdftomd.font_semantics import DocumentFontCache, GlyphKey
     from pypdftomd.geometry import BBox
     from pypdftomd.page_model import PathPaint, PathSegment, VectorFigureBlock
 
@@ -588,10 +588,19 @@ def read_page_geometry(
     axis_sizes: bool = False,
     collect_vector_figures: bool = False,
     collect_images: bool = False,
+    font_cache: DocumentFontCache | None = None,
 ) -> PageGeometry:
     """Read a page's characters, spans, lines, images and drawn paths.
 
-    Text comes from one ``rawdict`` read with images. Proven glyph
+    Text comes from one ``rawdict`` read. ``TEXT_PRESERVE_IMAGES`` is enabled
+    on ``rawdict`` only when ``materialize_images = preserve_images and
+    collect_images`` (i.e. image-bearing, non-dense pages when image bytes are
+    requested). On image-free pages, dense-image pages, and
+    ``collect_images=False`` pages, ``rawdict`` is read with ``flags=0``; when
+    ``preserve_images and not collect_images``, image block bounding boxes are
+    gathered separately via
+    ``get_textpage(flags=pymupdf.TEXT_PRESERVE_IMAGES).extractBLOCKS()`` with
+    ``data=None``. Proven glyph
     replacements apply to characters by origin key; a lone surrogate reads as
     U+FFFD, as in ``dict`` output. Drawings without a known paint type or
     bounding box are skipped. With ``axis_sizes``, one ``get_texttrace`` read
@@ -612,11 +621,14 @@ def read_page_geometry(
     artwork = scan_dense_artwork(page)
     dense_vector_bypassed = artwork.dense_vector
     dense_images_bypassed = artwork.dense_images
-    # Keep TEXT_PRESERVE_IMAGES on normal pages that contain images so MuPDF
-    # preserves exact text-block boundaries, block numbering, and off-page/
-    # background image filtering; skip it on image-free or dense-image pages.
-    preserve_images = not dense_images_bypassed
-    raw_flags = pymupdf.TEXT_PRESERVE_IMAGES if preserve_images else 0
+    # Materialize image bytes via TEXT_PRESERVE_IMAGES only when the page has
+    # non-dense images AND the caller is collecting image payloads. On text-only
+    # runs of image-bearing pages, read text with flags=0 and gather image
+    # bboxes/block numbers from get_textpage + extractBLOCKS without decoding
+    # raster bytes into Python.
+    preserve_images = artwork.has_images and not dense_images_bypassed
+    materialize_images = preserve_images and collect_images
+    raw_flags = pymupdf.TEXT_PRESERVE_IMAGES if materialize_images else 0
     raw = page.get_text("rawdict", flags=raw_flags)
     blocks = _without_clipped_copies(
         raw.get("blocks", []) if isinstance(raw, dict) else []
@@ -638,12 +650,42 @@ def read_page_geometry(
         ],
         style=True,
         op_cap=DEFAULT_VECTOR_OP_CAP,
+        font_cache=font_cache,
     )
 
     chars: list[Char] = []
     spans: list[Span] = []
     lines: list[SourceLine] = []
     images: list[ImageBlock] = []
+    if preserve_images and not collect_images:
+        get_textpage = getattr(page, "get_textpage", None)
+        if get_textpage is not None:
+            raw_blocks = (
+                get_textpage(flags=pymupdf.TEXT_PRESERVE_IMAGES).extractBLOCKS() or []
+            )
+            non_empty_index = 0
+            for block in raw_blocks:
+                if len(block) < 7:
+                    continue
+                bx0, by0, bx1, by1 = block[0], block[1], block[2], block[3]
+                if bx0 > bx1 or by0 > by1:
+                    continue
+                if block[6] == BlockType.IMAGE:
+                    # block_no here comes from the TEXT_PRESERVE_IMAGES block
+                    # index, whereas SourceLine.block_no comes from the flags=0
+                    # rawdict index. Those namespaces are not shared when
+                    # collect_images=False, which is safe because
+                    # ImageBlock.block_no is only consumed for image-context
+                    # rendering when collect_images=True.
+                    images.append(
+                        ImageBlock(
+                            block_no=non_empty_index,
+                            bbox=_bbox(block[:4]),
+                            ext="png",
+                            data=None,
+                        )
+                    )
+                non_empty_index += 1
     applied: set[GlyphKey] = set()
     for index, block in enumerate(blocks):
         block_no = block.get("number", index)
