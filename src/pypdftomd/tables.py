@@ -53,7 +53,9 @@ def extract_tables_with_bboxes(
     Each selected page is analyzed and rendered exactly as the embedded
     Markdown path does, via a fused document pre-pass (font statistics,
     heading sequences, sidebar labels, and running furniture when all pages
-    are selected) and bounded parallel page chunks. The tables rendered inline
+    are selected; when a subset of pages is selected so ``furniture`` is
+    ``None``, running furniture is scanned across all pages separately) and
+    bounded parallel page chunks. The tables rendered inline
     are returned in page and output order, so both outputs share one table
     source and one empty-table filter. Empty cells are ``""``. A page whose
     analysis or rendering fails contributes no tables, as it contributes none

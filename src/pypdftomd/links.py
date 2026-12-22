@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 import unicodedata
@@ -25,6 +26,8 @@ if TYPE_CHECKING:
 
     from pypdftomd.geometry import BBox
     from pypdftomd.page_model import Word
+
+logger = logging.getLogger(__name__)
 
 _NUMBERS = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)")
 _BLOCK_PREFIX = re.compile(r"(?: {0,3}(?:>[ \t]?|(?:[-+*]|\d{1,9}[.)]|#{1,6})[ \t]+))+")
@@ -90,6 +93,10 @@ def read_link_annotations(page: Any, document: Any) -> tuple[LinkAnnotation, ...
         derotation.e, derotation.f = -unrotated.x0, -unrotated.y0
         transform = pymupdf.Matrix(pymupdf.JM_py_from_matrix(matrix)) * derotation
     except Exception:
+        logger.debug(
+            "Link annotation transform setup failed; skipping links",
+            exc_info=True,
+        )
         return ()
     links: list[LinkAnnotation] = []
     for xref, _, _ in annotations:

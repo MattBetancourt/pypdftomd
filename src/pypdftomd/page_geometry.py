@@ -31,6 +31,7 @@ from pypdftomd.page_model import (
     SourceLine,
     Span,
 )
+from pypdftomd.structured_text import without_clipped_rawdict_copies
 from pypdftomd.types import BlockType
 from pypdftomd.vector_art import (
     DEFAULT_VECTOR_OP_CAP,
@@ -480,107 +481,6 @@ def read_drawn_paths(page: Any) -> tuple[DrawnPath, ...] | None:
         return None
 
 
-def _character_keys(span: dict[str, Any]) -> list[tuple[Any, ...]]:
-    """Return one (character, font, size, origin) key per character of a span."""
-    font = span.get("font", "")
-    size = span["size"]
-    return [
-        (char["c"], font, size, tuple(char["origin"])) for char in span.get("chars", [])
-    ]
-
-
-def _without_clipped_copies(blocks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Drop the extra copy MuPDF reports for text drawn in a clip render mode.
-
-    Text drawn with render mode 4, 5 or 6 (fill, stroke or invisible, plus
-    clip) comes back as the visible text plus a second copy whose span carries
-    ``FZ_STEXT_CLIPPED`` in ``char_flags`` (and ``alpha`` 0); mode 7 text is
-    only the flagged copy. A flagged character is dropped only when an
-    unflagged twin on the page has the same character, font, size and origin,
-    so mode 7 text, which has no unclipped twin, stays. The twins come from one
-    set built per page, so the filter is linear and does not depend on line
-    order. Unflagged text is never touched: a same-origin redraw or a
-    fake-bold overprint keeps both drawings in every mode. A span is wholly
-    flagged or wholly unflagged, as PyMuPDF starts a new span whenever
-    ``char_flags`` changes, but one flagged span can mix a clip-mode copy with
-    mode 7 text on the same baseline (both report the same flags and alpha), so
-    the filter works per character. A flagged span left with some characters is
-    rebuilt from them (characters, box and origin); one left with none is dropped. A
-    line left with no span is dropped, and so is a block left with no line. A
-    page with no flagged span is returned as is, before anything is built.
-    """
-    import pymupdf.mupdf as mupdf
-
-    clipped = mupdf.FZ_STEXT_CLIPPED
-    if not any(
-        span.get("char_flags", 0) & clipped
-        for block in blocks
-        if block.get("type", BlockType.TEXT) != BlockType.IMAGE
-        for line in block.get("lines", [])
-        for span in line.get("spans", [])
-    ):
-        return blocks
-    unclipped: set[tuple[Any, ...]] = {
-        key
-        for block in blocks
-        if block.get("type", BlockType.TEXT) != BlockType.IMAGE
-        for line in block.get("lines", [])
-        for span in line.get("spans", [])
-        if not span.get("char_flags", 0) & clipped
-        for key in _character_keys(span)
-    }
-
-    def without_copies(span: dict[str, Any]) -> dict[str, Any] | None:
-        """Return the span minus its copied characters, or None if none remain."""
-        if not span.get("char_flags", 0) & clipped:
-            return span
-        chars = span.get("chars", [])
-        keys = _character_keys(span)
-        kept = [
-            char for char, key in zip(chars, keys, strict=True) if key not in unclipped
-        ]
-        if len(kept) == len(chars):
-            return span
-        if not kept:
-            return None
-        boxes = [char["bbox"] for char in kept]
-        return {
-            **span,
-            "chars": kept,
-            "origin": kept[0]["origin"],
-            "bbox": (
-                min(box[0] for box in boxes),
-                min(box[1] for box in boxes),
-                max(box[2] for box in boxes),
-                max(box[3] for box in boxes),
-            ),
-        }
-
-    result: list[dict[str, Any]] = []
-    for block in blocks:
-        if block.get("type", BlockType.TEXT) == BlockType.IMAGE:
-            result.append(block)
-            continue
-        lines = []
-        for line in block.get("lines", []):
-            original = line.get("spans", [])
-            spans = [
-                kept
-                for kept in (without_copies(span) for span in original)
-                if kept is not None
-            ]
-            unchanged = len(spans) == len(original) and all(
-                kept is span for kept, span in zip(spans, original, strict=True)
-            )
-            if unchanged:
-                lines.append(line)
-            elif spans:
-                lines.append({**line, "spans": spans})
-        if lines or not block.get("lines"):
-            result.append({**block, "lines": lines} if lines else block)
-    return result
-
-
 def read_page_geometry(
     page: Any,
     document: Any,
@@ -630,7 +530,7 @@ def read_page_geometry(
     materialize_images = preserve_images and collect_images
     raw_flags = pymupdf.TEXT_PRESERVE_IMAGES if materialize_images else 0
     raw = page.get_text("rawdict", flags=raw_flags)
-    blocks = _without_clipped_copies(
+    blocks = without_clipped_rawdict_copies(
         raw.get("blocks", []) if isinstance(raw, dict) else []
     )
     # With small glyph heights on, raw boxes are ``size`` tall whatever the font

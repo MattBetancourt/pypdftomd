@@ -2271,6 +2271,8 @@ def _mergeable(
         and _continues_enumeration_label(head, tail)
     ):
         return False
+    if _is_caption(tail) or _is_attribution(tail) or is_structural_line(tail):
+        return False
     if not base_size or abs(previous.size - base_size) / base_size >= _BODY_TIER_RATIO:
         return True
     if (previous.all_bold, previous.all_italic) != (

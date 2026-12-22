@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import re
 
-_CAPTION_PATTERN = re.compile(r"^(Figure|Fig\.|Table)\s+\d+", re.IGNORECASE)
+_CAPTION_PATTERN = re.compile(
+    r"^(?i:Figure|Fig\.|Table)\s+(?:\d+|(?:[IVXLCDM]+|[A-Z]\.\d+)(?=$|[\s:.\-–—]))"
+)
 # A section marker must carry a title; bare enumerations and bullets are
 # vetoed here, while neighboring entries distinguish titles from lists.
-_LIST_ITEM_PATTERN = re.compile(r"^([•\-\*+]|(?:\d+|[A-Z]|[IVXLCDM]+)[.)]\s*$)")
-_TOC_PATTERN = re.compile(r"(\.{2,}|\s{3,})\d+\s*$|(\.\s*){3,}\d*$")
+_LIST_ITEM_PATTERN = re.compile(
+    r"^(?:[•\-\*+](?:\s+|$)|(?:\d+|[A-Z]|[IVXLCDM]+)[.)]\s*$)"
+)
 _SECTION_START_RE = re.compile(
     r"^(?:\d+(?:\.\d+)*[.)]?|[A-Z](?:\.\d+)*[.)]?|[IVXLCDM]+[.)]?)"
     r"\s+(?=[A-Z][a-zA-Z])"
@@ -80,6 +83,38 @@ def _is_punctuated_label(stripped: str, words: list[str]) -> bool:
 def is_diagram_caption(text: str) -> bool:
     """Return True when trimmed text starts with the exact ``Diagram `` prefix."""
     return text.strip().startswith("Diagram ")
+
+
+def _is_toc_entry(stripped: str) -> bool:
+    """Check the end of a stripped line for a contents leader and optional folio."""
+    # Work backwards so each run of decimal digits or whitespace is read once.
+    folio_start = len(stripped)
+    while folio_start and stripped[folio_start - 1].isdecimal():
+        folio_start -= 1
+    has_folio = folio_start < len(stripped)
+
+    leader_end = folio_start
+    while leader_end and stripped[leader_end - 1].isspace():
+        leader_end -= 1
+    if has_folio and (
+        folio_start - leader_end >= 3 or stripped.endswith("..", 0, leader_end)
+    ):
+        return True
+
+    # Three dots suffice with a folio. Without one, both gaps need whitespace
+    # so an ordinary ellipsis stays eligible as a heading.
+    if not stripped.endswith(".", 0, leader_end):
+        return False
+    for _ in range(2):
+        gap_end = leader_end - 1
+        leader_end = gap_end
+        while leader_end and stripped[leader_end - 1].isspace():
+            leader_end -= 1
+        if not has_folio and leader_end == gap_end:
+            return False
+        if not stripped.endswith(".", 0, leader_end):
+            return False
+    return True
 
 
 def is_vetoed_heading(
@@ -189,8 +224,7 @@ def is_structural_line(text: str) -> bool:
     if stripped.startswith("```") or stripped.endswith("```"):
         return True
 
-    # Table of Contents entries (dot leaders or trailing page number folios)
-    return bool(_TOC_PATTERN.search(stripped))
+    return _is_toc_entry(stripped)
 
 
 __all__ = ["is_diagram_caption", "is_structural_line", "is_vetoed_heading"]
