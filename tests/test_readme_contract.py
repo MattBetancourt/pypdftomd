@@ -26,13 +26,16 @@ TYPES_PATH = REPO_ROOT / "src" / "pypdftomd" / "types.py"
 # Flags belonging to external tools mentioned in install/setup examples
 # (e.g., `uv tool install --python 3.12 ...`).
 _EXTERNAL_TOOL_FLAGS: frozenset[str] = frozenset({"--python"})
+_VALID_SVG_ROOT_TAGS: frozenset[str] = frozenset(
+    {"svg", "{http://www.w3.org/2000/svg}svg"}
+)
 
 _LONG_FLAG_RE = re.compile(r"(?<![A-Za-z0-9_-])--[a-z][a-z0-9-]*(?![A-Za-z0-9_-])")
 _PYTHON_FENCE_RE = re.compile(r"```python\s*\n(.*?)```", re.DOTALL)
 _SVG_ASSET_RE = re.compile(r"docs/assets/[A-Za-z0-9._-]+\.svg")
 _WARNING_COUNT_CLAIM_RE = re.compile(r"\ball\s+(\d+)\s+`warning_counts`\s+keys\b")
 _REPO_MAIN_LINK_RE = re.compile(
-    r"https://github\.com/MattBetancourt/pypdftomd/(?:blob|tree)/main/([^)#\s]+)"
+    r"https://github\.com/MattBetancourt/pypdftomd/(blob|tree)/main/([^)#\s]+)"
 )
 
 
@@ -45,8 +48,25 @@ def _load_markers_module() -> ModuleType:
     return module
 
 
+def _is_suppressed_help(call: ast.Call) -> bool:
+    """Return True if an `add_argument(...)` call passes `help=argparse.SUPPRESS`."""
+    for kw in call.keywords:
+        if kw.arg != "help":
+            continue
+        if (
+            isinstance(kw.value, ast.Attribute)
+            and isinstance(kw.value.value, ast.Name)
+            and kw.value.value.id == "argparse"
+            and kw.value.attr == "SUPPRESS"
+        ):
+            return True
+        if isinstance(kw.value, ast.Name) and kw.value.id == "SUPPRESS":
+            return True
+    return False
+
+
 def _extract_cli_long_flags(cli_source: str) -> set[str]:
-    """Extract all `--flag` option strings registered via `add_argument` in cli.py."""
+    """Extract documented `--flag` options registered via `add_argument` in cli.py."""
     tree = ast.parse(cli_source)
     flags: set[str] = {"--help"}
     for node in ast.walk(tree):
@@ -55,6 +75,8 @@ def _extract_cli_long_flags(cli_source: str) -> set[str]:
             and isinstance(node.func, ast.Attribute)
             and node.func.attr == "add_argument"
         ):
+            if _is_suppressed_help(node):
+                continue
             for arg in node.args:
                 if (
                     isinstance(arg, ast.Constant)
@@ -82,15 +104,45 @@ def _extract_public_all(init_source: str) -> set[str]:
     raise ValueError("Could not find literal __all__ definition in __init__.py")
 
 
+def _is_classvar_annotation(annotation: ast.expr) -> bool:
+    """Return True when a type annotation is `ClassVar` or `ClassVar[...]`."""
+    target = annotation.value if isinstance(annotation, ast.Subscript) else annotation
+    if isinstance(target, ast.Name) and target.id == "ClassVar":
+        return True
+    if isinstance(target, ast.Attribute) and target.attr == "ClassVar":
+        return True
+    return False
+
+
+def _is_init_false_field(value: ast.expr | None) -> bool:
+    """Return True when a dataclass default is `field(..., init=False)`."""
+    if not isinstance(value, ast.Call):
+        return False
+    is_field_call = (isinstance(value.func, ast.Name) and value.func.id == "field") or (
+        isinstance(value.func, ast.Attribute) and value.func.attr == "field"
+    )
+    if not is_field_call:
+        return False
+    return any(
+        kw.arg == "init"
+        and isinstance(kw.value, ast.Constant)
+        and kw.value.value is False
+        for kw in value.keywords
+    )
+
+
 def _extract_extraction_option_fields(types_source: str) -> set[str]:
-    """Extract annotated dataclass field names from `ExtractionOptions`."""
+    """Extract init-accepted dataclass field names from `ExtractionOptions`."""
     tree = ast.parse(types_source)
     for node in tree.body:
         if isinstance(node, ast.ClassDef) and node.name == "ExtractionOptions":
             return {
                 stmt.target.id
                 for stmt in node.body
-                if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+                if isinstance(stmt, ast.AnnAssign)
+                and isinstance(stmt.target, ast.Name)
+                and not _is_classvar_annotation(stmt.annotation)
+                and not _is_init_false_field(stmt.value)
             }
     raise ValueError("Could not find ExtractionOptions class in types.py")
 
@@ -131,11 +183,15 @@ def _find_unknown_extraction_option_kwargs(
     for block in _PYTHON_FENCE_RE.findall(readme_text):
         tree = ast.parse(block)
         for node in ast.walk(tree):
-            if (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Name)
-                and node.func.id == "ExtractionOptions"
-            ):
+            if not isinstance(node, ast.Call):
+                continue
+            is_options_call = (
+                isinstance(node.func, ast.Name) and node.func.id == "ExtractionOptions"
+            ) or (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "ExtractionOptions"
+            )
+            if is_options_call:
                 for kw in node.keywords:
                     if kw.arg is not None and kw.arg not in valid_fields:
                         unknown.add(kw.arg)
@@ -173,17 +229,21 @@ def _validate_svg_assets(readme_text: str, repo_root: Path) -> list[str]:
         except ET.ParseError as exc:
             errors.append(f"Invalid SVG XML in {rel_path}: {exc}")
             continue
-        if not root.tag.endswith("svg"):
+        if root.tag not in _VALID_SVG_ROOT_TAGS:
             errors.append(f"Unexpected root element {root.tag!r} in {rel_path}")
     return errors
 
 
 def _find_broken_repo_links(readme_text: str, repo_root: Path) -> list[str]:
-    """Return sorted `blob/main/` or `tree/main/` paths in README missing from `repo_root`."""
+    """Return sorted `blob/main/` or `tree/main/` links that fail type/existence checks."""
     broken: set[str] = set()
-    for rel_path in _REPO_MAIN_LINK_RE.findall(readme_text):
-        if not (repo_root / rel_path).exists():
-            broken.add(rel_path)
+    for kind, raw_path in _REPO_MAIN_LINK_RE.findall(readme_text):
+        rel_path = raw_path.split("?", 1)[0]
+        target = repo_root / rel_path
+        if kind == "blob" and not target.is_file():
+            broken.add(f"blob/main/{rel_path}")
+        elif kind == "tree" and not target.is_dir():
+            broken.add(f"tree/main/{rel_path}")
     return sorted(broken)
 
 
@@ -237,10 +297,18 @@ class ReadmeContractTests(unittest.TestCase):
 class ReadmeContractValidatorSelfTests(unittest.TestCase):
     """Prove each README contract validator catches real drift."""
 
-    def test_detects_unknown_cli_flag(self) -> None:
-        sample = "Run `pypdftomd report.pdf --nonexistent-flag --pages 1-2`."
-        unknown = _find_unknown_readme_flags(sample, {"--pages", "--help"})
-        self.assertEqual(unknown, ["--nonexistent-flag"])
+    def test_detects_unknown_and_suppressed_cli_flags(self) -> None:
+        cli_src = (
+            "parser.add_argument('--pages')\n"
+            "parser.add_argument('--hidden-alias', help=argparse.SUPPRESS)\n"
+        )
+        flags = _extract_cli_long_flags(cli_src)
+        self.assertEqual(flags, {"--help", "--pages"})
+        sample = (
+            "Run `pypdftomd report.pdf --nonexistent-flag --hidden-alias --pages 1-2`."
+        )
+        unknown = _find_unknown_readme_flags(sample, flags)
+        self.assertEqual(unknown, ["--hidden-alias", "--nonexistent-flag"])
 
     def test_detects_unexported_python_import(self) -> None:
         sample = (
@@ -249,10 +317,25 @@ class ReadmeContractValidatorSelfTests(unittest.TestCase):
         missing = _find_unexported_readme_imports(sample, {"extract_text_from_pdf"})
         self.assertEqual(missing, ["ghost_api"])
 
-    def test_detects_unknown_extraction_option_kwarg(self) -> None:
-        sample = "```python\nExtractionOptions(workers=2, bogus_flag=True)\n```"
-        unknown = _find_unknown_extraction_option_kwargs(sample, {"workers"})
-        self.assertEqual(unknown, ["bogus_flag"])
+    def test_detects_unknown_extraction_option_kwargs_and_excludes_non_init_fields(
+        self,
+    ) -> None:
+        types_src = (
+            "class ExtractionOptions:\n"
+            "    workers: int = 1\n"
+            "    SHARED: ClassVar[int] = 1\n"
+            "    computed: str = field(init=False, default='')\n"
+        )
+        fields = _extract_extraction_option_fields(types_src)
+        self.assertEqual(fields, {"workers"})
+        sample = (
+            "```python\n"
+            "ExtractionOptions(workers=2, bogus_flag=True)\n"
+            "pypdftomd.ExtractionOptions(SHARED=1, computed='x')\n"
+            "```"
+        )
+        unknown = _find_unknown_extraction_option_kwargs(sample, fields)
+        self.assertEqual(unknown, ["SHARED", "bogus_flag", "computed"])
 
     def test_detects_mismatched_warning_count(self) -> None:
         sample = "See the glossary for all 9 `warning_counts` keys."
@@ -266,7 +349,7 @@ class ReadmeContractValidatorSelfTests(unittest.TestCase):
             (assets / "broken.svg").write_text(
                 "<svg><unclosed></svg>", encoding="utf-8"
             )
-            (assets / "wrong-root.svg").write_text("<html/>", encoding="utf-8")
+            (assets / "wrong-root.svg").write_text("<not-svg/>", encoding="utf-8")
             sample = (
                 "docs/assets/missing.svg "
                 "docs/assets/broken.svg "
@@ -278,16 +361,27 @@ class ReadmeContractValidatorSelfTests(unittest.TestCase):
         self.assertTrue(any("Invalid SVG XML" in err for err in errors))
         self.assertTrue(any("Unexpected root element" in err for err in errors))
 
-    def test_detects_broken_repo_link(self) -> None:
+    def test_detects_broken_and_mismatched_repo_links(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "LICENSE").write_text("AGPL", encoding="utf-8")
+            (root / "docs").mkdir()
             sample = (
-                "[ok](https://github.com/MattBetancourt/pypdftomd/blob/main/LICENSE) "
-                "[bad](https://github.com/MattBetancourt/pypdftomd/blob/main/docs/missing.md#sec)"
+                "[ok-file](https://github.com/MattBetancourt/pypdftomd/blob/main/LICENSE?plain=1) "
+                "[ok-dir](https://github.com/MattBetancourt/pypdftomd/tree/main/docs) "
+                "[wrong-blob-dir](https://github.com/MattBetancourt/pypdftomd/blob/main/docs) "
+                "[wrong-tree-file](https://github.com/MattBetancourt/pypdftomd/tree/main/LICENSE) "
+                "[missing](https://github.com/MattBetancourt/pypdftomd/blob/main/docs/missing.md#sec)"
             )
             broken = _find_broken_repo_links(sample, root)
-        self.assertEqual(broken, ["docs/missing.md"])
+        self.assertEqual(
+            broken,
+            [
+                "blob/main/docs",
+                "blob/main/docs/missing.md",
+                "tree/main/LICENSE",
+            ],
+        )
 
 
 if __name__ == "__main__":
