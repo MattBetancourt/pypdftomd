@@ -53,6 +53,7 @@ from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final
 
 from pypdftomd.page_model import PageText
+from pypdftomd.structured_text import read_dict_blocks
 from pypdftomd.text_lines import SpanRun, decode_runs
 from pypdftomd.types import BlockType
 
@@ -103,6 +104,8 @@ _TRAILING_FOLIO: Final = re.compile(
 )
 #: Joins the fragments of one band; it also sets a folio fragment apart.
 _FRAGMENT_SEPARATOR: Final = " | "
+#: Leading list or section enumerator, with short components to exclude years.
+_LEADING_NUMBERED_MARKER: Final = re.compile(r"^\d{1,3}(?:\.\d{1,3})*[.)]\s+")
 
 
 def normalize_whitespace(text: str) -> str:
@@ -147,14 +150,9 @@ def starts_with_paren_marker(text: str) -> bool:
 def is_structural_line(text: str) -> bool:
     """Whether ``text`` is a heading, list item or marker-led line (G5)."""
     stripped = text.strip()
-    numbered = (
-        bool(stripped)
-        and stripped[0].isnumeric()
-        and (". " in stripped or ") " in stripped)
-    )
     return (
         stripped.startswith(("#", "- ", "* ", "\u2022 "))
-        or numbered
+        or bool(_LEADING_NUMBERED_MARKER.match(stripped))
         or starts_with_paren_marker(stripped)
     )
 
@@ -414,15 +412,8 @@ def observe_dict_page(
 ) -> list[FurnitureLine]:
     """Read one page's non-blank dict lines as furniture observations."""
     height = native_page_height(page)
-    if flags is None:
-        owns = page.get_text("dict")
-    else:
-        try:
-            owns = page.get_text("dict", flags=flags)
-        except TypeError:
-            owns = page.get_text("dict")
     observations: list[FurnitureLine] = []
-    for block in owns.get("blocks", []):
+    for block in read_dict_blocks(page, flags):
         if block.get("type", BlockType.TEXT) != BlockType.TEXT:
             continue
         for line in block.get("lines", []):
@@ -451,7 +442,7 @@ def _shrink_backend_store() -> None:
 def scan_document_furniture(doc: Any) -> FurnitureKeys:
     """Return the all-pages furniture map from one read of ``doc``.
 
-    Each page is read once and keeps only its extent and margin lines; a page
+    Each page keeps only its extent and margin lines; a page
     that fails to read is skipped, and any other failure keeps every line.
     """
     try:

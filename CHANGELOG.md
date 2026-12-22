@@ -2,6 +2,13 @@
 
 User-facing changes and release history for pypdftomd.
 
+## Unreleased
+
+- Improve heading recognition, preserve repeated numbered headings, and recognize table-of-contents leaders in linear time.
+- Prefer more readable OCR output, keep sidebar text outside recovered tables, and handle slightly skewed horizontal lines when splitting words.
+- Remove duplicate clip-mode text from extraction and preflight while preserving clip-only characters that lack a visible twin.
+- Update the bundled skill version and its RapidOCR install pin to `0.6.3`.
+
 ## 0.6.2 - 2026-12-21
 
 - Speed up layout and table analysis on dense pages by indexing hyperlink annotation matching, banded-line region scans, and vertical-rule intersection checks, reusing the page line map across recursive region interpretation, and eliminating quadratic string joining during paragraph assembly.

@@ -35,6 +35,7 @@ from pypdftomd.running_furniture import (
     observe_dict_line,
 )
 from pypdftomd.stderr_warnings import emit_warning
+from pypdftomd.structured_text import read_dict_blocks
 from pypdftomd.text_lines import is_bold_font
 from pypdftomd.types import BlockType, ProgressCallback
 
@@ -662,7 +663,7 @@ def _read_document_lines(
     on_page: Callable[[int, int], None] | None = None,
     furniture: _LineConsumer[FurnitureLine] | None = None,
 ) -> None:
-    """Read each selected page's structured-text lines once and feed the consumers.
+    """Feed each selected page's structured-text lines to the consumers.
 
     Each line goes first to the ``statistics`` consumers (text, size, boldness
     and, with ``axis_sizes``, larger-axis spans) and then, when there are
@@ -673,7 +674,9 @@ def _read_document_lines(
     ``axis_sizes``, one ``get_texttrace`` read per page gives every span a
     larger-axis size (``axis_size`` key, joined by the span's origin) and each
     line its ``axis_spans``; that read is guarded on its own, so a failure
-    keeps the page with ``dict`` sizes. MuPDF's resource store is shrunk every
+    keeps the page with ``dict`` sizes. Pages with clipped spans also read
+    ``rawdict`` to distinguish duplicate characters from clip-only text.
+    MuPDF's resource store is shrunk every
     ``_STORE_SHRINK_PAGES`` pages so a long document's native cache does not
     accumulate during the read. When ``furniture`` is given, each non-blank
     line is also observed as a furniture line (page, Y, text) feeding the
@@ -694,13 +697,7 @@ def _read_document_lines(
             _shrink_mupdf_store()
         try:
             page = doc[page_number - 1]
-            if dict_flags is None:
-                d = page.get_text("dict")
-            else:
-                try:
-                    d = page.get_text("dict", flags=dict_flags)
-                except TypeError:
-                    d = page.get_text("dict")
+            blocks = read_dict_blocks(page, dict_flags)
             trace_sizes = read_texttrace_sizes(page) if axis_sizes else {}
             furniture_height: float | None = None
             if furniture is not None:
@@ -709,7 +706,7 @@ def _read_document_lines(
                 except Exception:
                     furniture_height = None
                     furniture.failed = True
-            for b in d.get("blocks", []):
+            for b in blocks:
                 if b.get("type", BlockType.TEXT) != BlockType.TEXT:
                     continue
                 for line in b.get("lines", []):

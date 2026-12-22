@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import importlib.util
+import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 import unittest
 from pathlib import Path
 from types import ModuleType
@@ -205,30 +205,41 @@ class ReleaseNotesTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "expected a literal __version__"):
                 release_notes._notes_for("v1.2.3", root)
 
-    def test_cli_succeeds_for_current_repo_version_and_rejects_bad_tag(self) -> None:
-        with (REPO_ROOT / "pyproject.toml").open("rb") as stream:
-            current_version = tomllib.load(stream)["project"]["version"]
-        ok = subprocess.run(
-            [sys.executable, str(SCRIPT_PATH), f"v{current_version}"],
-            cwd=REPO_ROOT,
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-        )
-        self.assertEqual(ok.returncode, 0, ok.stderr)
-        self.assertTrue(ok.stdout.strip())
+    def test_cli_succeeds_with_dated_release_and_rejects_bad_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = _write_repo(
+                Path(tmp),
+                changelog="# Changelog\n\n## 1.2.3 - 2026-12-02\n\n- Shipped change.\n",
+            )
+            scripts = root / "scripts"
+            scripts.mkdir()
+            script = scripts / "release_notes.py"
+            shutil.copyfile(SCRIPT_PATH, script)
 
-        bad = subprocess.run(
-            [sys.executable, str(SCRIPT_PATH), "not-a-tag"],
-            cwd=REPO_ROOT,
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-        )
-        self.assertEqual(bad.returncode, 2)
-        self.assertIn("expected a stable vX.Y.Z tag", bad.stderr)
+            def run(tag: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    [sys.executable, str(script), tag],
+                    cwd=root,
+                    check=False,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                )
+
+            ok = run("v1.2.3")
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            self.assertEqual(ok.stdout, "- Shipped change.\n")
+
+            bad = run("not-a-tag")
+            self.assertEqual(bad.returncode, 2)
+            self.assertIn("expected a stable vX.Y.Z tag", bad.stderr)
+
+            (root / "CHANGELOG.md").write_text(
+                "# Changelog\n\n## Unreleased\n\n- Pending change.\n", encoding="utf-8"
+            )
+            unreleased = run("v1.2.3")
+            self.assertEqual(unreleased.returncode, 2)
+            self.assertIn("needs one nonempty", unreleased.stderr)
 
 
 if __name__ == "__main__":

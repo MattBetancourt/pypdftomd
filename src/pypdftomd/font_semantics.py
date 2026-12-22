@@ -51,6 +51,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from pypdftomd.glyph_list import glyphname2unicode
+from pypdftomd.structured_text import without_clipped_rawdict_copies
 
 if TYPE_CHECKING:
     from collections.abc import Collection, Mapping, Sequence
@@ -1283,12 +1284,17 @@ def _inspect(
         return unresolved_block_count(findings, [], frozenset()), None
     try:
         raw = page.get_text("rawdict", flags=0)
-        source_blocks = raw.get("blocks", [])
-        applied = (
-            _restyle(source_blocks, raw_blocks, findings.replacements)
-            if findings.replacements
-            else set()
-        )
+        original_blocks = raw.get("blocks", [])
+        source_blocks = without_clipped_rawdict_copies(original_blocks)
+        applied: set[GlyphKey] = set()
+        if findings.replacements:
+            applied = _restyle(source_blocks, raw_blocks, findings.replacements)
+            if source_blocks is not original_blocks:
+                # A caller may supply the original dict view before filtering.
+                # Its duplicate characters share replacement keys with their twins.
+                applied.update(
+                    _restyle(original_blocks, raw_blocks, findings.replacements)
+                )
         # Metadata performs the same join without changing its input.
         return (
             unresolved_block_count(findings, source_blocks, applied),

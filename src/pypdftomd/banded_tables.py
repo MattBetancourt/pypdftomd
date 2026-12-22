@@ -440,8 +440,6 @@ def detect_banded_table(
 
     if len(rows) < 2:
         return None
-    if body_start > 0 and len(rows) < 3:
-        return None
 
     cv = spacing_cv(rows, band_lines)
     if cv > f(0.5):
@@ -459,7 +457,8 @@ def detect_banded_table(
 
     start = 0 + bs
     end = j + bs
-    consumed = lines[start:end]
+    skipped_indices = {idx + bs for idx in skipped}
+    consumed = [lines[i] for i in range(start, end) if i not in skipped_indices]
 
     x0 = min(line.x for line in consumed)
     x1 = max(

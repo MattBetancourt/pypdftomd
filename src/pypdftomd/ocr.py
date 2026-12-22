@@ -247,11 +247,18 @@ def _better_ocr_state(
     if not r_text:
         return False
     ocr_text, mean_conf, word_count, conf_measured = state
+    if not ocr_text:
+        return True
     base_corrupt, r_corrupt = is_text_corrupted(ocr_text), is_text_corrupted(r_text)
     if base_corrupt != r_corrupt:
         return base_corrupt
     if r_measured and conf_measured:
-        return r_conf > mean_conf or (r_words > word_count and not r_corrupt)
+        # Compare zero-score coverage only when both passes have scored words.
+        if r_conf == mean_conf == 0.0:
+            return 0 < word_count < r_words and not r_corrupt
+        # Weight confidence quadratically so a lone high-confidence word or
+        # noisy extra low-confidence words cannot displace readable coverage.
+        return r_words * (r_conf**2) > word_count * (mean_conf**2)
     return r_conf > mean_conf if r_measured else r_words > word_count
 
 
@@ -643,7 +650,7 @@ def _extract_rapid_pages(
                 fb = source_qualified_name(
                     pdf_path, f"page_{page_number:03d}_ocr_fallback.png"
                 )
-                state = (ocr_text, mean_conf, len(ocr_text.split()), True)
+                state = (ocr_text, mean_conf, len(ocr_text.split()), bool(scores))
                 res = _assemble_ocr_page_result(
                     doc,
                     page,

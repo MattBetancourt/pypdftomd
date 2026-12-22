@@ -482,7 +482,9 @@ def build_text(geometry: PageGeometry) -> PageText:
                         )
                     )
         first_word_id = len(words)
-        for group in _word_groups(glyphs, horizontal=source.direction == (1.0, 0.0)):
+        dir_x, dir_y = source.direction
+        horizontal = abs(dir_x - 1.0) < 1e-3 and abs(dir_y) < 1e-3
+        for group in _word_groups(glyphs, horizontal=horizontal):
             words.append(_word(len(words), source.id, group))
         lines.append(
             TextLine(

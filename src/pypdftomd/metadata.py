@@ -25,6 +25,7 @@ from pypdftomd.quality import (
     should_route_page_to_ocr,
 )
 from pypdftomd.stderr_warnings import emit_warning
+from pypdftomd.structured_text import without_clipped_dict_copies
 from pypdftomd.types import PageResult, require_positive_int
 from pypdftomd.vector_art import scan_dense_artwork
 
@@ -92,19 +93,19 @@ def _assess_single_page(
         page_text, blocks, raw_dict = _page_text_views(page)
         clean_text = page_text.strip()
         char_count = len(clean_text)
+        raw_blocks = raw_dict.get("blocks") or []
         layer_text = routing_text(
             "".join(
                 str(span.get("text", ""))
                 for span in line.get("spans") or ()
                 if isinstance(span, dict)
             )
-            for block in raw_dict.get("blocks") or ()
+            for block in raw_blocks
             if isinstance(block, dict)
             for line in block.get("lines") or ()
             if isinstance(line, dict)
         ) or routing_text(clean_text.splitlines())
 
-        raw_blocks = raw_dict.get("blocks") or []
         if font_scan_failed:
             unresolved_blocks = sum(
                 1
@@ -181,7 +182,7 @@ def _assess_single_page(
 
         line_bboxes: list[tuple[float, float, float, float]] = []
         line_texts: list[str] = []
-        for block in raw_dict.get("blocks") or ():
+        for block in raw_blocks:
             if not isinstance(block, dict):
                 continue
             for line in block.get("lines") or ():
@@ -584,8 +585,9 @@ def legacy_dvi_dvips_indicators(metadata: dict[str, str]) -> list[str]:
 def _page_text_views(page: Any) -> tuple[str, list[Any], dict[str, Any]]:
     """Return one page's text, blocks, and flags=0 dict views from a single read.
 
-    One ``get_textpage(flags=0)`` walks the content stream once; the three
-    extracts only convert that shared page. Keeping ``flags=0`` preserves
+    One ``get_textpage(flags=0)`` walks the content stream once. The dict view
+    filters clip-mode twins using character origins from the same text page.
+    Keeping ``flags=0`` preserves
     unmapped glyphs as U+FFFD for the glyph scan and expands ligatures
     consistently with ``extractDICT()``, at the trade-off of dropping the
     default ``get_text("text")``/``get_text("blocks")`` flags
@@ -605,11 +607,20 @@ def _page_text_views(page: Any) -> tuple[str, list[Any], dict[str, Any]]:
             raw_dict = {}
         return page_text, blocks, raw_dict
     textpage = get_textpage(flags=0)
-    return (
-        textpage.extractTEXT() or "",
-        textpage.extractBLOCKS() or [],
-        textpage.extractDICT() or {},
-    )
+    page_text = textpage.extractTEXT() or ""
+    raw_dict = textpage.extractDICT() or {}
+    if raw_blocks := raw_dict.get("blocks"):
+        filtered = without_clipped_dict_copies(
+            raw_blocks, lambda: textpage.extractRAWDICT().get("blocks", [])
+        )
+        if filtered is not raw_blocks:
+            raw_dict["blocks"] = filtered
+            page_text = "\n".join(
+                "".join(span["text"] for span in line["spans"])
+                for block in filtered
+                for line in block.get("lines", ())
+            )
+    return page_text, textpage.extractBLOCKS() or [], raw_dict
 
 
 def build_extraction_assessment(

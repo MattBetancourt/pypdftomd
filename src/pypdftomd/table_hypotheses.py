@@ -950,6 +950,7 @@ def _subdivide_runs(
     occupied: Set[int | None] | None,
     *,
     h_index: _HorizontalRuleIndex | None = None,
+    homes: Mapping[int, int] | None = None,
 ) -> list[tuple[list[list[Word]], float, float]]:
     """Split a ruled band's visual rows into runs, one per logical row.
 
@@ -958,21 +959,33 @@ def _subdivide_runs(
     splitting only on a far line (> ``_WRAP_PITCH``) landing in an already
     filled column that is not a wrapped tail (``_far_wrap``). Otherwise
     subdivides row groups on complete lines, sparse multi-track gaps, value-like
-    partials, or partial horizontal rules between rows. Returns per-run rows
+    partials, or partial horizontal rules between rows. When ``homes`` is
+    provided, words in merged units stay in their homed column so subdivision
+    agrees with ``_homed_column`` and ``_track_overlap``. Returns per-run rows
     and tight ``(top, bottom)`` edges.
     """
     ranges = [(xs[i], xs[i + 1]) for i in range(len(xs) - 1)]
+    column: Callable[[Word], int | None] = (
+        functools.partial(_column, xs=xs)
+        if homes is None
+        else functools.partial(_homed_column, xs=xs, homes=homes)
+    )
     analysed = []
     for row in band:
         # Split pieces that cross a drawn column divider by each word's column.
-        pieces = tuple(
-            tuple(group)
+        grouped = [
+            (col, tuple(group))
             for piece in split_row_cells(row)
-            for _, group in itertools.groupby(piece, key=lambda w: _column(w, xs))
-        )
-        analysed.append(
-            (pieces, [match_track(*cell_span(piece), ranges) for piece in pieces])
-        )
+            for col, group in itertools.groupby(piece, key=column)
+        ]
+        pieces = tuple(group for _, group in grouped)
+        mapping = [
+            col
+            if homes and any(word.id in homes for word in group)
+            else match_track(*cell_span(group), ranges)
+            for col, group in grouped
+        ]
+        analysed.append((pieces, mapping))
     one_row = occupied is not None and (
         len(occupied) < TABLE_MIN_COLUMNS
         or sum(
@@ -1780,7 +1793,12 @@ def _hypothesis(
             above_bottom: float | None = None
             runs: list[list[Word]] = []
             for run_rows, run_top, run_bottom in _subdivide_runs(
-                band, xs, rules, occupied if row_ruled else None, h_index=h_index
+                band,
+                xs,
+                rules,
+                occupied if row_ruled else None,
+                h_index=h_index,
+                homes=homes,
             ):
                 run = [word for row in run_rows for word in row]
                 runs.append(run)
