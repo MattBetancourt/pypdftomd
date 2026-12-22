@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 876 384" width="876" height="384" role="img" aria-labelledby="title desc">
+  <title id="title">pypdftomd architecture pipeline</title>
+  <desc id="desc">Region-first PDF to Markdown pipeline: Preflight and Page Selection, Single-Pass Geometry, Region Typing, Exclusive Word Ownership, Region Interpretation, Reading-Order Flow and Emission, with an opt-in --ocr-fallback branch to Local OCR Merge.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748b"/>
+    </marker>
+    <marker id="arrow-opt" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0284c7"/>
+    </marker>
+    <style>
+      .bg { fill: #f8fafc; stroke: #cbd5e1; stroke-width: 1; }
+      .node { fill: #ffffff; stroke: #cbd5e1; stroke-width: 1.25; }
+      .node-opt { fill: #f0f9ff; stroke: #0284c7; stroke-width: 1.25; stroke-dasharray: 5 4; }
+      .num { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 600; fill: #64748b; }
+      .num-opt { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; font-weight: 600; fill: #0369a1; }
+      .label { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 13.5px; font-weight: 600; fill: #0f172a; }
+      .flag { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11.5px; fill: #0369a1; }
+      .flag-bg { fill: #f0f9ff; stroke: #7dd3fc; stroke-width: 1; }
+      .edge { fill: none; stroke: #64748b; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+      .edge-opt { fill: none; stroke: #0284c7; stroke-width: 1.75; stroke-dasharray: 5 4; stroke-linecap: round; }
+      .caption { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11px; font-weight: 600; fill: #475569; letter-spacing: 0.06em; }
+    </style>
+  </defs>
+
+  <!-- Container -->
+  <rect class="bg" x="0.5" y="0.5" width="875" height="383" rx="12"/>
+  <text class="caption" x="32" y="34">REGION-FIRST PAGE PIPELINE</text>
+
+  <!-- Row 1 Edges -->
+  <line class="edge" x1="276" y1="86" x2="310" y2="86" marker-end="url(#arrow)"/>
+  <line class="edge" x1="560" y1="86" x2="594" y2="86" marker-end="url(#arrow)"/>
+
+  <!-- Row 1 -> Row 2 Connector -->
+  <path class="edge" d="M 722 118 L 722 140 Q 722 146 716 146 L 160 146 Q 154 146 154 152 L 154 168" marker-end="url(#arrow)"/>
+
+  <!-- Row 2 Edges -->
+  <line class="edge" x1="276" y1="204" x2="310" y2="204" marker-end="url(#arrow)"/>
+  <line class="edge" x1="560" y1="204" x2="594" y2="204" marker-end="url(#arrow)"/>
+
+  <!-- Opt-in OCR Branch Edge -->
+  <line class="edge-opt" x1="722" y1="236" x2="722" y2="288" marker-end="url(#arrow-opt)"/>
+  <rect class="flag-bg" x="524" y="250" width="184" height="24" rx="12"/>
+  <text class="flag" x="616" y="266" text-anchor="middle">opt-in --ocr-fallback</text>
+
+  <!-- Row 1 Nodes -->
+  <g transform="translate(32, 54)">
+    <rect class="node" width="244" height="64" rx="8"/>
+    <text class="num" x="14" y="22">01</text>
+    <text class="label" x="14" y="44">Preflight &amp; Page Selection</text>
+  </g>
+
+  <g transform="translate(316, 54)">
+    <rect class="node" width="244" height="64" rx="8"/>
+    <text class="num" x="14" y="22">02</text>
+    <text class="label" x="14" y="44">Single-Pass Geometry</text>
+  </g>
+
+  <g transform="translate(600, 54)">
+    <rect class="node" width="244" height="64" rx="8"/>
+    <text class="num" x="14" y="22">03</text>
+    <text class="label" x="14" y="44">Region Typing</text>
+  </g>
+
+  <!-- Row 2 Nodes -->
+  <g transform="translate(32, 172)">
+    <rect class="node" width="244" height="64" rx="8"/>
+    <text class="num" x="14" y="22">04</text>
+    <text class="label" x="14" y="44">Exclusive Word Ownership</text>
+  </g>
+
+  <g transform="translate(316, 172)">
+    <rect class="node" width="244" height="64" rx="8"/>
+    <text class="num" x="14" y="22">05</text>
+    <text class="label" x="14" y="44">Region Interpretation</text>
+  </g>
+
+  <g transform="translate(600, 172)">
+    <rect class="node" width="244" height="64" rx="8"/>
+    <text class="num" x="14" y="22">06</text>
+    <text class="label" x="14" y="44">Reading-Order Flow &amp; Emission</text>
+  </g>
+
+  <!-- Opt-in OCR Node -->
+  <g transform="translate(600, 294)">
+    <rect class="node-opt" width="244" height="64" rx="8"/>
+    <text class="num-opt" x="14" y="22">OPT-IN</text>
+    <text class="label" x="14" y="44">Local OCR Merge</text>
+  </g>
+</svg>
