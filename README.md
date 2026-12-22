@@ -17,7 +17,7 @@ pypdftomd converts digital PDFs into structured Markdown on local CPU using dete
 - pypdftomd reconstructs multi-column reading order, headings, lists, and tables directly from embedded PDF geometry without external APIs, GPUs, or neural layout models.
 - Inline `<!-- extraction-warning: ... -->` HTML comments and `stderr` summaries flag pages where Type3 fonts, unmapped glyphs, chart grids, unaligned numeric tables, or OCR failures make content unreliable.
 - External HTTP(S) PDF annotations carry over as Markdown links, baseline-shifted superscripts and subscripts decode to Unicode, and TeX/AMS math font families are handled natively.
-- The `--analyze` and `--metadata` flags inspect encryption and page text quality up front, with selective whole-page OCR fallback via local Tesseract or RapidOCR.
+- The `--analyze` flag inspects page text quality and `--metadata` checks encryption and font risk up front, with selective whole-page OCR fallback via local Tesseract or RapidOCR.
 
 ## Quickstart
 
@@ -203,7 +203,7 @@ Common flags:
 | `--json` | Emit structured reports with Markdown, page/warning details (`failed_pages`), and artifact paths. Multi-PDF stdout contains a `documents` array. |
 | `--analyze` / `--metadata` / `--list-images` / `--find QUERY` / `--toc` | Print JSON routing verdict (`--analyze`), full metadata/font-risk assessment (`--metadata`), embedded image inventory (`--list-images`), text-layer search matches (`--find`), or embedded outline (`--toc`) and exit (`--analyze` and `--metadata` honor `--workers`). |
 | `--images-output DIR` | Export embedded rasters (`>=30` units) and dense vector PNGs (pair with `--contact-sheet PATH`); add `-o`, `--output-dir`, `-o -`, or `--json` to also emit a report. |
-| `--tables-output DIR` | Export detected tables as collision-safe CSV files (honors `--workers`, as does `--render-page-images`); add `-o`, `--output-dir`, `-o -`, or `--json` to also emit a report. |
+| `--tables-output DIR` | Export detected tables as collision-safe CSV files (honors `--workers`, as does `--render-pages`); add `-o`, `--output-dir`, `-o -`, or `--json` to also emit a report. |
 
 Run `pypdftomd --help` (or `python -m pypdftomd --help`) for the full option list.
 
@@ -216,7 +216,7 @@ pypdftomd batch_doc.pdf --analyze
 pypdftomd batch_doc.pdf --metadata
 ```
 
-OCR replaces embedded text on OCRed pages (losing native table and body structure), saves fallback page images when possible, and exits with code `1` on pure scans when the requested OCR backend is missing. See [docs/behavior-and-limits.md](https://github.com/MattBetancourt/pypdftomd/blob/main/docs/behavior-and-limits.md) for details.
+OCR replaces embedded text on OCRed pages (losing native table and body structure, though uniquely matched native headings keep their `#` markup), saves fallback page images when possible, and exits with code `1` on pure scans when the requested OCR backend is missing. See [docs/behavior-and-limits.md](https://github.com/MattBetancourt/pypdftomd/blob/main/docs/behavior-and-limits.md) for details.
 
 ### Python API
 
@@ -273,5 +273,5 @@ Please report suspected security vulnerabilities privately following [SECURITY.m
 ## License
 
 - The library and CLI are licensed under `AGPL-3.0-or-later`; see [LICENSE](https://github.com/MattBetancourt/pypdftomd/blob/main/LICENSE). `PyMuPDF` is used under its GNU AGPL-3.0 license rather than an Artifex commercial license, so `pypdftomd` retains `AGPL-3.0-or-later` copyleft obligations for distribution and network-service use (Section 13).
-- [THIRD_PARTY_NOTICES.md](https://github.com/MattBetancourt/pypdftomd/blob/main/THIRD_PARTY_NOTICES.md) documents adapted upstream mechanisms (`liteparse`, `pdf-inspector`, `Docling`, and the `Adobe Glyph List`) and the AGPL-3.0-or-later PyMuPDF license note. Both license files are installed in the wheel's `licenses` metadata directory.
+- [THIRD_PARTY_NOTICES.md](https://github.com/MattBetancourt/pypdftomd/blob/main/THIRD_PARTY_NOTICES.md) documents adapted upstream mechanisms (`liteparse`, `pdf-inspector`, `Docling`, and the `Adobe Glyph List`) and the AGPL-3.0 PyMuPDF license note. Both files are installed in the wheel's `licenses` metadata directory (along with the skill license below).
 - The coding agent skill in [skills/pypdftomd/](https://github.com/MattBetancourt/pypdftomd/tree/main/skills/pypdftomd) and the bundled package copy (`src/pypdftomd/skill/SKILL.md` and `src/pypdftomd/skill/LICENSE`, also installed in the wheel's `licenses` metadata directory) are separately licensed under the [MIT License](https://github.com/MattBetancourt/pypdftomd/blob/main/skills/pypdftomd/LICENSE).
