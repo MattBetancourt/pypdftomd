@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from types import ModuleType
@@ -240,6 +241,14 @@ class ReleaseNotesTests(unittest.TestCase):
             unreleased = run("v1.2.3")
             self.assertEqual(unreleased.returncode, 2)
             self.assertIn("needs one nonempty", unreleased.stderr)
+
+    def test_live_repo_pyproject_and_package_versions_match(self) -> None:
+        with (REPO_ROOT / "pyproject.toml").open("rb") as stream:
+            pyproject_version = tomllib.load(stream)["project"]["version"]
+        package_version = release_notes._python_version(
+            REPO_ROOT / "src" / "pypdftomd" / "__init__.py"
+        )
+        self.assertEqual(pyproject_version, package_version)
 
 
 if __name__ == "__main__":

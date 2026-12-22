@@ -63,7 +63,11 @@ def read_dict_blocks(page: Any, flags: int | None) -> list[dict[str, Any]]:
             flags = None
     return without_clipped_dict_copies(
         data.get("blocks", []),
-        lambda: page.get_text("rawdict", flags=flags).get("blocks", []),
+        lambda: (
+            page.get_text("rawdict")
+            if flags is None
+            else page.get_text("rawdict", flags=flags)
+        ).get("blocks", []),
     )
 
 
