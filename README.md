@@ -15,7 +15,7 @@ Local-first Python library and CLI for converting PDFs into layout-aware Markdow
 pypdftomd converts digital PDFs into structured Markdown on local CPU using deterministic PyMuPDF geometry, built for RAG ingestion and privacy-sensitive document pipelines.
 
 - pypdftomd reconstructs multi-column reading order, headings, lists, and tables directly from embedded PDF geometry without external APIs, GPUs, or neural layout models.
-- Inline `<!-- extraction-warning: ... -->` HTML comments and `stderr` summaries flag pages where Type3 fonts, unmapped glyphs, chart grids, unaligned numeric tables, or OCR failures make content unreliable.
+- Inline `<!-- extraction-warning: ... -->` HTML comments and CLI `stderr` summaries flag pages where Type3 fonts, unmapped glyphs, chart grids, unaligned numeric tables, or OCR failures make content unreliable.
 - External HTTP(S) PDF annotations carry over as Markdown links, baseline-shifted superscripts and subscripts decode to Unicode, and TeX/AMS math font families are handled natively.
 - The `--analyze` flag inspects page text quality and `--metadata` checks encryption and font risk up front, with selective whole-page OCR fallback via local Tesseract or RapidOCR.
 
@@ -71,7 +71,7 @@ Quality scores on the full 200-document [OpenDataLoader benchmark](https://githu
 | High-throughput text and tables without heading reflow | Fast mode (`--fast`) |
 | Heavy borderless/multi-span tables or degraded scans | Consider neural layout models such as Docling |
 
-pypdftomd leads all full-corpus peers on Overall (0.902 vs. Docling 0.892), text reading order (`NID`/`NID-S`), and heading grouping (`MHS`/`MHS-S`) using CPU geometry alone, without neural layout models, weight downloads, or a GPU. Preserving native HTTP(S) links as `[label](url)` carries a small measured NID cost because the evaluator counts link syntax as text difference, a trade-off accepted for link fidelity.
+pypdftomd leads all full-corpus peers on Overall (0.902 vs. Docling 0.892), text reading order (`NID`/`NID-S`), and heading grouping (`MHS`/`MHS-S`) using CPU geometry alone, without neural layout models, weight downloads, or a GPU. Preserving native HTTP(S) links as `[label](<url>)` carries a small measured NID cost because the evaluator counts link syntax as text difference, a trade-off accepted for link fidelity.
 
 Docling 2.155.0 leads on table structure (TEDS 0.925 vs. 0.845), and OpenDataLoader hybrid also edges ahead on `TEDS-S`. Neural table models outperform rule-based grids on borderless, multi-span, and tight-gutter layouts. Region-level OCR and semantic heading models also outperform whole-page OCR fallback and font-tier heuristics on scanned pages and unstyled headings.
 
@@ -93,7 +93,7 @@ Each page runs through a region-first pipeline so tables, figures, equations, an
 | Multi-column reading order | Recursive layout cuts (`GUTTER_EM` gutters), column splitting with untouched-order preservation, and unified reading-order flow across regions. |
 | Tables | Stroked frames, painted fill/shading rules, booktabs rule bands, and aligned borderless runs; one page analysis feeds both inline GFM tables and CSV/bbox exports. |
 | Math and scripts | Detection of TeX/AMS/Symbol math fonts (`cmmi`, `cmsy`, `cmex`, `msam`, `msbm`, `texcm`, `math`, `symbol`, `standardsyml`), remapping of malformed `TeXCMMathsSymbols` operators, and conversion of baseline-shifted or flagged runs to Unicode superscripts/subscripts. |
-| Native links | External HTTP(S) PDF link annotations mapped onto decoded word spans as Markdown `[label](url)` links. |
+| Native links | External HTTP(S) PDF link annotations mapped onto decoded word spans as Markdown `[label](<url>)` links. |
 | Running furniture | Suppression of 3+-page repeating margin headers and footers at consistent vertical positions while preserving the first occurrence. |
 | Figures and vector art | Filtering of raster icons smaller than 30 units, bounded vector-path inspection so complex drawings do not stall text extraction, and cropped PNG exports for clustered dense vector figures when `--images-output` is set. |
 
@@ -216,7 +216,7 @@ pypdftomd batch_doc.pdf --analyze
 pypdftomd batch_doc.pdf --metadata
 ```
 
-OCR replaces embedded text on OCRed pages (losing native table and body structure, though uniquely matched native headings keep their `#` markup), saves fallback page images when possible, and exits with code `1` on pure scans when the requested OCR backend is missing. See [docs/behavior-and-limits.md](https://github.com/MattBetancourt/pypdftomd/blob/main/docs/behavior-and-limits.md) for details.
+OCR replaces embedded text on OCRed pages (losing native table and body structure, though uniquely matched native headings keep their `#` markup), saves fallback page images when an output file or images directory is set, and exits with code `1` on pure scans when the requested OCR backend is missing. See [docs/behavior-and-limits.md](https://github.com/MattBetancourt/pypdftomd/blob/main/docs/behavior-and-limits.md) for details.
 
 ### Python API
 
@@ -253,8 +253,8 @@ export PYPDFTOMD_CACHE_DIR=./.cache/pypdftomd
 ```
 
 - `--cache-dir` overrides `PYPDFTOMD_CACHE_DIR`, and `--no-cache` disables caching. Set the environment variable before the first process-wide cache use.
-- Entries use the `pypdftomd-` prefix, are capped at 128 entries, and key on document bytes, selected pages, extraction options, and backend versions.
-- Requests that write side-effect files (`images_output`, `output_file`, or CLI `-o PATH` / `--output-dir DIR`), execute OCR fallback, or hit degraded OCR/extraction failures bypass the cache (`-o -` writes to stdout and remains cacheable). Cache I/O errors and corrupt entries never fail extraction.
+- Entries use the `pypdftomd-` prefix, are capped at 128 entries, and key on document bytes, selected pages, extraction options (excluding `cache_dir`, `include_summary`, and `ocr_timeout`), and backend versions.
+- Requests that write side-effect files (`images_output`, `output_file`, or CLI `-o PATH` / `--output-dir DIR`) skip cache lookup and writes (`-o -` writes to stdout and remains cacheable); runs that execute OCR fallback or hit degraded, empty-OCR, low-confidence, or failed extraction skip writing to the cache. Cache I/O errors and corrupt entries never fail extraction.
 
 ## Limitations
 
