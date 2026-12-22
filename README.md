@@ -81,14 +81,11 @@ Rerun every score above from pinned versions with the [benchmark reproduction re
 
 Each page runs through a region-first pipeline so tables, figures, equations, and prose claim words exclusively before Markdown assembly:
 
-```text
-Preflight & Page Selection ─▶ Single-Pass Geometry ─▶ Region Typing
-  ─▶ Exclusive Word Ownership ─▶ Region Interpretation
-  ─▶ Reading-Order Flow & Emission
-                    │ (opt-in --ocr-fallback)
-                    ▼
-             Local OCR Merge
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/MattBetancourt/pypdftomd/main/docs/assets/architecture-pipeline-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/MattBetancourt/pypdftomd/main/docs/assets/architecture-pipeline-light.svg">
+  <img alt="pypdftomd region-first architecture pipeline: Preflight and Page Selection, Single-Pass Geometry, Region Typing, Exclusive Word Ownership, Region Interpretation, Reading-Order Flow and Emission, with an opt-in --ocr-fallback branch to Local OCR Merge." src="https://raw.githubusercontent.com/MattBetancourt/pypdftomd/main/docs/assets/architecture-pipeline-light.svg" width="100%">
+</picture>
 
 | Element | Mechanism |
 |---|---|
