@@ -2,7 +2,7 @@
 
 User-facing changes and release history for pypdftomd.
 
-## Unreleased
+## 0.6.3 - 2026-12-21
 
 - Improve heading recognition, preserve repeated numbered headings, and recognize table-of-contents leaders in linear time.
 - Prefer more readable OCR output, keep sidebar text outside recovered tables, and handle slightly skewed horizontal lines when splitting words.
