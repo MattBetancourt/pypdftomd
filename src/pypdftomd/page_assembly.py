@@ -877,6 +877,7 @@ def _render_flow_page(
             else:
                 block = format_code_block(code_entries, geometry.chars)
                 chunks.append(block)
+                chunk_members[len(chunks) - 1] = set(code_pending)
                 text_chunks.append(block)
             emitted.update(code_pending)
             code_entries.clear()
@@ -1352,6 +1353,9 @@ def _word_struck_bounds(word: Word, geometry: PageGeometry) -> tuple[int, int] |
     return (start, end) if start < end else None
 
 
+_MARKDOWN_LINK_DEST_RE = re.compile(r"(\]\((?:<[^>\n]*>|[^)\s\n]*)\))")
+
+
 def _apply_strikeout_markup(
     chunks: list[str],
     analysis: PageAnalysis,
@@ -1451,7 +1455,13 @@ def _apply_strikeout_markup(
                 return f"~~{matched}~~"
             return matched
 
-        return pattern.sub(_replace, text)
+        if "](" not in text:
+            return pattern.sub(_replace, text)
+        parts = _MARKDOWN_LINK_DEST_RE.split(text)
+        for i in range(0, len(parts), 2):
+            if parts[i]:
+                parts[i] = pattern.sub(_replace, parts[i])
+        return "".join(parts)
 
     if chunk_members:
         words_by_id: dict[int, Word] = {w.id: w for w in analysis.text.words}
@@ -1464,6 +1474,8 @@ def _apply_strikeout_markup(
                 continue
             cwords = [words_by_id[wid] for _, wid in members if wid in words_by_id]
             claimed_word_ids.update(w.id for w in cwords)
+            if chunk.lstrip().startswith("```"):
+                continue
             matcher = _build_strikeout_matcher(cwords)
             if matcher is not None:
                 pattern, targets = matcher
@@ -1474,7 +1486,9 @@ def _apply_strikeout_markup(
         unmapped_indices = [
             idx
             for idx, chunk in enumerate(chunks)
-            if idx not in chunk_members and not isinstance(chunk, _ImageReference)
+            if idx not in chunk_members
+            and not isinstance(chunk, _ImageReference)
+            and not chunk.lstrip().startswith("```")
         ]
         if remaining_words and unmapped_indices:
             matcher = _build_strikeout_matcher(remaining_words)
@@ -1493,7 +1507,7 @@ def _apply_strikeout_markup(
     pattern, targets = matcher
     counters = {}
     for idx, chunk in enumerate(chunks):
-        if isinstance(chunk, _ImageReference):
+        if isinstance(chunk, _ImageReference) or chunk.lstrip().startswith("```"):
             continue
         chunks[idx] = _apply_matcher(chunk, pattern, targets, counters)
 
