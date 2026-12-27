@@ -1,7 +1,7 @@
 """Check whether the streams that draw a page are missing or damaged in the file.
 
 A PDF reader draws whatever a damaged stream still yields and carries on, so a
-page can lose its text without an error. :class:`ContentDamage` looks at the
+page can lose its text without an error. :class:`ContentStreamCheck` looks at the
 stored data itself: a page's own content streams and the Form XObjects they
 draw. Every verdict depends on the file alone, never on which pages were read
 before, so it is the same for any split of the pages between workers.
@@ -225,7 +225,7 @@ def _last_stream_end(pdf_path: Path) -> int:
     return -1
 
 
-class ContentDamage:
+class ContentStreamCheck:
     """Damage checks for the pages of one open document."""
 
     def __init__(self, document: Any, pdf_path: Path) -> None:
@@ -523,4 +523,4 @@ class ContentDamage:
         return False
 
 
-__all__ = ["ContentDamage", "MessageMark"]
+__all__ = ["ContentStreamCheck", "MessageMark"]

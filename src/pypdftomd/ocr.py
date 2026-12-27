@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pypdftomd.artifacts import discard_new_artifacts_on_error
 from pypdftomd.concurrency import parallel_process_pages
-from pypdftomd.content_damage import ContentDamage
+from pypdftomd.content_streams import ContentStreamCheck
 from pypdftomd.markers import (
     EMPTY_OCR_MARKER,
     LOW_CONFIDENCE_MARKER_WITH_IMAGE_TEMPLATE,
@@ -366,7 +366,7 @@ def _flag_damaged_pages(pdf_path: Path, pages: list[PageResult]) -> list[PageRes
     import pymupdf
 
     with pymupdf.open(str(pdf_path)) as doc:
-        damage = ContentDamage(doc, pdf_path)
+        damage = ContentStreamCheck(doc, pdf_path)
         damaged = {
             page.page_number
             for page in pages

@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from pypdftomd.page_model import SequenceHeading, SidebarHeading, TableGrid
 
 from pypdftomd.concurrency import parallel_process_pages
-from pypdftomd.content_damage import ContentDamage, MessageMark
+from pypdftomd.content_streams import ContentStreamCheck, MessageMark
 from pypdftomd.font_semantics import DocumentFontCache
 from pypdftomd.fontstats import extract_document_statistics
 from pypdftomd.line_breaks import (
@@ -134,7 +134,7 @@ def process_embedded_chunk(
     doc = fitz.open(str(pdf_path))
     with doc:
         font_cache = DocumentFontCache()
-        damage = ContentDamage(doc, pdf_path)
+        damage = ContentStreamCheck(doc, pdf_path)
         breaks = LineBreakAccumulator() if line_breaks is None and not fast else None
         if furniture is None or breaks is not None:
             scanned = scan_document_furniture(doc, breaks)
