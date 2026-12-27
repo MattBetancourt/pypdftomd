@@ -28,7 +28,7 @@ _PASSWORD_FIELD_FLAG: Final[int] = 1 << 13  # PDF_TX_FIELD_IS_PASSWORD
 
 @dataclass(frozen=True, slots=True)
 class FormWidget:
-    """One visible AcroForm widget on a PDF page in displayed page coordinates.
+    """One visible AcroForm widget on a PDF page in unrotated CropBox-relative coordinates.
 
     ``checked`` is a boolean for checkbox and radio widgets and ``None`` for
     other widget kinds. ``is_password`` marks password text fields whose
@@ -121,11 +121,11 @@ def _overlaps_page(bbox: BBox, page_rect: BBox) -> bool:
 
 
 def read_form_widgets(page: Any, document: Any = None) -> tuple[FormWidget, ...]:
-    """Read visible AcroForm widgets on ``page`` in displayed page coordinates.
+    """Read visible AcroForm widgets on ``page`` in unrotated CropBox-relative coordinates.
 
-    Skips widgets marked hidden or no-view in ``/F`` and widgets with empty or
-    off-page rectangles. Returns an empty tuple when the page exposes no
-    widgets or cannot be inspected.
+    Skips widgets marked hidden or no-view in ``/F``, widgets with malformed
+    attributes, and widgets with empty or off-page rectangles. Returns an empty
+    tuple when the page exposes no widgets or cannot be inspected.
     """
     widgets_fn = getattr(page, "widgets", None)
     if widgets_fn is None:
@@ -139,34 +139,54 @@ def read_form_widgets(page: Any, document: Any = None) -> tuple[FormWidget, ...]
 
     import pymupdf
 
-    raw_page_rect = getattr(page, "rect", None)
-    page_rect: BBox | None = (
-        (
-            float(raw_page_rect.x0),
-            float(raw_page_rect.y0),
-            float(raw_page_rect.x1),
-            float(raw_page_rect.y1),
-        )
-        if raw_page_rect is not None
-        else None
-    )
+    # In PyMuPDF, widget.rect and rawdict span bboxes are in unrotated
+    # CropBox-relative coordinates, whereas page.rect has /Rotate applied.
+    # Clip against unrotated cropbox dimensions when available so rotated
+    # pages do not drop valid widgets or miss password cleartext suppression.
+    page_rect: BBox | None = None
+    cropbox = getattr(page, "cropbox", None)
+    if cropbox is not None:
+        try:
+            page_rect = (0.0, 0.0, float(cropbox.width), float(cropbox.height))
+        except (TypeError, ValueError, AttributeError):
+            page_rect = None
+    if page_rect is None:
+        raw_page_rect = getattr(page, "rect", None)
+        if raw_page_rect is not None:
+            try:
+                page_rect = (
+                    float(raw_page_rect.x0),
+                    float(raw_page_rect.y0),
+                    float(raw_page_rect.x1),
+                    float(raw_page_rect.y1),
+                )
+            except (TypeError, ValueError, AttributeError):
+                page_rect = None
 
     result: list[FormWidget] = []
     for raw in raw_widgets:
         rect = getattr(raw, "rect", None)
         if rect is None:
             continue
-        bbox: BBox = (float(rect.x0), float(rect.y0), float(rect.x1), float(rect.y1))
+        try:
+            bbox: BBox = (
+                float(rect.x0),
+                float(rect.y0),
+                float(rect.x1),
+                float(rect.y1),
+            )
+            xref = int(getattr(raw, "xref", 0) or 0)
+            field_type = int(getattr(raw, "field_type", 0) or 0)
+            field_flags = int(getattr(raw, "field_flags", 0) or 0)
+        except (TypeError, ValueError, AttributeError):
+            continue
         if page_rect is not None and not _overlaps_page(bbox, page_rect):
             continue
         if page_rect is None and (bbox[2] <= bbox[0] or bbox[3] <= bbox[1]):
             continue
-        xref = int(getattr(raw, "xref", 0) or 0)
         if _widget_annot_flags(document, xref) & _HIDDEN_ANNOT_MASK:
             continue
-        field_type = int(getattr(raw, "field_type", 0) or 0)
         kind = _classify_widget_type(field_type, pymupdf)
-        field_flags = int(getattr(raw, "field_flags", 0) or 0)
         is_password = kind == "text" and bool(field_flags & _PASSWORD_FIELD_FLAG)
         checked: bool | None = (
             _is_checked(raw, document, xref) if kind in ("checkbox", "radio") else None

@@ -303,8 +303,13 @@ def strip_inline(value: InlineText) -> InlineText:
 
 def _with_hyphen(value: InlineText) -> InlineText:
     """Return ``value`` with its final soft hyphen written as a hyphen."""
-    *runs, (text, target) = value.runs
-    return InlineText((*runs, (replace_last_visible(text, "-"), target)))
+    runs = list(value.runs)
+    for idx in range(len(runs) - 1, -1, -1):
+        text, target = runs[idx]
+        if last_visible_index(text) >= 0:
+            runs[idx] = (replace_last_visible(text, "-"), target)
+            return InlineText(tuple(runs))
+    return value
 
 
 def joined_inline(first: InlineText, second: InlineText, plain: str) -> InlineText:
@@ -368,6 +373,14 @@ def _trailing_visible_run(runs: list[tuple[str, str | None]]) -> str:
     return "".join(chunks)
 
 
+def _trailing_visible_index(runs: list[tuple[str, str | None]]) -> int:
+    """Return the index of the last run containing non-marker text, or -1."""
+    for idx in range(len(runs) - 1, -1, -1):
+        if last_visible_index(runs[idx][0]) >= 0:
+            return idx
+    return -1
+
+
 def join_wrapped_inlines(
     values: Sequence[InlineText], join_fn: Callable[[str, str], str]
 ) -> InlineText:
@@ -406,18 +419,16 @@ def join_wrapped_inlines(
                 break
             tail_runs.pop()
         tail_text = "".join(text for text, _ in tail_runs)
+        vis_idx = _trailing_visible_index(runs) if runs else -1
+        vis_text = runs[vis_idx][0] if vis_idx >= 0 else ""
+        has_hyphen = vis_idx >= 0 and ends_with_hyphen(vis_text)
         if (
             runs
             and tail_runs
-            and (
-                ends_with_hyphen(runs[-1][0])
-                or not (runs[-1][0].isascii() or tail_runs[0][0].isascii())
-            )
+            and (has_hyphen or not (runs[-1][0].isascii() or tail_runs[0][0].isascii()))
         ):
             suffix = (
-                _trailing_run_token(runs)
-                if ends_with_hyphen(runs[-1][0])
-                else _trailing_visible_run(runs)
+                _trailing_run_token(runs) if has_hyphen else _trailing_visible_run(runs)
             )
             joined = join_fn(suffix, tail_text)
             sep = wrapped_line_break(runs[-1][0], tail_runs[0][0])
@@ -433,16 +444,18 @@ def join_wrapped_inlines(
             if joined == replace_last_visible(suffix, "-") + tail_text and (
                 strip_script_markup(suffix).endswith(SOFT_HYPHEN)
             ):
-                last_text, last_target = runs[-1]
-                runs[-1] = (replace_last_visible(last_text, "-"), last_target)
+                if vis_idx >= 0:
+                    vis_target = runs[vis_idx][1]
+                    runs[vis_idx] = (replace_last_visible(vis_text, "-"), vis_target)
                 runs.extend(tail_runs)
                 continue
             if joined == replace_last_visible(suffix, "") + tail_text:
-                last_text, last_target = runs[-1]
-                if remaining := replace_last_visible(last_text, ""):
-                    runs[-1] = (remaining, last_target)
-                else:
-                    runs.pop()
+                if vis_idx >= 0:
+                    vis_target = runs[vis_idx][1]
+                    if remaining := replace_last_visible(vis_text, ""):
+                        runs[vis_idx] = (remaining, vis_target)
+                    else:
+                        runs.pop(vis_idx)
                 runs.extend(tail_runs)
                 continue
         if runs and tail_runs:

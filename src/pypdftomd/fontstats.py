@@ -719,8 +719,9 @@ def _read_document_lines(
                     spans = line.get("spans", [])
                     if not spans:
                         continue
+                    filtered_line = line
                     if form_widgets:
-                        spans = [
+                        filtered_spans = [
                             s
                             for s in spans
                             if not (
@@ -738,8 +739,11 @@ def _read_document_lines(
                                 is not None
                             )
                         ]
-                        if not spans:
+                        if not filtered_spans:
                             continue
+                        if len(filtered_spans) != len(spans):
+                            spans = filtered_spans
+                            filtered_line = {**line, "spans": spans}
                     text = "".join(s.get("text", "") for s in spans).strip()
                     if not text:
                         continue
@@ -747,7 +751,7 @@ def _read_document_lines(
                         _dispatch((line_breaks,), (page_number, text))
                     if furniture is not None and furniture_height is not None:
                         observed = observe_dict_line(
-                            page_number, furniture_height, line
+                            page_number, furniture_height, filtered_line
                         )
                         if observed is not None:
                             _dispatch((furniture,), observed)

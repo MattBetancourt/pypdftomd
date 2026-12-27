@@ -206,7 +206,7 @@ def _decode_marked(name: str, data: bytes, budget: _Budget) -> bytes | None:
     if stream.m_internal.error or read > len(data):
         return None
     behind = data[read:].translate(None, _BLANKS)
-    if behind.endswith(marker) and behind.strip(marker):
+    if behind.endswith(marker) and behind.replace(marker, b""):
         return None
     return decoded
 

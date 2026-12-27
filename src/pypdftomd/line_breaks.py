@@ -27,7 +27,7 @@ _ADDRESS = re.compile(
     [a-z][a-z0-9+.-]*://            # URL with a scheme
     | \bwww\.
     | \w@\w                         # email address
-    | (?:[\w-]++\.)++[a-z]{2,}/       # host name with a path
+    | (?<![\w.-])(?:[\w-]++\.)++[a-z]{2,}/  # host name with a path
     | \b10\.\d{4,9}/                # DOI
     | ^\W*?(?:~|\.{1,2}|\b[a-z]:)?[/\\]+\w  # rooted or relative path
     | /.*\.[a-z][a-z0-9]{0,4}\W*$   # path to a file with an extension
@@ -268,8 +268,8 @@ class LineBreakAccumulator:
     def add(self, line: tuple[int, str], /) -> None:
         """Record one structured-text line."""
         page, raw = line
-        raw = raw.strip()
-        composed = _composed(raw).replace(SOFT_HYPHEN, "").strip()
+        plain = strip_script_markup(raw).strip()
+        composed = _composed(plain).replace(SOFT_HYPHEN, "").strip()
         text = _letters_only(composed)
         if page != self._page:
             self._page = page
@@ -290,10 +290,13 @@ class LineBreakAccumulator:
                     if pair in self._breaks or len(self._breaks) < _MAX_BREAKS:
                         self._breaks[pair] += 1
         self._before = None
-        self._continues = ends_with_word_break(raw)
+        self._continues = ends_with_word_break(plain)
         if self._continues:
             end -= len(composed.rsplit(None, 1)[-1])
-            letters = _LETTERS_BEFORE_HYPHEN.search(text[end:][-_KEY_TAIL_CHARS:])
+            tail = text[end:][-_KEY_TAIL_CHARS:]
+            if plain.endswith(SOFT_HYPHEN):
+                tail = f"{tail}-"
+            letters = _LETTERS_BEFORE_HYPHEN.search(tail)
             if letters is not None:
                 self._before = _comparison_form(letters[0])
                 if self._before in self._ends or len(self._ends) < _MAX_BREAKS:

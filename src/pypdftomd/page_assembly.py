@@ -1191,6 +1191,8 @@ def _render_flow_page(
         image_context,
         reasons,
         chunk_members=chunk_members,
+        line_breaks=font_stats.line_breaks,
+        fast=fast,
     )
 
 
@@ -1361,6 +1363,9 @@ def _apply_strikeout_markup(
     analysis: PageAnalysis,
     geometry: PageGeometry,
     chunk_members: Mapping[int, Collection[tuple[int, int]]] | None = None,
+    *,
+    line_breaks: LineBreakEvidence = NO_LINE_BREAK_EVIDENCE,
+    fast: bool = False,
 ) -> None:
     """Wrap exact struck-out word runs in GFM strikethrough (``~~...~~``)."""
     if not any(ch.struck_out for ch in geometry.chars):
@@ -1421,6 +1426,55 @@ def _apply_strikeout_markup(
                 struck_spans.append((s_start, s_end))
                 i = j
             line_data.append((" ".join(tokens), struck_spans))
+
+        if not fast and len(line_data) > 1:
+            merged_line_data: list[tuple[str, list[tuple[int, int]]]] = []
+            for line_text, struck_spans in line_data:
+                if (
+                    merged_line_data
+                    and struck_spans
+                    and merged_line_data[-1][1]
+                    and struck_spans[0][0] == 0
+                    and merged_line_data[-1][1][-1][1] == len(merged_line_data[-1][0])
+                    and ends_with_hyphen(merged_line_data[-1][0])
+                ):
+                    prev_text, prev_spans = merged_line_data[-1]
+                    prev_token = prev_text.rsplit(None, 1)[-1]
+                    tail_token = line_text.split(None, 1)[0]
+                    join = line_join(prev_token, tail_token, line_breaks)
+                    if join is LineJoin.DROP_HYPHEN:
+                        head = replace_last_visible(prev_text, "")
+                    elif join is LineJoin.KEEP_HYPHEN and prev_text.endswith(
+                        SOFT_HYPHEN
+                    ):
+                        head = replace_last_visible(prev_text, "-")
+                    elif join is LineJoin.KEEP_HYPHEN:
+                        head = prev_text
+                    else:
+                        merged_line_data.append((line_text, struck_spans))
+                        continue
+                    head_len = len(head)
+                    prev_last_start = prev_spans[-1][0]
+                    if prev_last_start <= head_len:
+                        merged_text = head + line_text
+                        first_end = struck_spans[0][1]
+                        merged_spans = [
+                            *prev_spans[:-1],
+                            (prev_last_start, head_len + first_end),
+                            *(
+                                (head_len + s0, head_len + s1)
+                                for s0, s1 in struck_spans[1:]
+                            ),
+                        ]
+                        merged_phrase = merged_text[
+                            prev_last_start : head_len + first_end
+                        ].strip()
+                        if merged_phrase:
+                            phrase_set.add(merged_phrase)
+                        merged_line_data[-1] = (merged_text, merged_spans)
+                        continue
+                merged_line_data.append((line_text, struck_spans))
+            line_data = merged_line_data
 
         if not phrase_set:
             return None
@@ -1543,6 +1597,8 @@ def _finish_flow_page(
     reasons: Sequence[str] = (),
     *,
     chunk_members: Mapping[int, Collection[tuple[int, int]]] | None = None,
+    line_breaks: LineBreakEvidence = NO_LINE_BREAK_EVIDENCE,
+    fast: bool = False,
 ) -> PageResult:
     """Add the page-level warnings and the glyph fallback, then build the PageResult.
 
@@ -1550,7 +1606,14 @@ def _finish_flow_page(
     reason repeats the table-detection failure, so it does not add a second
     warning; any other reason marks a layout stage that failed.
     """
-    _apply_strikeout_markup(chunks, analysis, geometry, chunk_members=chunk_members)
+    _apply_strikeout_markup(
+        chunks,
+        analysis,
+        geometry,
+        chunk_members=chunk_members,
+        line_breaks=line_breaks,
+        fast=fast,
+    )
     existing_body = "\n\n".join(text_chunks)
     comment_blocks = _annotation_comment_blocks(geometry, existing_body)
     if comment_blocks:
@@ -1931,6 +1994,7 @@ def _analyze_atomic_code_rows(
             ):
                 caption_anchors[unit.keys[0][2]] = unit
                 caption_rows.update(key[2] for key in unit.keys)
+    has_form_widgets = any(span.form_widget_id is not None for span in geometry.spans)
     eligible: dict[int, list[Word]] = {}
     for idx, (words, inline) in enumerate(zip(rows_words, row_inlines, strict=True)):
         if (
@@ -1941,6 +2005,18 @@ def _analyze_atomic_code_rows(
             and idx not in caption_rows
             and not (
                 headings is not None and (leaf_no, position, idx) in headings.row_tiers
+            )
+            and not (
+                has_form_widgets
+                and any(
+                    0 <= char_id < len(geometry.chars)
+                    and 0
+                    <= (span_id := geometry.chars[char_id].span_id)
+                    < len(geometry.spans)
+                    and geometry.spans[span_id].form_widget_id is not None
+                    for word in words
+                    for char_id in word.char_ids
+                )
             )
             and words_all_monospace(words, geometry.chars, geometry.spans)
         ):
