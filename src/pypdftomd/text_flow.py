@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Final, Literal
 
 from pypdftomd.contents_page import is_rotated_direction, page_is_contents
 from pypdftomd.geometry import bbox_union
+from pypdftomd.glyphs import visible_length
 from pypdftomd.layout import group_items_rows_row_major
 from pypdftomd.layout_cuts import GUTTER_TOLERANCE_PT
 from pypdftomd.page_model import (
@@ -132,7 +133,6 @@ class _Barrier:
     bbox: BBox
     occurrence: int
     source_index: int
-    traversal_index: int
     line_tops: tuple[float, ...] = ()
     text_extent: tuple[float, float] | None = None
     fragment: FlowFragment | None = None
@@ -227,7 +227,6 @@ def build_forest(analysis: PageAnalysis) -> Forest | None:
                     result.region.bbox,
                     occurrence,
                     source_index if source_index is not None else occurrence,
-                    occurrence,
                     tuple(
                         min(word.bbox[1] for word in line_words)
                         for _, line_words in sorted(by_line.items())
@@ -253,7 +252,6 @@ def build_forest(analysis: PageAnalysis) -> Forest | None:
                         box,
                         occurrence,
                         min(ids),
-                        occurrence,
                         (box[1],),
                         (box[0], box[2]),
                         FlowFragment(
@@ -290,7 +288,7 @@ def build_forest(analysis: PageAnalysis) -> Forest | None:
     )
 
 
-def _is_contents_page(analysis: PageAnalysis) -> bool:
+def is_contents_page(analysis: PageAnalysis) -> bool:
     """Return whether the page's unrotated visual rows form a contents page.
 
     A right-aligned page number is usually its own source line, so the source
@@ -330,7 +328,7 @@ def _projected_occurrences(
         for occurrence, result in enumerate(leaves)
         if result.interpretation == "row_text" and result.table is None
     )
-    if not candidates or not _is_contents_page(analysis):
+    if not candidates or not is_contents_page(analysis):
         return candidates
     index = build_flow_index(analysis)
     projected: set[int] = set()
@@ -405,7 +403,7 @@ def page_early_forest(
         if current:
             runs.append(_to_run(current, positions, 0))
     barriers = [
-        _Barrier(box, index, index, index, (), None)
+        _Barrier(box, index, index, (), None)
         for index, box in enumerate(obstacles, start=len(runs))
         if valid_bbox(box)
     ]
@@ -522,7 +520,7 @@ def _vertical_columns(
 
 def _to_run(ordered: list[Word], positions: Mapping[int, int], occurrence: int) -> Run:
     ids = tuple(word.id for word in ordered)
-    weight = float(sum(len(word.text) for word in ordered))
+    weight = float(sum(visible_length(word.text) for word in ordered))
     return Run(
         bbox_union([word.bbox for word in ordered]),
         ids,

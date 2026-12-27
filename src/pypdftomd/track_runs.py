@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from pypdftomd.geometry import bbox_union
+from pypdftomd.glyphs import visible_length
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -459,7 +460,7 @@ def _absorb_header(
         if not absorbed and len(cells) < len(tracks):
             recovered = _recover(cells, [track[0] for track in tracks])
             if recovered is not None and all(
-                len(cell.text) <= _HEADER_CELL_CHARS for cell in recovered
+                visible_length(cell.text) <= _HEADER_CELL_CHARS for cell in recovered
             ):
                 cells = recovered
         if (

@@ -23,7 +23,11 @@ from pypdftomd.artifacts import (
 )
 from pypdftomd.cache import ResultCache, compute_cache_key, get_result_cache
 from pypdftomd.concurrency import parallel_process_pages
-from pypdftomd.embedded import collected_tables, read_embedded_pages
+from pypdftomd.embedded import (
+    collected_tables,
+    mark_damaged_page,
+    read_embedded_pages,
+)
 from pypdftomd.markers import (
     EMPTY_OCR_MARKER,
     LOW_CONFIDENCE_MARKER_PREFIX,
@@ -35,6 +39,7 @@ from pypdftomd.markers import (
     has_marker_line,
     has_type3_font_warning,
     has_unmapped_glyph_warning,
+    is_no_text_layer_marker,
     strip_extraction_summary,
     summarize_page_warnings,
 )
@@ -378,8 +383,13 @@ def _merge_ocr(
                 if _is_unmapped_fallback_link(link)
             )
         )
+        # Recognized text fills the page that had none, so its missing-text
+        # warning no longer holds.
+        recovered = has_extracted_content(ocr.text)
         kept_lines: list[str] = []
         for line in page.text.splitlines():
+            if recovered and is_no_text_layer_marker(line):
+                continue
             if line.startswith("<!-- extraction-warning"):
                 kept_lines.append(_rewrite_ocr_replaced_warning(line))
             elif generated[line]:
@@ -408,6 +418,9 @@ def _merge_ocr(
             replace(
                 page,
                 text=f"{preserved}\n\n{ocr.text}" if preserved else ocr.text,
+                warnings=page.warnings - {"no_text_layer"}
+                if recovered
+                else page.warnings,
                 provenance="ocr",
                 _image_references=preserved_references + ocr._image_references,
             )
@@ -437,8 +450,8 @@ def extract_text_from_pdf(
     """Extract readable text from a PDF with optional OCR fallback and parallelization.
 
     Partial output retains page failure markers under
-    ``embedded_extraction_failed``, ``table_detection_failed``, or
-    ``ocr_page_render_failed`` and is never cached. With ``include_summary``,
+    ``embedded_extraction_failed``, ``table_detection_failed``,
+    ``layout_fallback``, or ``ocr_page_render_failed`` and is never cached. With ``include_summary``,
     line 1 is the ``<!-- extraction-summary: ... -->`` comment; it is absent by
     default and the setting does not affect caching.
 
@@ -598,6 +611,7 @@ def _extract_with_tables(
                 ocr_engine=ocr_engine,
                 ocr_timeout=ocr_timeout,
                 check_unlocked=False,
+                check_damage=True,
             )
             extracted_pages = [
                 _as_page_result(p, check_corruption=options.ocr_fallback)
@@ -658,6 +672,13 @@ def _extract_with_tables(
                     output_file,
                     ocr_fallback_pages,
                 )
+            extracted_pages = [
+                mark_damaged_page(p)
+                if "damaged_page" in p.warnings
+                and "embedded_extraction_failed" not in p.warnings
+                else p
+                for p in extracted_pages
+            ]
     else:
         raw_pages = read_embedded_pages(
             pdf_path,
@@ -760,8 +781,14 @@ def _extract_with_tables(
             or "ocr_page_render_failed" in warning_counts
             or "embedded_extraction_failed" in warning_counts
             or "table_detection_failed" in warning_counts
+            or "layout_fallback" in warning_counts
             or any(
-                p.warnings & {"embedded_extraction_failed", "table_detection_failed"}
+                p.warnings
+                & {
+                    "embedded_extraction_failed",
+                    "table_detection_failed",
+                    "layout_fallback",
+                }
                 for p in extracted_pages
             )
         )

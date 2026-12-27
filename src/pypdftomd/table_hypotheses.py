@@ -24,6 +24,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from pypdftomd.geometry import bbox_union
+from pypdftomd.glyphs import strip_script_markup
 from pypdftomd.layout_cuts import GUTTER_EM
 from pypdftomd.links import join_inline, word_inline
 from pypdftomd.page_model import InlineText, TableGrid
@@ -1119,7 +1120,7 @@ def _far_wrap(
             is_value_like(text)
             or bare_integer_under_no_letters(text, last_text[track])
             or not soft_wrap(last_text[track], text)
-            or (track == 0 and not text.lstrip()[:1].islower())
+            or (track == 0 and not strip_script_markup(text).lstrip()[:1].islower())
         ):
             return False
     return True
@@ -1373,7 +1374,8 @@ def _two_row_plausible(
         if not text:
             continue
         filled += 1
-        if not (text[0].isupper() or text[0] in ASCII_DIGITS):
+        first = strip_script_markup(text)[:1]
+        if not (first.isupper() or first in ASCII_DIGITS):
             return False
         if text.endswith((",", ";")):
             return False

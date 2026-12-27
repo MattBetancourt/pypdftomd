@@ -5,12 +5,14 @@ from __future__ import annotations
 import logging
 import os
 import threading
+from dataclasses import replace
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from pypdftomd.artifacts import discard_new_artifacts_on_error
 from pypdftomd.concurrency import parallel_process_pages
+from pypdftomd.content_damage import ContentDamage
 from pypdftomd.markers import (
     EMPTY_OCR_MARKER,
     LOW_CONFIDENCE_MARKER_WITH_IMAGE_TEMPLATE,
@@ -20,6 +22,7 @@ from pypdftomd.markers import (
     OCR_TIMEOUT_WARNING,
     TYPE3_FONT_WARNING,
     UNMAPPED_GLYPH_WARNING,
+    has_marker_line,
     neutralize_marker_lookalikes,
     sanitize_marker_text,
 )
@@ -53,6 +56,9 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+_RENDER_FAILED_PREFIX = OCR_PAGE_RENDER_FAILED_WARNING[
+    : OCR_PAGE_RENDER_FAILED_WARNING.index("{")
+]
 OCR_PROVENANCE = "<!-- extraction: local-ocr -->"
 OCR_DPI = 300
 DEFAULT_OCR_TIMEOUT = 60
@@ -319,6 +325,7 @@ def read_ocr_pages(
     ocr_timeout: int = DEFAULT_OCR_TIMEOUT,
     *,
     check_unlocked: bool = True,
+    check_damage: bool = False,
 ) -> list[tuple[int, str]]:
     """Return tuple-compatible worker results with recovery evidence attached.
 
@@ -328,6 +335,8 @@ def read_ocr_pages(
     Args:
         check_unlocked: Verify that ``pdf_path`` is unlocked before OCR. Set to
             ``False`` only when the caller has already verified the document.
+        check_damage: Add ``damaged_page`` to the warnings of each page whose
+            content is missing or damaged in the file. The text is unchanged.
 
     Raises:
         RuntimeError: If the PDF is locked (when ``check_unlocked`` is ``True``)
@@ -337,19 +346,40 @@ def read_ocr_pages(
     with discard_new_artifacts_on_error(
         images_output=images_output, output_file=output_file
     ):
-        return cast(
-            "list[tuple[int, str]]",
-            _extract_ocr_pages(
-                pdf_path,
-                page_numbers,
-                images_output,
-                output_file,
-                ocr_dpi,
-                ocr_engine,
-                ocr_timeout,
-                check_unlocked=check_unlocked,
-            ),
+        pages = _extract_ocr_pages(
+            pdf_path,
+            page_numbers,
+            images_output,
+            output_file,
+            ocr_dpi,
+            ocr_engine,
+            ocr_timeout,
+            check_unlocked=check_unlocked,
         )
+        if check_damage:
+            pages = _flag_damaged_pages(pdf_path, pages)
+        return cast("list[tuple[int, str]]", pages)
+
+
+def _flag_damaged_pages(pdf_path: Path, pages: list[PageResult]) -> list[PageResult]:
+    """Add ``damaged_page`` to the warnings of each page with damaged content."""
+    import pymupdf
+
+    with pymupdf.open(str(pdf_path)) as doc:
+        damage = ContentDamage(doc, pdf_path)
+        damaged = {
+            page.page_number
+            for page in pages
+            # A page that failed to render is read again by the caller.
+            if not has_marker_line(page.text, _RENDER_FAILED_PREFIX)
+            and damage.is_damaged(doc[page.page_number - 1], parse=True)
+        }
+    return [
+        replace(page, warnings=page.warnings | {"damaged_page"})
+        if page.page_number in damaged
+        else page
+        for page in pages
+    ]
 
 
 def _extract_ocr_pages(

@@ -10,7 +10,15 @@ from typing import TYPE_CHECKING, Final
 
 from pypdftomd.fonts import is_tex_bold_font
 from pypdftomd.glyphs import (
-    TEX_CM_MATH_SYMBOLS_BUG_MAP,
+    SUB_CLOSE,
+    SUB_OPEN,
+    SUP_CLOSE,
+    SUP_OPEN,
+    TEX_CM_BUG_MAPS,
+    TRAILING_PUNCTUATION,
+    has_script_letter,
+    mark_script,
+    normalize_tex_cm_font_name,
     to_subscript,
     to_superscript,
 )
@@ -28,7 +36,6 @@ if TYPE_CHECKING:
 #: character size), well under a word space (about 0.25em). MuPDF character
 #: boxes span ascender to descender (about 1.2em), so on them it is about 0.12em.
 WORD_GAP_EM: Final = 0.1
-_TEXCM_FONT: Final = "texcmmathssymbols"
 _BOLD_NAME_PARTS: Final = ("bold", "black", "heavy", "semibold", "bld")
 _PROSE_WORD_RE: Final = re.compile(r"[^\W\d_]{2,}")
 _MAX_SCRIPT_NON_WS_CHARS: Final = 24
@@ -63,35 +70,97 @@ class LineDecoding:
 
 
 def decode_glyph_text(text: str, font: str) -> str:
-    """Remap the misnamed glyphs of a ``TeXCMMathsSymbols`` subset font.
+    """Remap the misnamed glyphs of a ``TeXCMMathsSymbols`` or ``TeXCMMathsItalic`` font.
 
     After the ``ABCDEF+`` subset prefix, a BaseFont equal to
-    ``TeXCMMathsSymbols`` (case-insensitive, plural only) has its decoded text
-    remapped one character to one through ``TEX_CM_MATH_SYMBOLS_BUG_MAP``,
-    whether or not the font carries a ToUnicode. Other fonts pass unchanged.
+    ``TeXCMMathsSymbols`` or ``TeXCMMathsItalic`` (case-insensitive,
+    underscores ignored, plural only, so ``TeX_CM_Maths_Symbols`` also
+    matches) has its decoded text remapped one character to one through that
+    font's table in ``TEX_CM_BUG_MAPS``, whether or not the font carries a
+    ToUnicode. Each font repairs only its own table. Other fonts, including
+    the sibling TeX CM fonts, pass unchanged.
     """
-    if not _is_texcm_font(font):
+    table = _texcm_table(font)
+    if table is None:
         return text
-    return _remap_texcm_text(text)
+    return _remap_texcm_text(text, table)
 
 
-def _is_texcm_font(font: str) -> bool:
-    """Whether a BaseFont is ``TeXCMMathsSymbols`` after its subset prefix."""
-    return font.rsplit("+", 1)[-1].lower() == _TEXCM_FONT
+@lru_cache(maxsize=1024)
+def _texcm_table(font: str) -> dict[str, str] | None:
+    """The remap table for a BaseFont after its subset prefix, if it has one.
+
+    Case and underscores are ignored, so ``TeX_CM_Maths_Symbols`` matches.
+    The result is cached per font name, so ordinary fonts cost one lookup.
+    """
+    return TEX_CM_BUG_MAPS.get(normalize_tex_cm_font_name(font))
 
 
-def _remap_texcm_text(text: str) -> str:
-    """Remap ``TeXCMMathsSymbols`` glyph text one character to one."""
-    return "".join(TEX_CM_MATH_SYMBOLS_BUG_MAP.get(char, char) for char in text)
+def _remap_texcm_text(text: str, table: dict[str, str]) -> str:
+    """Remap TeX CM glyph text one character to one through ``table``."""
+    return "".join(table.get(char, char) for char in text)
 
 
 def script_text(text: str, script: Script) -> str:
+    """Print one raised or lowered run of ``text``.
+
+    A run that holds a letter is wrapped in script markers, which the page
+    renderer writes as ``<sup>`` or ``<sub>``. Any other run (digits, signs and
+    marks) maps to its Unicode superscript or subscript forms where they
+    exist. Base text is returned unchanged.
+    """
+    if script == "base":
+        return text
+    if has_script_letter(text):
+        return mark_script(text, script)
+    return _unicode_script(text, script)
+
+
+def _unicode_script(text: str, script: Script) -> str:
     """Map text to Unicode superscript or subscript forms where they exist."""
     if script == "super":
         return to_superscript(text)
     if script == "sub":
         return to_subscript(text)
     return text
+
+
+def _join_script_runs(pieces: Sequence[str], scripts: Sequence[Script]) -> list[str]:
+    """Print each run of adjacent same-script pieces once, as one run.
+
+    Runs set in different fonts share a script, so a letter in any piece makes
+    the whole run a tagged one.
+    """
+    parts: list[str] = []
+    index = 0
+    while index < len(pieces):
+        script = scripts[index]
+        end = index + 1
+        if script != "base":
+            while end < len(pieces) and scripts[end] == script:
+                end += 1
+        run = "".join(pieces[index:end])
+        parts.append(script_text(run, script))
+        index = end
+    return parts
+
+
+def _tagged_runs(runs: Sequence[SpanRun], scripts: Sequence[Script]) -> list[bool]:
+    """Per run, whether its script run (adjacent same-script runs) holds a letter."""
+    tagged = [False] * len(runs)
+    index = 0
+    while index < len(runs):
+        end = index + 1
+        if scripts[index] != "base":
+            while end < len(runs) and scripts[end] == scripts[index]:
+                end += 1
+            letters = any(
+                has_script_letter(decode_glyph_text(run.text, run.font))
+                for run in runs[index:end]
+            )
+            tagged[index:end] = [letters] * (end - index)
+        index = end
+    return tagged
 
 
 def is_bold_font(font: str, flags: int) -> bool:
@@ -120,6 +189,11 @@ def _is_italic_name(font: str) -> bool:
     return "italic" in name or "oblique" in name
 
 
+def _is_script_prose(text: str) -> bool:
+    """Whether two or more words of ``text`` are multi-letter prose words."""
+    return sum(bool(_PROSE_WORD_RE.search(token)) for token in text.split()) >= 2
+
+
 def _is_script_eligible(text: str) -> bool:
     """Whether a run's text is a short script token rather than prose.
 
@@ -133,8 +207,7 @@ def _is_script_eligible(text: str) -> bool:
     stripped = text.strip()
     if not stripped:
         return False
-    prose_tokens = sum(bool(_PROSE_WORD_RE.search(token)) for token in stripped.split())
-    if prose_tokens >= 2:
+    if _is_script_prose(stripped):
         return False
     non_ws = sum(not char.isspace() for char in stripped)
     if non_ws > _MAX_SCRIPT_NON_WS_CHARS:
@@ -145,6 +218,33 @@ def _is_script_eligible(text: str) -> bool:
     )
 
 
+def _keep_script_tokens(runs: Sequence[SpanRun], scripts: list[Script]) -> list[Script]:
+    """Return ``scripts`` without the spans that are prose rather than script tokens.
+
+    A span that fails :func:`_is_script_eligible` is base text. Adjacent spans
+    that share a script, drawn in whichever fonts, can also add up to prose
+    (several raised words of one clause). Then the spans that hold a word are
+    base text, while a digit or sign span beside them keeps its script.
+    """
+    kept = list(scripts)
+    index = 0
+    while index < len(runs):
+        script = scripts[index]
+        end = index + 1
+        if script != "base":
+            while end < len(runs) and scripts[end] == script:
+                end += 1
+            prose = _is_script_prose("".join(run.text for run in runs[index:end]))
+            for position in range(index, end):
+                text = runs[position].text
+                if not _is_script_eligible(text) or (
+                    prose and _PROSE_WORD_RE.search(text)
+                ):
+                    kept[position] = "base"
+        index = end
+    return kept
+
+
 def _run_script(
     run: SpanRun,
     dominant_size: float,
@@ -153,21 +253,26 @@ def _run_script(
     dominant_y1: float,
     threshold: float,
 ) -> Script:
-    if not _is_script_eligible(run.text):
+    if not run.text.strip():
         return "base"
     center_y = (run.bbox[1] + run.bbox[3]) / 2.0
     smaller = run.size < dominant_size * 0.95
-    if bool(run.flags & 1) or (
-        smaller
-        and (
-            run.origin_y < baseline - threshold
-            or center_y < dominant_center_y - threshold
+    # A baseline below the base text's is a lowered run whatever its centre
+    # says: a tall sign among the base runs centres them low and would make the
+    # centre of a lowered run read as raised.
+    lowered = run.origin_y > baseline + threshold
+    if not lowered and (
+        bool(run.flags & 1)
+        or (
+            smaller
+            and (
+                run.origin_y < baseline - threshold
+                or center_y < dominant_center_y - threshold
+            )
         )
     ):
         return "super"
-    if smaller and (
-        run.origin_y > baseline + threshold or run.bbox[3] > dominant_y1 + threshold
-    ):
+    if smaller and (lowered or run.bbox[3] > dominant_y1 + threshold):
         return "sub"
     return "base"
 
@@ -253,7 +358,6 @@ def _decode_runs(
     threshold = max(0.5, dominant_size * 0.1)
 
     scripts: list[Script] = []
-    parts: list[str] = []
     for index, run in enumerate(runs):
         script = _run_script(
             run, dominant_size, baseline, dominant_center_y, dominant_y1, threshold
@@ -261,13 +365,16 @@ def _decode_runs(
         if script == "base" and forced and _is_script_eligible(run.text):
             script = forced.get(index, script)
         scripts.append(script)
+    scripts = _keep_script_tokens(runs, scripts)
+    pieces: list[str] = []
+    for run, script in zip(runs, scripts, strict=True):
         if not run.text:
+            pieces.append("")
             continue
         decoded = decode_glyph_text(run.text, run.font)
-        if script != "base":
-            decoded = script_text(decoded.lstrip(), script)
-        parts.append(decoded)
+        pieces.append(decoded.lstrip() if script != "base" else decoded)
 
+    parts = _join_script_runs(pieces, scripts)
     text = re.sub(r"[ \t]+", " ", "".join(parts).strip())
     if not text:
         return None
@@ -304,6 +411,8 @@ class _Glyph:
     char_id: int
     staged_text: str
     staged_script: Script = "base"
+    tag: Script = "base"
+    staged_tag: Script = "base"
 
 
 def _script_chars(
@@ -357,8 +466,41 @@ def _word_groups(glyphs: list[_Glyph], *, horizontal: bool) -> list[list[_Glyph]
     return groups
 
 
+_MARKERS: Final = {"super": (SUP_OPEN, SUP_CLOSE), "sub": (SUB_OPEN, SUB_CLOSE)}
+
+
+def _marked_texts(texts: list[str], tags: list[Script]) -> list[str]:
+    """Wrap each stretch of glyphs in one tagged script run in script markers.
+
+    The opening marker joins the stretch's first glyph text and the closing
+    marker the last glyph text that is not sentence punctuation, so every glyph
+    keeps its own text and box.
+    """
+    marked = list(texts)
+    start = 0
+    while start < len(tags):
+        tag = tags[start]
+        end = start + 1
+        if tag != "base":
+            while end < len(tags) and tags[end] == tag:
+                end += 1
+            last = end
+            while last > start and texts[last - 1] in TRAILING_PUNCTUATION:
+                last -= 1
+            if last > start:
+                opener, closer = _MARKERS[tag]
+                marked[start] = opener + marked[start]
+                marked[last - 1] += closer
+        start = end
+    return marked
+
+
 def _word(word_id: int, line_id: int, glyphs: list[_Glyph]) -> Word:
     scripts: set[Script] = {glyph.script for glyph in glyphs}
+    texts = _marked_texts([glyph.text for glyph in glyphs], [g.tag for g in glyphs])
+    staged_texts = _marked_texts(
+        [glyph.staged_text for glyph in glyphs], [g.staged_tag for g in glyphs]
+    )
     run_span_ids: list[int] = []
     run_staged: list[list[str]] = []
     run_char_ids: list[list[int]] = []
@@ -366,14 +508,14 @@ def _word(word_id: int, line_id: int, glyphs: list[_Glyph]) -> Word:
     # Typography depends on the span only, so it is read once per distinct span.
     word_spans: dict[int, Span] = {}
     x0, y0, x1, y1 = glyphs[0].bbox
-    for glyph in glyphs:
+    for glyph, staged in zip(glyphs, staged_texts, strict=True):
         span = glyph.span
         if run_span_ids and run_span_ids[-1] == span.id:
-            run_staged[-1].append(glyph.staged_text)
+            run_staged[-1].append(staged)
             run_char_ids[-1].append(glyph.char_id)
         else:
             run_span_ids.append(span.id)
-            run_staged.append([glyph.staged_text])
+            run_staged.append([staged])
             run_char_ids.append([glyph.char_id])
             run_scripts.append(glyph.staged_script)
             if span.id not in word_spans:
@@ -392,7 +534,7 @@ def _word(word_id: int, line_id: int, glyphs: list[_Glyph]) -> Word:
     return Word(
         id=word_id,
         line_id=line_id,
-        text="".join(glyph.text for glyph in glyphs),
+        text="".join(texts),
         bbox=(x0, y0, x1, y1),
         char_bboxes=tuple(glyph.bbox for glyph in glyphs),
         size=max(span.size for span in distinct_spans),
@@ -400,7 +542,7 @@ def _word(word_id: int, line_id: int, glyphs: list[_Glyph]) -> Word:
         italic=all(is_italic_font(span.font, span.flags) for span in distinct_spans),
         script=scripts.pop() if len(scripts) == 1 else "mixed",
         char_ids=tuple(glyph.char_id for glyph in glyphs),
-        staged_text="".join(glyph.staged_text for glyph in glyphs),
+        staged_text="".join(staged_texts),
         span_runs=tuple(
             (span_id, "".join(staged), tuple(char_ids))
             for span_id, staged, char_ids in zip(
@@ -408,8 +550,8 @@ def _word(word_id: int, line_id: int, glyphs: list[_Glyph]) -> Word:
             )
         ),
         run_scripts=tuple(run_scripts),
-        glyph_texts=tuple(glyph.text for glyph in glyphs),
-        staged_glyph_texts=tuple(glyph.staged_text for glyph in glyphs),
+        glyph_texts=tuple(texts),
+        staged_glyph_texts=tuple(staged_texts),
     )
 
 
@@ -461,15 +603,21 @@ def build_text(geometry: PageGeometry) -> PageText:
             owned_decoding.scripts if owned_decoding is not None else decoding.scripts
         )
         glyphs: list[_Glyph] = []
-        for span, script, owned_script in zip(
-            spans, decoding.scripts, owned_scripts, strict=True
+        tagged = _tagged_runs(runs, decoding.scripts)
+        owned_tagged = _tagged_runs(runs, owned_scripts)
+        for span, script, owned_script, as_tag, owned_as_tag in zip(
+            spans, decoding.scripts, owned_scripts, tagged, owned_tagged, strict=True
         ):
-            texcm = _is_texcm_font(span.font)
+            texcm = _texcm_table(span.font)
             for char_id, char in _script_chars(
                 chars_by_span.get(span.id, []), owned_script
             ):
-                decoded = _remap_texcm_text(char.text) if texcm else char.text
-                if text := script_text(decoded, script):
+                decoded = (
+                    _remap_texcm_text(char.text, texcm)
+                    if texcm is not None
+                    else char.text
+                )
+                if text := (decoded if as_tag else _unicode_script(decoded, script)):
                     glyphs.append(
                         _Glyph(
                             text,
@@ -477,8 +625,12 @@ def build_text(geometry: PageGeometry) -> PageText:
                             span,
                             script,
                             char_id,
-                            script_text(decoded, owned_script),
+                            decoded
+                            if owned_as_tag
+                            else _unicode_script(decoded, owned_script),
                             owned_script,
+                            script if as_tag else "base",
+                            owned_script if owned_as_tag else "base",
                         )
                     )
         first_word_id = len(words)

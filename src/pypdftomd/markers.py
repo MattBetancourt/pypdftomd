@@ -52,6 +52,23 @@ TABLE_DETECTION_FAILED_WARNING = (
     "prose-only output may omit table structure; retry extraction -->"
 )
 
+NO_TEXT_LAYER_WARNING = (
+    "<!-- extraction-warning: page {page_number} draws graphics or images but has "
+    "no extractable text; its content is missing from this output — visually verify "
+    "against the rendered page image or enable OCR fallback -->"
+)
+
+DAMAGED_PAGE_WARNING = (
+    "<!-- extraction-warning: damaged content on page {page_number}; its data is "
+    "incomplete or unreadable in the file, so text, tables or images may be missing — "
+    "visually verify against the rendered page image -->"
+)
+
+LAYOUT_FALLBACK_WARNING = (
+    "<!-- extraction-warning: layout analysis fell back on page {page_number}; "
+    "text is kept in plainer form and reading order or structure may be degraded -->"
+)
+
 EMPTY_OCR_MARKER = (
     "<!-- extraction: local-ocr — empty OCR result; page image-only or unreadable; "
     "visually verify render -->"
@@ -66,6 +83,12 @@ UNALIGNED_TABLE_WARNING = (
     "<!-- extraction-warning: unaligned numeric table or split label/value columns "
     "detected; row associations may be de-synced — visually verify against the "
     "rendered page image -->"
+)
+
+HIDDEN_TEXT_WARNING = (
+    "<!-- extraction-warning: page {page_number} contains hidden, invisible, "
+    "same-color, or covered text ({reasons}); text is retained — visually "
+    "verify against the rendered page image -->"
 )
 
 LOW_CONFIDENCE_MARKER_PREFIX = "<!-- extraction-confidence: low"
@@ -255,6 +278,23 @@ def has_unmapped_glyph_warning(text: str) -> bool:
     )
 
 
+_NO_TEXT_LAYER_RE = re.compile(
+    r"<!-- extraction-warning: page [0-9]+ draws graphics or images but has no extractable text\b"
+)
+
+
+def is_no_text_layer_marker(line: str) -> bool:
+    """Return whether ``line`` is a generated ``no_text_layer`` warning comment.
+
+    Args:
+        line: One line of page text.
+
+    Returns:
+        bool: True if the line starts with that marker's fixed prefix.
+    """
+    return _NO_TEXT_LAYER_RE.match(line) is not None
+
+
 # Match the stable start of each generated comment. A marker's free text
 # can contain another marker's words, for example in a rendered filename.
 _WARNING_TYPE_MARKERS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -310,6 +350,23 @@ _WARNING_TYPE_MARKERS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "table_detection_failed",
         re.compile(r"<!-- extraction-warning: table detection failed on page [0-9]+\b"),
+    ),
+    ("no_text_layer", _NO_TEXT_LAYER_RE),
+    (
+        "damaged_page",
+        re.compile(r"<!-- extraction-warning: damaged content on page [0-9]+\b"),
+    ),
+    (
+        "layout_fallback",
+        re.compile(
+            r"<!-- extraction-warning: layout analysis fell back on page [0-9]+\b"
+        ),
+    ),
+    (
+        "hidden_text",
+        re.compile(
+            r"<!-- extraction-warning: page [0-9]+ contains hidden, invisible, same-color, or covered text\b"
+        ),
     ),
 )
 
@@ -471,11 +528,15 @@ def strip_extraction_summary(text: str) -> str:
 
 __all__ = [
     "CHART_GRID_TABLE_WARNING",
+    "DAMAGED_PAGE_WARNING",
     "EMPTY_OCR_MARKER",
     "EMBEDDED_EXTRACTION_FAILED_WARNING",
+    "HIDDEN_TEXT_WARNING",
+    "LAYOUT_FALLBACK_WARNING",
     "LOW_CONFIDENCE_MARKER_PREFIX",
     "LOW_CONFIDENCE_MARKER_WITH_IMAGE_TEMPLATE",
     "LOW_CONFIDENCE_MARKER_WITHOUT_IMAGE_TEMPLATE",
+    "NO_TEXT_LAYER_WARNING",
     "OCR_BACKEND_UNAVAILABLE_WARNING",
     "OCR_REPLACED_UNMAPPED_GLYPH_WARNING",
     "OCR_TIMEOUT_WARNING",
@@ -487,6 +548,7 @@ __all__ = [
     "strip_extraction_summary",
     "format_extraction_summary",
     "failed_page_numbers",
+    "is_no_text_layer_marker",
     "has_marker_line",
     "has_type3_font_warning",
     "has_unmapped_glyph_warning",

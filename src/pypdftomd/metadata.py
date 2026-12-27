@@ -16,6 +16,7 @@ from pypdftomd.font_semantics import (
     inspect_unresolved_glyphs,
 )
 from pypdftomd.fonts import page_type3_font_diagnostics
+from pypdftomd.glyphs import normalize_adobe_math_pieces
 from pypdftomd.quality import (
     has_readable_words,
     is_broadly_unmapped,
@@ -38,6 +39,10 @@ logger = logging.getLogger(__name__)
 
 _ASSESS_PARALLEL_MIN_PAGES = 16
 _STORE_SHRINK_PAGES = 50
+_LARGE_IMAGE_MIN_AREA_FRACTION = 0.05
+_LARGE_IMAGE_MAX_BG_AREA_FRACTION = 0.90
+_LARGE_IMAGE_MIN_SIDE_PT = 72.0
+_LARGE_IMAGE_REPEATED_XREF_MIN_PAGES = 3
 
 
 def _shrink_mupdf_store() -> None:
@@ -48,6 +53,61 @@ def _shrink_mupdf_store() -> None:
         pymupdf.TOOLS.store_shrink(100)
     except Exception:  # noqa: BLE001 - best-effort cache release
         pass
+
+
+def _qualifying_large_image_xrefs(page: Any) -> list[int | None]:
+    """Return per-page qualifying large raster xrefs for advisory mixed-content hints.
+
+    Excludes thin strips (min side < 72 pt), small images (< 5% page area), and
+    full-page backgrounds (>= 90% page area). Repeated xrefs across >= 3 pages
+    are filtered during document aggregation.
+    """
+    # page.get_image_info(xrefs=True) returns unrotated CropBox-relative bbox
+    # coordinates, whereas page.rect has /Rotate applied. Clip against unrotated
+    # cropbox dimensions when available so /Rotate 90/270 pages do not drop images.
+    cropbox = getattr(page, "cropbox", None)
+    rect = getattr(page, "rect", None)
+    if cropbox is not None:
+        rx0, ry0 = 0.0, 0.0
+        rx1, ry1 = float(cropbox.width), float(cropbox.height)
+    elif rect is not None:
+        rx0, ry0 = float(rect.x0), float(rect.y0)
+        rx1, ry1 = float(rect.x1), float(rect.y1)
+    else:
+        return []
+    page_area = max(0.0, rx1 - rx0) * max(0.0, ry1 - ry0)
+    if page_area <= 0.0:
+        return []
+    try:
+        infos = page.get_image_info(xrefs=True)
+    except Exception:  # noqa: BLE001 - advisory diagnostic must not fail assessment
+        return []
+    qualifying: list[int | None] = []
+    for info in infos or ():
+        if not isinstance(info, dict):
+            continue
+        bbox = info.get("bbox")
+        if bbox is None or len(bbox) < 4:
+            continue
+        cx0 = max(rx0, float(bbox[0]))
+        cy0 = max(ry0, float(bbox[1]))
+        cx1 = min(rx1, float(bbox[2]))
+        cy1 = min(ry1, float(bbox[3]))
+        width = max(0.0, cx1 - cx0)
+        height = max(0.0, cy1 - cy0)
+        if min(width, height) < _LARGE_IMAGE_MIN_SIDE_PT:
+            continue
+        area_fraction = (width * height) / page_area
+        if (
+            area_fraction < _LARGE_IMAGE_MIN_AREA_FRACTION
+            or area_fraction >= _LARGE_IMAGE_MAX_BG_AREA_FRACTION
+        ):
+            continue
+        raw_xref = info.get("xref")
+        xref = int(raw_xref) if isinstance(raw_xref, int) and raw_xref > 0 else None
+        if xref not in qualifying:
+            qualifying.append(xref)
+    return qualifying
 
 
 def _assess_single_page(
@@ -63,6 +123,7 @@ def _assess_single_page(
         "type3_diagnostics": [],
         "dense_vector": False,
         "dense_images": False,
+        "large_image_xrefs": [],
         "image_only": False,
         "low_text": False,
         "blank": False,
@@ -132,6 +193,9 @@ def _assess_single_page(
             )
         if recovered_lines is not None:
             layer_text = routing_text(recovered_lines) or layer_text
+        # Read the routed text like the extracted text: Adobe's private-use math
+        # pieces count as the Unicode math pieces they stand for.
+        layer_text = normalize_adobe_math_pieces(layer_text)
 
         artwork = scan_dense_artwork(page)
         if artwork.dense_vector:
@@ -164,6 +228,14 @@ def _assess_single_page(
                         f"[extract_pdf_text] Image inspection failed for page "
                         f"{page_number}: {type(exc).__name__}: {exc}",
                     )
+
+        elif (
+            char_count > 0
+            and artwork.has_images
+            and not artwork.dense_images
+            and hasattr(page, "get_image_info")
+        ):
+            record["large_image_xrefs"] = _qualifying_large_image_xrefs(page)
 
         if image_info_failed:
             record["assessment_failed"] = True
@@ -259,6 +331,18 @@ def _aggregate_assessment(
     corrupted_text_pages: list[int] = []
     dense_vector_pages: list[int] = []
     dense_image_pages: list[int] = []
+    large_image_pages: list[int] = []
+
+    xref_page_counts: dict[int, int] = {}
+    for rec in records:
+        for xref in set(rec.get("large_image_xrefs") or ()):
+            if isinstance(xref, int) and xref > 0:
+                xref_page_counts[xref] = xref_page_counts.get(xref, 0) + 1
+    repeated_xrefs = {
+        xref
+        for xref, count in xref_page_counts.items()
+        if count >= _LARGE_IMAGE_REPEATED_XREF_MIN_PAGES
+    }
 
     for rec in sorted(records, key=lambda item: int(item["page_number"])):
         page_number = int(rec["page_number"])
@@ -273,6 +357,12 @@ def _aggregate_assessment(
             dense_vector_pages.append(page_number)
         if rec.get("dense_images"):
             dense_image_pages.append(page_number)
+        page_large_xrefs = rec.get("large_image_xrefs") or ()
+        if any(
+            not (isinstance(xref, int) and xref in repeated_xrefs)
+            for xref in page_large_xrefs
+        ):
+            large_image_pages.append(page_number)
         if rec.get("assessment_failed"):
             assessment_failed_pages.append(page_number)
         if rec.get("image_only"):
@@ -307,6 +397,7 @@ def _aggregate_assessment(
         "assessment_failed_pages": assessment_failed_pages,
         "dense_vector_pages": dense_vector_pages,
         "dense_image_pages": dense_image_pages,
+        "large_image_pages": large_image_pages,
         "type3_fonts": type3_fonts,
     }
     assessment["routing"] = classify_pdf(
@@ -362,6 +453,7 @@ class Assessment(TypedDict):
     assessment_failed_pages: list[int]
     dense_vector_pages: list[int]
     dense_image_pages: list[int]
+    large_image_pages: list[int]
     type3_fonts: dict[str, Any]
     routing: NotRequired[RoutingVerdict]
 
@@ -674,6 +766,9 @@ def build_extraction_assessment(
               OCR conservatively.
             - 'dense_vector_pages': Pages with dense vector artwork.
             - 'dense_image_pages': Pages with dense image placements.
+            - 'large_image_pages': Native-text pages with large embedded raster images
+              (>= 5% page area, min side >= 72 pt, excluding >= 90% backgrounds and
+              repeated xrefs on >= 3 pages) for visual inspection.
             - 'type3_fonts': Mapping of font XREFs to diagnostic dicts.
             - 'routing': The advisory :func:`classify_pdf` verdict. Advisory:
               extraction never auto-routes on it, and a ``text_based`` verdict
@@ -741,7 +836,7 @@ def classify_pdf(
     only when ``severe_unmapped_glyph_pages`` is omitted from a manual
     assessment dict — ``low_text_pages``, ``corrupted_text_pages``, and
     ``assessment_failed_pages``); isolated ``unmapped_glyph_pages`` and
-    ``tabular_pages_needing_visual_verification`` only append advisory reasons
+    ``tabular_pages_needing_visual_verification`` and ``large_image_pages`` only append advisory reasons
     on an otherwise ``text_based`` verdict.
 
     A blank page (``blank_pages``: neither text nor images, found by
@@ -827,6 +922,7 @@ def classify_pdf(
         if flagged:
             reasons.append(key)
     flagged_tabular = assessment.get("tabular_pages_needing_visual_verification") or []
+    flagged_large_images = assessment.get("large_image_pages") or []
     blank = set(blank_pages) - ocr_pages
     total_pages = (assessment.get("page_count", 0) or 0) - len(blank)
     pages_needing_ocr = sorted(ocr_pages)
@@ -844,6 +940,8 @@ def classify_pdf(
         reasons.append("unmapped_glyph_pages")
     if flagged_tabular and verdict == "text_based":
         reasons.append("tabular_pages_needing_visual_verification")
+    if flagged_large_images and verdict == "text_based":
+        reasons.append("large_image_pages")
     return {
         "verdict": verdict,
         "pages_needing_ocr": pages_needing_ocr,
@@ -1042,6 +1140,7 @@ def get_pdf_metadata(
                     "type3_diagnostics": [],
                     "dense_vector": False,
                     "dense_images": False,
+                    "large_image_xrefs": [],
                     "image_only": False,
                     "low_text": False,
                     "blank": False,

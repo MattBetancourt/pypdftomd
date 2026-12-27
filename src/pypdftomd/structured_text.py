@@ -180,3 +180,97 @@ def without_clipped_rawdict_copies(
     ):
         return blocks
     return result
+
+
+_OVERPRINT_MIN_OFFSET_PT: float = 1e-3
+_OVERPRINT_MAX_OFFSET_PT: float = 1.5
+_OVERPRINT_SIZE_RATIO: float = 0.12
+
+
+def without_overprint_rawdict_copies(
+    blocks: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Drop fake-bold overprint spans repeating identical text at a small offset.
+
+    A span is dropped only when an earlier kept span on the page has the same
+    font, rounded size, and non-empty stripped text, with a strictly non-zero
+    Euclidean origin offset no larger than ``min(1.5, 0.12 * size)`` pt.
+    Exact same-origin redraws, different sizes, different fonts, and distant
+    repetitions are preserved.
+    """
+    import math
+
+    seen: dict[
+        tuple[str, float, str], dict[tuple[int, int], list[tuple[float, float]]]
+    ] = {}
+
+    def _is_overprint(span: dict[str, Any]) -> bool:
+        chars = span.get("chars")
+        if not chars:
+            return False
+        text = "".join(char.get("c", "") for char in chars).strip()
+        if not text:
+            return False
+        origin = span.get("origin")
+        if not origin or len(origin) < 2:
+            return False
+        ox, oy = float(origin[0]), float(origin[1])
+        font = str(span.get("font", ""))
+        size = float(span.get("size", 0.0))
+        key = (font, round(size, 2), text)
+        max_offset = min(
+            _OVERPRINT_MAX_OFFSET_PT, max(0.0, size * _OVERPRINT_SIZE_RATIO)
+        )
+        cx = math.floor(ox / _OVERPRINT_MAX_OFFSET_PT)
+        cy = math.floor(oy / _OVERPRINT_MAX_OFFSET_PT)
+        grid = seen.get(key)
+        if grid is not None:
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    bucket = grid.get((cx + dx, cy + dy))
+                    if bucket is None:
+                        continue
+                    for px, py in bucket:
+                        dist = math.hypot(ox - px, oy - py)
+                        if _OVERPRINT_MIN_OFFSET_PT < dist <= max_offset:
+                            return True
+            grid.setdefault((cx, cy), []).append((ox, oy))
+        else:
+            seen[key] = {(cx, cy): [(ox, oy)]}
+        return False
+
+    result: list[dict[str, Any]] = []
+    any_changed = False
+    for block in blocks:
+        if block.get("type", BlockType.TEXT) == BlockType.IMAGE:
+            result.append(block)
+            continue
+        block_changed = False
+        lines: list[dict[str, Any]] = []
+        for line in block.get("lines", []):
+            original = line.get("spans", [])
+            kept_spans = [span for span in original if not _is_overprint(span)]
+            if len(kept_spans) == len(original):
+                lines.append(line)
+            else:
+                block_changed = True
+                any_changed = True
+                if kept_spans:
+                    lines.append(
+                        {
+                            **line,
+                            "spans": kept_spans,
+                            "bbox": bbox_union(span["bbox"] for span in kept_spans),
+                        }
+                    )
+        if not block_changed:
+            result.append(block)
+        elif lines:
+            result.append(
+                {
+                    **block,
+                    "lines": lines,
+                    "bbox": bbox_union(line["bbox"] for line in lines),
+                }
+            )
+    return result if any_changed else blocks

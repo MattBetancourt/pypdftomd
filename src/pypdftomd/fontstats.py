@@ -15,6 +15,7 @@ from pypdftomd.fonts import (
     read_texttrace_sizes,
     span_axis_size,
 )
+from pypdftomd.form_fields import match_form_widget, read_form_widgets
 from pypdftomd.heading_sequences import (
     HeadingSequenceAccumulator,
     HeadingTiers,
@@ -41,6 +42,8 @@ from pypdftomd.types import BlockType, ProgressCallback
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable, Iterator, Sequence
+
+    from pypdftomd.line_breaks import LineBreakAccumulator
 
 logger = logging.getLogger(__name__)
 
@@ -662,6 +665,7 @@ def _read_document_lines(
     axis_sizes: bool = False,
     on_page: Callable[[int, int], None] | None = None,
     furniture: _LineConsumer[FurnitureLine] | None = None,
+    line_breaks: _LineConsumer[tuple[int, str]] | None = None,
 ) -> None:
     """Feed each selected page's structured-text lines to the consumers.
 
@@ -681,7 +685,8 @@ def _read_document_lines(
     accumulate during the read. When ``furniture`` is given, each non-blank
     line is also observed as a furniture line (page, Y, text) feeding the
     running-furniture repetition map; a page that fails to read marks that
-    consumer ``failed``, so its partial evidence is never used.
+    consumer ``failed``, so its partial evidence is never used. ``line_breaks``
+    receives each non-blank line's page and text under the same rule.
     """
     selected_pages = page_numbers or list(range(1, len(doc) + 1))
     total_pages = len(selected_pages)
@@ -699,6 +704,7 @@ def _read_document_lines(
             page = doc[page_number - 1]
             blocks = read_dict_blocks(page, dict_flags)
             trace_sizes = read_texttrace_sizes(page) if axis_sizes else {}
+            form_widgets = read_form_widgets(page, doc)
             furniture_height: float | None = None
             if furniture is not None:
                 try:
@@ -713,12 +719,35 @@ def _read_document_lines(
                     spans = line.get("spans", [])
                     if not spans:
                         continue
+                    if form_widgets:
+                        spans = [
+                            s
+                            for s in spans
+                            if not (
+                                isinstance(s.get("bbox"), (list, tuple))
+                                and len(s["bbox"]) == 4
+                                and match_form_widget(
+                                    (
+                                        float(s["bbox"][0]),
+                                        float(s["bbox"][1]),
+                                        float(s["bbox"][2]),
+                                        float(s["bbox"][3]),
+                                    ),
+                                    form_widgets,
+                                )
+                                is not None
+                            )
+                        ]
+                        if not spans:
+                            continue
                     text = "".join(s.get("text", "") for s in spans).strip()
                     if not text:
                         continue
+                    if line_breaks is not None:
+                        _dispatch((line_breaks,), (page_number, text))
                     if furniture is not None and furniture_height is not None:
                         observed = observe_dict_line(
-                            page_number, furniture_height, line, text
+                            page_number, furniture_height, line
                         )
                         if observed is not None:
                             _dispatch((furniture,), observed)
@@ -764,8 +793,9 @@ def _read_document_lines(
                         else:
                             _dispatch(sequences, SequenceLine(page_number, items))
         except Exception:
-            if furniture is not None:
-                furniture.failed = True
+            for whole_document in (furniture, line_breaks):
+                if whole_document is not None:
+                    whole_document.failed = True
             logger.debug(
                 "Skipping remaining font statistics for page %d",
                 page_number,
@@ -796,6 +826,7 @@ def _first_reading(
     gated: bool,
     on_page: Callable[[int, int], None] | None = None,
     furniture: FurnitureAccumulator | None = None,
+    line_breaks: LineBreakAccumulator | None = None,
 ) -> _FirstReading | None:
     """Read the document once and return its statistics (None when the read fails).
 
@@ -804,7 +835,7 @@ def _first_reading(
     and, with ``axis_sizes``, reads the heading base size in the same pass.
     The other accumulators are released when this returns. A ``furniture``
     accumulator, when given, receives each line's running-furniture
-    observation during the same read.
+    observation during the same read, and ``line_breaks`` each line's text.
     """
     sizes = _FontSizeAccumulator()
     sequence_evidence = HeadingSequenceAccumulator()
@@ -829,11 +860,13 @@ def _first_reading(
             axis_sizes=axis_sizes and not gated,
             on_page=on_page,
             furniture=furniture,
+            line_breaks=line_breaks,
         )
     except Exception as exc:
         _warn_degraded(str(exc).strip() or type(exc).__name__)
-        if furniture is not None:
-            furniture.failed = True
+        for whole_document in (furniture, line_breaks):
+            if whole_document is not None:
+                whole_document.failed = True
         return None
     failed = [
         name
@@ -845,8 +878,9 @@ def _first_reading(
     ]
     if failed:
         _warn_degraded(", ".join(failed))
-        if furniture is not None:
-            furniture.failed = True
+        for whole_document in (furniture, line_breaks):
+            if whole_document is not None:
+                whole_document.failed = True
         return None
     sidebar_possible = True
     if pre_check is not None and not pre_check.failed:
@@ -904,12 +938,13 @@ def extract_document_statistics(
     gate_axis_sizes: bool = False,
     on_progress: ProgressCallback | None = None,
     furniture: FurnitureAccumulator | None = None,
+    line_breaks: LineBreakAccumulator | None = None,
 ) -> DocumentFontStats:
     """Return the selected pages' font statistics and heading sequences.
 
     One structured-text read per page feeds the body size, the heading tiers,
     the heading sequences and the sidebar labels through per-line accumulators
-    (see :func:`find_heading_sequences` and :func:`find_sidebar_headings`), so no
+    (see :class:`HeadingSequenceAccumulator` and :func:`find_sidebar_headings`), so no
     line object is held for any statistic beyond the sidebar rule's open wrap
     window (up to about 20 joined ranges' items in ``_OpenRange.items``): it
     keeps compact per-line records (:class:`SidebarHeadingAccumulator`) and applies its
@@ -923,7 +958,7 @@ def extract_document_statistics(
     extraction. Without it ``heading_base_size`` reads as ``base_size`` and
     sidebar sizes are ``dict`` sizes. With ``gate_axis_sizes`` the document is
     first read without the trace and the trace read happens only when
-    :func:`may_have_sidebar_headings` passes (a second read of the pages);
+    :class:`SidebarPreCheck` passes (a second read of the pages);
     otherwise the result is the trace-free one, with no sidebar labels, which
     is the rule's result for that document at any sizes. Only the sidebar rule
     and the heading base size read larger-axis sizes, so the trace-free read
@@ -933,7 +968,8 @@ def extract_document_statistics(
 
     A ``furniture`` accumulator, when given, receives the running-furniture
     observations of the selected pages during the first read, with no extra
-    read; it is marked ``failed`` when that read degrades.
+    read; it is marked ``failed`` when that read degrades. ``line_breaks``
+    receives the same pages' text on the same terms.
     """
     if doc is None:
         return DocumentFontStats(10.0, ())
@@ -950,6 +986,7 @@ def extract_document_statistics(
         gated=gated,
         on_page=first_on_page,
         furniture=furniture,
+        line_breaks=line_breaks,
     )
     if first is None:
         return DocumentFontStats(10.0, ())

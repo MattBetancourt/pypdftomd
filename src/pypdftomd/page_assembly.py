@@ -5,9 +5,33 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass
+from functools import partial
 from itertools import count
 from typing import TYPE_CHECKING, Any
 
+from pypdftomd.code_blocks import (
+    code_block_groups,
+    code_row_groups,
+    format_code_block,
+    format_code_rows,
+    words_all_monospace,
+)
+from pypdftomd.contents_page import looks_like_toc_entry
+from pypdftomd.geometry import BBox, bbox_union
+from pypdftomd.glyphs import (
+    render_script_markup,
+    replace_last_visible,
+    strip_script_markup,
+    wrapped_line_break,
+    wrapped_line_space,
+)
+from pypdftomd.line_breaks import (
+    NO_LINE_BREAK_EVIDENCE,
+    SOFT_HYPHEN,
+    LineJoin,
+    ends_with_hyphen,
+    line_join,
+)
 from pypdftomd.links import (
     join_inline,
     join_wrapped_inlines,
@@ -15,8 +39,12 @@ from pypdftomd.links import (
     strip_inline,
     word_inline,
 )
+from pypdftomd.list_items import list_item_starts, list_nesting_level
 from pypdftomd.markers import (
     CHART_GRID_TABLE_WARNING,
+    HIDDEN_TEXT_WARNING,
+    LAYOUT_FALLBACK_WARNING,
+    NO_TEXT_LAYER_WARNING,
     TABLE_DETECTION_FAILED_WARNING,
     TYPE3_FONT_WARNING,
     UNALIGNED_TABLE_WARNING,
@@ -33,6 +61,8 @@ from pypdftomd.paragraphs import (
     flow_joinable,
     join_wrapped_lines,
     paragraph_lines,
+    vote_block_centred,
+    word_paragraph_line,
 )
 from pypdftomd.quality import (
     has_meaningful_text,
@@ -55,9 +85,11 @@ from pypdftomd.table_format import (
     source_qualified_name,
     to_markdown_table,
 )
+from pypdftomd.text_flow import is_contents_page
 from pypdftomd.types import PageResult
 from pypdftomd.visual_lines import (
     VisualBypass,
+    VisualLine,
     VisualRule,
     build_visual_layout,
     eligible_prose,
@@ -65,14 +97,16 @@ from pypdftomd.visual_lines import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
     from pathlib import Path
 
     import pymupdf
 
-    from pypdftomd.flow_headings import FlowHeadings
+    from pypdftomd.flow_headings import CaptionUnit, FlowHeadings
+    from pypdftomd.line_breaks import LineBreakEvidence
     from pypdftomd.page_model import (
         DocumentFontStats,
+        DrawnPath,
         FlowLayout,
         ImageBlock,
         PageGeometry,
@@ -82,7 +116,7 @@ if TYPE_CHECKING:
     )
     from pypdftomd.paragraphs import ParagraphLine
     from pypdftomd.types import WarningKind
-    from pypdftomd.visual_lines import VisualLayout
+    from pypdftomd.visual_lines import VisualLayout, VisualPiece
 
 logger = logging.getLogger(__name__)
 
@@ -518,22 +552,6 @@ def render_unmapped_fallbacks(
     return links
 
 
-def render_unmapped_fallback(
-    pdf_path: Path,
-    page_number: int,
-    images_output: Path,
-    output_file: Path | None = None,
-) -> str | None:
-    """Render and persist a 150-DPI visual fallback PNG for one unmapped-glyph page.
-
-    Returns the Markdown image link on success, or ``None`` after emitting a
-    warning if the document cannot be opened or the page cannot be rendered.
-    """
-    return render_unmapped_fallbacks(
-        pdf_path, (page_number,), images_output, output_file
-    ).get(page_number)
-
-
 def render_page(
     analysis: PageAnalysis,
     font_stats: DocumentFontStats,
@@ -607,7 +625,7 @@ def _trailing_token(parts: list[str]) -> str:
     return "".join(chunks)
 
 
-def _join_wrapped_paragraph(lines: list[str]) -> str:
+def _join_wrapped_paragraph(lines: list[str], evidence: LineBreakEvidence) -> str:
     parts: list[str] = [lines[0]]
     for following in lines[1:]:
         while parts:
@@ -617,20 +635,59 @@ def _join_wrapped_paragraph(lines: list[str]) -> str:
                 break
             parts.pop()
         tail = following.strip()
-        if parts and parts[-1].endswith("-"):
-            suffix = _trailing_token(parts)
-            if join_wrapped_lines(suffix, tail) == suffix[:-1] + tail:
-                if len(parts[-1]) == 1:
+        if (
+            parts
+            and tail
+            and (
+                ends_with_hyphen(parts[-1])
+                or not (parts[-1].isascii() or tail.isascii())
+            )
+        ):
+            join = line_join(
+                _trailing_token(parts) if ends_with_hyphen(parts[-1]) else parts[-1],
+                tail,
+                evidence,
+            )
+            if join is LineJoin.DROP_HYPHEN:
+                parts[-1] = replace_last_visible(parts[-1], "")
+                if not parts[-1]:
                     parts.pop()
-                else:
-                    parts[-1] = parts[-1][:-1]
-                if tail:
-                    parts.append(tail)
+            elif join is LineJoin.KEEP_HYPHEN and strip_script_markup(
+                parts[-1]
+            ).endswith(SOFT_HYPHEN):
+                parts[-1] = replace_last_visible(parts[-1], "-")
+            elif join is LineJoin.JOIN:
+                if sep := wrapped_line_break(parts[-1], tail):
+                    parts.append(sep)
+            if join is not LineJoin.SPACE:
+                parts.append(tail)
                 continue
-        parts.append(" ")
+        parts.append(wrapped_line_space(parts[-1], tail) if parts else " ")
         if tail:
             parts.append(tail)
     return "".join(parts)
+
+
+def _pieces_form_widget_ids(
+    geometry: PageGeometry,
+    adapter: _TextAdapter,
+    pieces: Sequence[VisualPiece],
+    allowed: set[tuple[int, int]] | None = None,
+) -> frozenset[int]:
+    """Return distinct form widget ids referenced by ``pieces``."""
+    found: set[int] = set()
+    for piece in pieces:
+        if allowed is not None and (piece.occurrence, piece.word_id) not in allowed:
+            continue
+        word = adapter.words[piece.word_id]
+        for char_id in word.char_ids:
+            if 0 <= char_id < len(geometry.chars):
+                span_id = geometry.chars[char_id].span_id
+                if 0 <= span_id < len(geometry.spans):
+                    wid = geometry.spans[span_id].form_widget_id
+                    if wid is not None:
+                        found.add(wid)
+    return frozenset(found)
 
 
 def _render_flow_page(
@@ -682,52 +739,209 @@ def _render_flow_page(
         inline: InlineText | None = None,
         prefix: str = "",
     ) -> None:
-        if text.strip():
+        body = (
+            text[len(prefix) :].strip()
+            if prefix and text.startswith(prefix)
+            else text.strip()
+        )
+        if body:
             chunks.append(
                 neutralize_marker_lookalikes(
                     prefix + render_inline(inline).strip()
                     if inline is not None and prefix + inline.text == text
-                    else text.strip()
+                    else prefix + body
                 )
             )
-            text_chunks.append(text.strip())
+            chunk_members[len(chunks) - 1] = set(members)
+            text_chunks.append(prefix + body)
             emitted.update(members)
 
-    for leaf_no, leaf in enumerate(visual.leaves if visual is not None else ()):
-        paragraph: list[str] = []
-        paragraph_inlines: list[InlineText] = []
-        pending: set[tuple[int, int]] = set()
-        bounds: list[ParagraphLine] = []
-
-        def _flush() -> None:
-            if paragraph:
-                has_links = any(item.linked for item in paragraph_inlines)
-                if fast:
-                    _append(
-                        " ".join(paragraph),
-                        pending,
-                        join_inline(paragraph_inlines, " ") if has_links else None,
-                    )
+    chunk_members: dict[int, set[tuple[int, int]]] = {}
+    has_form_widgets = any(span.form_widget_id is not None for span in geometry.spans)
+    flat_code_keys: dict[tuple[int, int], int] = {}
+    atomic_code_rows: dict[tuple[int, int], list[tuple[int, list[Word]]]] = {}
+    if visual is not None and not plain:
+        eligible_code_lines: dict[int, VisualLine | Sequence[Word]] = {}
+        flat_pos_to_key: dict[int, tuple[int, int]] = {}
+        atomic_candidates: dict[
+            tuple[int, int], tuple[list[int], list[list[Word]]]
+        ] = {}
+        flat_idx = 0
+        for leaf_no, leaf in enumerate(visual.leaves):
+            for position, entry in enumerate(leaf.entries):
+                key = (leaf_no, position)
+                if isinstance(entry, VisualLine) and entry.all_monospace:
+                    if (
+                        key not in caption_anchors
+                        and not (headings is not None and key in headings.tiers)
+                        and _is_code_safe_text(entry.text)
+                    ):
+                        entry_members = {
+                            (piece.occurrence, piece.word_id) for piece in entry.pieces
+                        } & required
+                        if (
+                            entry_members
+                            and not (entry_members & absorbed)
+                            and not (entry_members & emitted)
+                            and not pieces_inline(entry.pieces, adapter.words).linked
+                            and not (
+                                has_form_widgets
+                                and _pieces_form_widget_ids(
+                                    geometry, adapter, entry.pieces
+                                )
+                            )
+                        ):
+                            eligible_code_lines[flat_idx] = entry
+                            flat_pos_to_key[flat_idx] = key
+                    flat_idx += 1
+                elif isinstance(entry, FlowAtomic):
+                    enrolled_atomic = False
+                    occurrence = entry.occurrence
+                    if 0 <= occurrence < len(leaves):
+                        result = leaves[occurrence]
+                        owned = {
+                            member for member in required if member[0] == occurrence
+                        }
+                        if owned and not (owned & absorbed):
+                            analysis_rows = _analyze_atomic_code_rows(
+                                result,
+                                geometry,
+                                adapter,
+                                leaf_no,
+                                position,
+                                headings,
+                                occurrence=occurrence,
+                            )
+                            if analysis_rows is not None and len(
+                                analysis_rows.eligible
+                            ) == len(analysis_rows.rows_words):
+                                row_positions: list[int] = []
+                                for words in analysis_rows.rows_words:
+                                    eligible_code_lines[flat_idx] = words
+                                    row_positions.append(flat_idx)
+                                    flat_idx += 1
+                                atomic_candidates[key] = (
+                                    row_positions,
+                                    analysis_rows.rows_words,
+                                )
+                                enrolled_atomic = True
+                    if not enrolled_atomic:
+                        flat_idx += 1
                 else:
-                    joined_text = _join_wrapped_paragraph(paragraph)
-                    combined = (
-                        join_wrapped_inlines(paragraph_inlines, join_wrapped_lines)
-                        if has_links
-                        else None
+                    flat_idx += 1
+        while True:
+            groups = code_block_groups(eligible_code_lines)
+            rejected_positions: list[int] = []
+            for key, (row_positions, _) in list(atomic_candidates.items()):
+                if not all(fp in groups for fp in row_positions):
+                    rejected_positions.extend(row_positions)
+                    del atomic_candidates[key]
+            if not rejected_positions:
+                break
+            for fp in rejected_positions:
+                eligible_code_lines.pop(fp, None)
+        for flat_pos, group_id in groups.items():
+            if flat_pos in flat_pos_to_key:
+                flat_code_keys[flat_pos_to_key[flat_pos]] = group_id
+        for key, (row_positions, rows_words) in atomic_candidates.items():
+            atomic_code_rows[key] = [
+                (groups[fp], words)
+                for fp, words in zip(row_positions, rows_words, strict=True)
+            ]
+    code_entries: list[VisualLine | Sequence[Word]] = []
+    code_pending: set[tuple[int, int]] = set()
+    active_code_group: int | None = None
+
+    def _flush_code() -> None:
+        nonlocal active_code_group
+        if code_entries:
+            if len(code_entries) < 2:
+                single = code_entries[0]
+                if isinstance(single, VisualLine):
+                    single_inline = pieces_inline(single.pieces, adapter.words)
+                    single_body = single.text.strip()
+                else:
+                    single_inline = strip_inline(
+                        join_inline((word_inline(word) for word in single), " ")
                     )
-                    _append(joined_text, pending, combined)
-                paragraph.clear()
-                paragraph_inlines.clear()
-                pending.clear()
-                bounds.clear()
+                    single_body = single_inline.text.strip()
+                if single_body:
+                    rendered = (
+                        render_inline(single_inline).strip()
+                        if single_inline.text.strip() == single_body
+                        else single_body
+                    )
+                    chunks.append(neutralize_marker_lookalikes(rendered))
+                    chunk_members[len(chunks) - 1] = set(code_pending)
+                    text_chunks.append(single_body)
+            else:
+                block = format_code_block(code_entries, geometry.chars)
+                chunks.append(block)
+                text_chunks.append(block)
+            emitted.update(code_pending)
+            code_entries.clear()
+            code_pending.clear()
+            active_code_group = None
+
+    contents_page = is_contents_page(analysis)
+    for leaf_no, leaf in enumerate(visual.leaves if visual is not None else ()):
+        paragraph = _ParagraphAccumulator(
+            fast=fast,
+            line_breaks=font_stats.line_breaks,
+            emit=lambda joined_text, combined, prefix, pending_members: _append(
+                prefix + joined_text,
+                pending_members,
+                combined,
+                prefix=prefix,
+            ),
+        )
+        pending = paragraph.pending
+        item_starts = list_item_starts(
+            {
+                position: (entry.text, entry.bbox)
+                for position, entry in enumerate(leaf.entries)
+                if isinstance(entry, VisualLine)
+            }
+        )
+
+        def _flush(*, reset_list: bool = False, flush_code: bool = True) -> None:
+            nonlocal active_widget_ids
+            if flush_code:
+                _flush_code()
+            paragraph.flush(reset_list=reset_list)
+            active_widget_ids = frozenset()
+
+        active_widget_ids: frozenset[int] = frozenset()
 
         for position, entry in enumerate(leaf.entries):
             if isinstance(entry, VisualRule):
-                _flush()
+                _flush(reset_list=True)
                 continue
             if isinstance(entry, FlowAtomic):
-                _flush()
+                key = (leaf_no, position)
                 occurrence = entry.occurrence
+                if key in atomic_code_rows:
+                    if occurrence in atomic_emitted or not 0 <= occurrence < len(
+                        leaves
+                    ):
+                        continue
+                    owned = {member for member in required if member[0] == occurrence}
+                    if owned & emitted:
+                        continue
+                    if paragraph:
+                        _flush(reset_list=True, flush_code=False)
+                    for code_group, row_words in atomic_code_rows[key]:
+                        if (
+                            active_code_group is not None
+                            and active_code_group != code_group
+                        ):
+                            _flush_code()
+                        active_code_group = code_group
+                        code_entries.append(row_words)
+                    code_pending.update(owned)
+                    atomic_emitted.add(occurrence)
+                    continue
+                _flush(reset_list=True)
                 if occurrence in atomic_emitted or not 0 <= occurrence < len(leaves):
                     continue
                 owned = {member for member in required if member[0] == occurrence}
@@ -748,6 +962,10 @@ def _render_flow_page(
                     text_chunks,
                     warnings,
                     tables,
+                    fast=fast,
+                    line_breaks=font_stats.line_breaks,
+                    plain=plain,
+                    contents_page=contents_page,
                 )
                 emitted.update(owned)
                 atomic_emitted.add(occurrence)
@@ -760,7 +978,7 @@ def _render_flow_page(
                 continue
             key = (leaf_no, position)
             if key in caption_anchors:
-                _flush()
+                _flush(reset_list=True)
                 unit = caption_anchors[key]
                 if not unit.members & emitted:
                     _append(unit.text, set(unit.members), unit.inline)
@@ -769,7 +987,7 @@ def _render_flow_page(
                 # never suppress un-emitted followers of a rejected unit.
                 absorbed.difference_update(unit.members)
             if isinstance(entry, VisualBypass):
-                _flush()
+                _flush(reset_list=True)
                 _append(
                     " ".join(
                         piece.text
@@ -792,7 +1010,7 @@ def _render_flow_page(
                 )
                 continue
             if headings is not None and key in headings.tiers:
-                _flush()
+                _flush(reset_list=True)
                 covered = set(headings.members.get(key, frozenset(members))) & required
                 if not covered & emitted:
                     tier = headings.tiers[key]
@@ -850,22 +1068,48 @@ def _render_flow_page(
                     " ",
                 )
             if plain or available != members:
-                _flush()
+                _flush(reset_list=True)
                 _append(text, available, inline)
                 continue
+            code_group = flat_code_keys.get(key)
+            if code_group is not None:
+                if paragraph:
+                    _flush(reset_list=True, flush_code=False)
+                elif active_code_group is not None and active_code_group != code_group:
+                    _flush_code()
+                active_code_group = code_group
+                code_entries.append(entry)
+                code_pending.update(available)
+                continue
+            if code_entries:
+                _flush_code()
             line = lines.get(key)
             if line is None:
-                _flush()
+                _flush(reset_list=True)
                 reasons.append("missing_line_evidence")
                 _append(text, available, inline)
                 continue
-            if paragraph and not flow_joinable(bounds[-1], line):
-                _flush()
-            paragraph.append(text)
-            paragraph_inlines.append(inline)
-            pending.update(available)
-            bounds.append(line)
-        _flush()
+            widget_ids = (
+                _pieces_form_widget_ids(geometry, adapter, entry.pieces, available)
+                if has_form_widgets
+                else frozenset()
+            )
+            if has_form_widgets and paragraph and (widget_ids or active_widget_ids):
+                if not (len(widget_ids) == 1 and widget_ids == active_widget_ids):
+                    _flush(reset_list=True, flush_code=False)
+            paragraph.push(
+                text,
+                inline,
+                line,
+                is_item_start=position in item_starts,
+                item_indent_x=line.bbox[0],
+                members=available,
+            )
+            active_widget_ids = widget_ids
+            if contents_page and looks_like_toc_entry(text, require_leader=True):
+                _flush(reset_list=False, flush_code=False)
+        _flush(reset_list=True, flush_code=False)
+    _flush_code()
     source_order = sorted(
         range(len(leaves)),
         key=lambda i: (
@@ -897,6 +1141,10 @@ def _render_flow_page(
                 text_chunks,
                 warnings,
                 tables,
+                fast=fast,
+                line_breaks=font_stats.line_breaks,
+                plain=plain,
+                contents_page=contents_page,
             )
             emitted.update(owned)
             recovered.update(missing)
@@ -934,7 +1182,14 @@ def _render_flow_page(
             row_bypasses=headings.row_bypasses if headings else (),
         )
     return _finish_flow_page(
-        analysis, geometry, chunks, text_chunks, warnings, image_context
+        analysis,
+        geometry,
+        chunks,
+        text_chunks,
+        warnings,
+        image_context,
+        reasons,
+        chunk_members=chunk_members,
     )
 
 
@@ -1025,6 +1280,245 @@ def _text_layer_routing_text(geometry: PageGeometry) -> str:
     return routing_text("".join(parts) for parts in lines.values())
 
 
+def _is_visible(path: DrawnPath, width: float, height: float) -> bool:
+    """Return whether a path paints a color other than white on the page.
+
+    Paths use unrotated coordinates and the page size is the displayed one, so
+    a path is off the page only when it misses the page in both orientations.
+    """
+    x0, y0, x1, y1 = path.bbox
+    if x1 < 0.0 or y1 < 0.0:
+        return False
+    if (x0 > width or y0 > height) and (x0 > height or y0 > width):
+        return False
+    return any(
+        color is not None and opacity != 0.0 and min(color, default=0.0) < 1.0
+        for color, opacity in (
+            (path.fill, path.fill_opacity),
+            (path.stroke, path.stroke_opacity),
+        )
+    )
+
+
+def _draws_without_text(geometry: PageGeometry) -> bool:
+    """Return whether the page paints something visible but has no text.
+
+    Whitespace is no text. Evidence comes from the page read already made. A
+    border or rule counts, because nothing in the page tells an empty frame
+    from a diagram built of lines.
+    """
+    if any(char.text.strip() for char in geometry.chars):
+        return False
+    return bool(
+        geometry.images
+        or geometry.has_shading
+        or geometry.vector_figures
+        or geometry.dense_vector_bypassed
+        or geometry.dense_images_bypassed
+        or any(
+            _is_visible(path, geometry.width, geometry.height)
+            for path in geometry.paths
+        )
+    )
+
+
+def _word_struck_bounds(word: Word, geometry: PageGeometry) -> tuple[int, int] | None:
+    """Return ``(start, end)`` slice of struck-out characters in ``word``, or ``None``."""
+    flags = [
+        0 <= cid < len(geometry.chars) and geometry.chars[cid].struck_out
+        for cid in word.char_ids
+    ]
+    if not flags or not any(flags):
+        return None
+    total = sum(
+        1
+        for cid in word.char_ids
+        if 0 <= cid < len(geometry.chars) and geometry.chars[cid].text.strip()
+    )
+    struck = sum(
+        1
+        for cid, is_struck in zip(word.char_ids, flags, strict=True)
+        if is_struck
+        and 0 <= cid < len(geometry.chars)
+        and geometry.chars[cid].text.strip()
+    )
+    if total == 0 or struck * 2 < total:
+        return None
+    text = _word_text(word)
+    if len(flags) != len(text):
+        return (0, len(text))
+    start = next(i for i, f in enumerate(flags) if f)
+    end = len(flags) - next(i for i, f in enumerate(reversed(flags)) if f)
+    return (start, end) if start < end else None
+
+
+def _apply_strikeout_markup(
+    chunks: list[str],
+    analysis: PageAnalysis,
+    geometry: PageGeometry,
+    chunk_members: Mapping[int, Collection[tuple[int, int]]] | None = None,
+) -> None:
+    """Wrap exact struck-out word runs in GFM strikethrough (``~~...~~``)."""
+    if not any(ch.struck_out for ch in geometry.chars):
+        return
+
+    def _build_strikeout_matcher(
+        words: Sequence[Word],
+    ) -> tuple[re.Pattern[str], dict[str, set[int]]] | None:
+        words_by_line: dict[int, list[Word]] = {}
+        for word in words:
+            words_by_line.setdefault(word.line_id, []).append(word)
+
+        ordered_lines = sorted(
+            words_by_line.values(),
+            key=lambda lw: (
+                min(w.bbox[1] for w in lw),
+                min(w.bbox[0] for w in lw),
+                lw[0].line_id,
+            ),
+        )
+        line_data: list[tuple[str, list[tuple[int, int]]]] = []
+        phrase_set: set[str] = set()
+        for raw_line_words in ordered_lines:
+            line_words = sorted(raw_line_words, key=lambda w: (w.bbox[0], w.id))
+            tokens = [_word_text(w) for w in line_words]
+            bounds = [_word_struck_bounds(w, geometry) for w in line_words]
+            offsets: list[int] = []
+            pos = 0
+            for tok in tokens:
+                offsets.append(pos)
+                pos += len(tok) + 1
+            struck_spans: list[tuple[int, int]] = []
+            i = 0
+            while i < len(line_words):
+                if bounds[i] is None:
+                    i += 1
+                    continue
+                j = i + 1
+                while j < len(line_words) and bounds[j] is not None:
+                    j += 1
+                parts = list(tokens[i:j])
+                first_b = bounds[i]
+                last_b = bounds[j - 1]
+                if i == j - 1 and first_b is not None:
+                    parts[0] = parts[0][first_b[0] : first_b[1]]
+                else:
+                    if first_b is not None:
+                        parts[0] = parts[0][first_b[0] :]
+                    if last_b is not None:
+                        parts[-1] = parts[-1][: last_b[1]]
+                phrase = " ".join(parts).strip()
+                if phrase:
+                    phrase_set.add(phrase)
+                s_start = offsets[i] + (first_b[0] if first_b is not None else 0)
+                s_end = offsets[j - 1] + (
+                    last_b[1] if last_b is not None else len(tokens[j - 1])
+                )
+                struck_spans.append((s_start, s_end))
+                i = j
+            line_data.append((" ".join(tokens), struck_spans))
+
+        if not phrase_set:
+            return None
+        sorted_phrases = sorted(phrase_set, key=lambda p: (-len(p), p))
+        pattern = re.compile("|".join(re.escape(p) for p in sorted_phrases))
+        targets: dict[str, set[int]] = {}
+        running: dict[str, int] = dict.fromkeys(sorted_phrases, 0)
+        for line_text, struck_spans in line_data:
+            for match in pattern.finditer(line_text):
+                matched = match.group(0)
+                occ = running[matched]
+                running[matched] = occ + 1
+                if any(
+                    s0 <= match.start() and match.end() <= s1 for s0, s1 in struck_spans
+                ):
+                    targets.setdefault(matched, set()).add(occ)
+        if not targets:
+            return None
+        return pattern, targets
+
+    def _apply_matcher(
+        text: str,
+        pattern: re.Pattern[str],
+        targets: dict[str, set[int]],
+        counters: dict[str, int],
+    ) -> str:
+        def _replace(match: re.Match[str]) -> str:
+            matched = match.group(0)
+            occ = counters.get(matched, 0)
+            counters[matched] = occ + 1
+            if occ in targets.get(matched, ()):
+                return f"~~{matched}~~"
+            return matched
+
+        return pattern.sub(_replace, text)
+
+    if chunk_members:
+        words_by_id: dict[int, Word] = {w.id: w for w in analysis.text.words}
+        claimed_word_ids: set[int] = set()
+        for idx, chunk in enumerate(chunks):
+            if isinstance(chunk, _ImageReference):
+                continue
+            members = chunk_members.get(idx)
+            if members is None:
+                continue
+            cwords = [words_by_id[wid] for _, wid in members if wid in words_by_id]
+            claimed_word_ids.update(w.id for w in cwords)
+            matcher = _build_strikeout_matcher(cwords)
+            if matcher is not None:
+                pattern, targets = matcher
+                chunks[idx] = _apply_matcher(chunk, pattern, targets, {})
+        remaining_words = [
+            w for w in analysis.text.words if w.id not in claimed_word_ids
+        ]
+        unmapped_indices = [
+            idx
+            for idx, chunk in enumerate(chunks)
+            if idx not in chunk_members and not isinstance(chunk, _ImageReference)
+        ]
+        if remaining_words and unmapped_indices:
+            matcher = _build_strikeout_matcher(remaining_words)
+            if matcher is not None:
+                pattern, targets = matcher
+                counters: dict[str, int] = {}
+                for idx in unmapped_indices:
+                    chunks[idx] = _apply_matcher(
+                        chunks[idx], pattern, targets, counters
+                    )
+        return
+
+    matcher = _build_strikeout_matcher(analysis.text.words)
+    if matcher is None:
+        return
+    pattern, targets = matcher
+    counters = {}
+    for idx, chunk in enumerate(chunks):
+        if isinstance(chunk, _ImageReference):
+            continue
+        chunks[idx] = _apply_matcher(chunk, pattern, targets, counters)
+
+
+def _annotation_comment_blocks(geometry: PageGeometry, existing_text: str) -> list[str]:
+    """Return Markdown comment blocks for visible annotations not already in page text."""
+    if not geometry.annotations:
+        return []
+    blocks: list[str] = []
+    seen_texts: set[str] = set()
+    for annot in geometry.annotations:
+        text = annot.text.strip()
+        if not text:
+            continue
+        if annot.kind == "freetext" and text in existing_text:
+            continue
+        if text in seen_texts:
+            continue
+        seen_texts.add(text)
+        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        quoted = "\n> ".join(normalized.split("\n"))
+        blocks.append(neutralize_marker_lookalikes(f"> [Note: {quoted}]"))
+    return blocks
+
+
 def _finish_flow_page(
     analysis: PageAnalysis,
     geometry: PageGeometry,
@@ -1032,11 +1526,42 @@ def _finish_flow_page(
     text_chunks: list[str],
     warnings: set[WarningKind],
     image_context: PageImageContext | None,
+    reasons: Sequence[str] = (),
+    *,
+    chunk_members: Mapping[int, Collection[tuple[int, int]]] | None = None,
 ) -> PageResult:
-    """Add the page-level warnings and the glyph fallback, then build the PageResult."""
-    substantive = "\n\n".join(text_chunks)
+    """Add the page-level warnings and the glyph fallback, then build the PageResult.
+
+    ``reasons`` are the staged-layout fallback reasons. A ``degraded_analysis``
+    reason repeats the table-detection failure, so it does not add a second
+    warning; any other reason marks a layout stage that failed.
+    """
+    _apply_strikeout_markup(chunks, analysis, geometry, chunk_members=chunk_members)
+    existing_body = "\n\n".join(text_chunks)
+    comment_blocks = _annotation_comment_blocks(geometry, existing_body)
+    if comment_blocks:
+        chunks.extend(comment_blocks)
+        text_chunks.extend(comment_blocks)
+
+    substantive = strip_script_markup("\n\n".join(text_chunks))
     layer_text = _text_layer_routing_text(geometry)
     prefixes: list[str] = []
+    if _draws_without_text(geometry):
+        prefixes.append(NO_TEXT_LAYER_WARNING.format(page_number=geometry.page_number))
+        warnings.add("no_text_layer")
+    if geometry.hidden_text_reasons:
+        prefixes.append(
+            HIDDEN_TEXT_WARNING.format(
+                page_number=geometry.page_number,
+                reasons=", ".join(geometry.hidden_text_reasons),
+            )
+        )
+        warnings.add("hidden_text")
+    if any(reason != "degraded_analysis" for reason in reasons):
+        prefixes.append(
+            LAYOUT_FALLBACK_WARNING.format(page_number=geometry.page_number)
+        )
+        warnings.add("layout_fallback")
     if analysis.failed:
         prefixes.append(
             TABLE_DETECTION_FAILED_WARNING.format(page_number=geometry.page_number)
@@ -1059,7 +1584,9 @@ def _finish_flow_page(
                 chunks.append(_ImageReference(reference))
     return PageResult(
         page_number=geometry.page_number,
-        text="\n\n".join(chunk for chunk in (*prefixes, *chunks) if chunk).strip(),
+        text=render_script_markup(
+            "\n\n".join(chunk for chunk in (*prefixes, *chunks) if chunk).strip()
+        ),
         warnings=frozenset(warnings),
         is_corrupted=is_text_corrupted(layer_text),
         has_meaningful_text=has_meaningful_text(substantive),
@@ -1160,6 +1687,11 @@ def _render_flow_atomic(
     text_chunks: list[str],
     warnings: set[WarningKind],
     tables: list[TableGrid] | None = None,
+    *,
+    fast: bool = False,
+    line_breaks: LineBreakEvidence = NO_LINE_BREAK_EVIDENCE,
+    plain: bool = False,
+    contents_page: bool = False,
 ) -> None:
     if occurrence < 0 or occurrence >= len(leaves):
         return
@@ -1226,6 +1758,19 @@ def _render_flow_atomic(
     rows = [value.text for value in row_inlines]
 
     def _append_rows(values: Sequence[InlineText], prefixes: Sequence[str]) -> None:
+        if (
+            contents_page
+            and result.interpretation == "row_text"
+            and result.region.kind != "chart"
+        ):
+            for value, prefix in zip(values, prefixes, strict=True):
+                if not value.text:
+                    continue
+                chunks.append(
+                    neutralize_marker_lookalikes(prefix + render_inline(value))
+                )
+                text_chunks.append(prefix + value.text)
+            return
         visible = "\n".join(
             prefix + value.text
             for value, prefix in zip(values, prefixes, strict=True)
@@ -1243,6 +1788,22 @@ def _render_flow_atomic(
             )
             text_chunks.append(visible)
 
+    if (
+        not plain
+        and result.region.kind not in ("chart", "list_like")
+        and _render_code_rows(
+            result,
+            geometry,
+            adapter,
+            leaf_no,
+            position,
+            headings,
+            chunks,
+            text_chunks,
+            occurrence=occurrence,
+        )
+    ):
+        return
     if result.interpretation == "row_text" or result.region.kind == "chart":
         if headings is not None and leaf_no >= 0 and position >= 0:
             row_members = {
@@ -1281,4 +1842,377 @@ def _render_flow_atomic(
                     prefixes.append("#" * (tier + 1) + " " if tier is not None else "")
             _append_rows(runs, prefixes)
             return
+    if result.region.kind == "list_like" and _render_list_like_rows(
+        result,
+        adapter,
+        chunks,
+        text_chunks,
+        fast=fast,
+        line_breaks=line_breaks,
+    ):
+        return
     _append_rows(row_inlines, [""] * len(row_inlines))
+
+
+def _is_code_safe_text(text: str) -> bool:
+    """Return whether monospace text is unchanged by marker-lookalike neutralization."""
+    cleaned = strip_script_markup(text)
+    return (
+        neutralize_marker_lookalikes(text) == text
+        and neutralize_marker_lookalikes(cleaned) == cleaned
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _AtomicCodeRows:
+    rows_words: list[list[Word]]
+    row_inlines: list[InlineText]
+    caption_anchors: dict[int, CaptionUnit]
+    caption_rows: set[int]
+    eligible: dict[int, list[Word]]
+
+
+def _is_code_eligible_atomic(result: RegionResult) -> bool:
+    """Return whether a ``FlowAtomic`` region can contribute monospace code rows."""
+    return (
+        result.interpretation != "image"
+        and not (result.interpretation == "table" and result.table is not None)
+        and result.region.kind not in ("chart", "list_like")
+        and bool(result.text_rows)
+    )
+
+
+def _analyze_atomic_code_rows(
+    result: RegionResult,
+    geometry: PageGeometry,
+    adapter: _TextAdapter,
+    leaf_no: int,
+    position: int,
+    headings: FlowHeadings | None,
+    *,
+    occurrence: int = 0,
+) -> _AtomicCodeRows | None:
+    """Compute caption ownership, inline text, and monospace-eligible rows for a ``FlowAtomic``."""
+    if not _is_code_eligible_atomic(result):
+        return None
+    rows_words: list[list[Word]] = [
+        list(adapter.row_words(row)) for row in result.text_rows
+    ]
+    row_inlines: list[InlineText] = [
+        strip_inline(join_inline((word_inline(word) for word in words), " "))
+        for words in rows_words
+    ]
+    caption_anchors: dict[int, CaptionUnit] = {}
+    caption_rows: set[int] = set()
+    if headings is not None and leaf_no >= 0 and position >= 0:
+        row_members = {
+            (occurrence, word_id) for row in result.text_rows for word_id in row
+        }
+        for unit in headings.captions:
+            if (
+                len(unit.keys[0]) == 3
+                and unit.keys[0][:2] == (leaf_no, position)
+                and unit.members <= row_members
+                and all(0 <= key[2] < len(row_inlines) for key in unit.keys)
+            ):
+                caption_anchors[unit.keys[0][2]] = unit
+                caption_rows.update(key[2] for key in unit.keys)
+    eligible: dict[int, list[Word]] = {}
+    for idx, (words, inline) in enumerate(zip(rows_words, row_inlines, strict=True)):
+        if (
+            words
+            and inline.text
+            and not inline.linked
+            and _is_code_safe_text(inline.text)
+            and idx not in caption_rows
+            and not (
+                headings is not None and (leaf_no, position, idx) in headings.row_tiers
+            )
+            and words_all_monospace(words, geometry.chars, geometry.spans)
+        ):
+            eligible[idx] = words
+    return _AtomicCodeRows(
+        rows_words=rows_words,
+        row_inlines=row_inlines,
+        caption_anchors=caption_anchors,
+        caption_rows=caption_rows,
+        eligible=eligible,
+    )
+
+
+def _render_code_rows(
+    result: RegionResult,
+    geometry: PageGeometry,
+    adapter: _TextAdapter,
+    leaf_no: int,
+    position: int,
+    headings: FlowHeadings | None,
+    chunks: list[str],
+    text_chunks: list[str],
+    *,
+    occurrence: int = 0,
+) -> bool:
+    """Render non-chart ``FlowAtomic`` regions with ``text_rows`` containing multi-line monospace code blocks."""
+    analysis_rows = _analyze_atomic_code_rows(
+        result,
+        geometry,
+        adapter,
+        leaf_no,
+        position,
+        headings,
+        occurrence=occurrence,
+    )
+    if analysis_rows is None:
+        return False
+    groups = code_row_groups(analysis_rows.eligible)
+    if not groups:
+        return False
+    rows_words = analysis_rows.rows_words
+    row_inlines = analysis_rows.row_inlines
+    caption_anchors = analysis_rows.caption_anchors
+    caption_rows = analysis_rows.caption_rows
+    plain_runs: list[InlineText] = []
+    plain_prefixes: list[str] = []
+    code_buf: list[list[Word]] = []
+    active_group: int | None = None
+
+    def _flush_plain() -> None:
+        if not plain_runs:
+            return
+        visible_lines = [
+            prefix + item.text
+            for prefix, item in zip(plain_prefixes, plain_runs, strict=True)
+            if item.text
+        ]
+        rendered_lines = [
+            prefix + render_inline(item)
+            for prefix, item in zip(plain_prefixes, plain_runs, strict=True)
+            if item.text
+        ]
+        if visible_lines:
+            chunks.append(neutralize_marker_lookalikes("\n".join(rendered_lines)))
+            text_chunks.append("\n".join(visible_lines))
+        plain_runs.clear()
+        plain_prefixes.clear()
+
+    def _flush_code_buf() -> None:
+        nonlocal active_group
+        if code_buf:
+            block = format_code_rows(code_buf, geometry.chars)
+            chunks.append(block)
+            text_chunks.append(block)
+            code_buf.clear()
+            active_group = None
+
+    for idx, (words, inline) in enumerate(zip(rows_words, row_inlines, strict=True)):
+        group_id = groups.get(idx)
+        if group_id is not None:
+            _flush_plain()
+            if active_group is not None and active_group != group_id:
+                _flush_code_buf()
+            active_group = group_id
+            code_buf.append(words)
+            continue
+        _flush_code_buf()
+        if idx in caption_anchors:
+            _flush_plain()
+            unit = caption_anchors[idx]
+            chunks.append(
+                neutralize_marker_lookalikes(
+                    render_inline(unit.inline)
+                    if unit.inline.text == unit.text
+                    else unit.text
+                )
+            )
+            text_chunks.append(unit.text)
+            continue
+        if idx in caption_rows:
+            continue
+        if inline.text:
+            tier = (
+                headings.row_tiers.get((leaf_no, position, idx))
+                if headings is not None and leaf_no >= 0 and position >= 0
+                else None
+            )
+            plain_runs.append(inline)
+            plain_prefixes.append("#" * (tier + 1) + " " if tier is not None else "")
+    _flush_code_buf()
+    _flush_plain()
+    return True
+
+
+class _ParagraphAccumulator:
+    """Buffer wrapped paragraph lines and nested list items with shared flush logic."""
+
+    def __init__(
+        self,
+        *,
+        fast: bool,
+        line_breaks: LineBreakEvidence,
+        emit: Callable[[str, InlineText | None, str, set[tuple[int, int]]], None],
+    ) -> None:
+        self._fast = fast
+        self._line_breaks = line_breaks
+        self._emit = emit
+        self.lines: list[str] = []
+        self.inlines: list[InlineText] = []
+        self.pending: set[tuple[int, int]] = set()
+        self.bounds: list[ParagraphLine] = []
+        self.in_list_item = False
+        self.first_item_indent: float | None = None
+        self.prefix = ""
+
+    def __bool__(self) -> bool:
+        return bool(self.lines)
+
+    def flush(self, *, reset_list: bool = False) -> None:
+        if self.lines:
+            has_links = any(item.linked for item in self.inlines)
+            if self._fast:
+                joined_text = " ".join(self.lines)
+                combined = join_inline(self.inlines, " ") if has_links else None
+            else:
+                joined_text = _join_wrapped_paragraph(self.lines, self._line_breaks)
+                combined = (
+                    join_wrapped_inlines(
+                        self.inlines,
+                        partial(join_wrapped_lines, evidence=self._line_breaks),
+                    )
+                    if has_links
+                    else None
+                )
+            self._emit(joined_text, combined, self.prefix, self.pending)
+            self.lines.clear()
+            self.inlines.clear()
+            self.pending.clear()
+            self.bounds.clear()
+            self.prefix = ""
+        if reset_list:
+            self.in_list_item = False
+            self.first_item_indent = None
+
+    def push(
+        self,
+        text: str,
+        inline: InlineText,
+        line: ParagraphLine,
+        *,
+        is_item_start: bool,
+        item_indent_x: float,
+        members: set[tuple[int, int]] | None = None,
+    ) -> None:
+        if is_item_start:
+            self.flush(
+                reset_list=bool(self.bounds)
+                and not flow_joinable(self.bounds[-1], line, list_item=True)
+            )
+            if self.first_item_indent is None:
+                self.first_item_indent = item_indent_x
+            level = list_nesting_level(item_indent_x, self.first_item_indent)
+            self.prefix = "  " * level
+            self.in_list_item = True
+        elif self.lines and not flow_joinable(
+            self.bounds[-1], line, list_item=self.in_list_item
+        ):
+            self.flush(reset_list=True)
+        elif not self.lines:
+            self.in_list_item = False
+            self.first_item_indent = None
+        self.lines.append(text)
+        self.inlines.append(inline)
+        if members:
+            self.pending.update(members)
+        self.bounds.append(line)
+
+
+def _render_list_like_rows(
+    result: RegionResult,
+    adapter: _TextAdapter,
+    chunks: list[str],
+    text_chunks: list[str],
+    *,
+    fast: bool,
+    line_breaks: LineBreakEvidence,
+) -> bool:
+    """Pair bullet-column rows with their text and join hanging continuations."""
+    raw_rows: list[tuple[list[Word], InlineText, BBox]] = []
+    for row in result.text_rows:
+        words = list(adapter.row_words(row))
+        if not words:
+            continue
+        inline = strip_inline(join_inline((word_inline(word) for word in words), " "))
+        if not inline.text:
+            continue
+        raw_rows.append((words, inline, bbox_union([word.bbox for word in words])))
+    if not raw_rows:
+        return False
+
+    # Pair fragments that share a baseline (e.g. a column-0 bullet and its
+    # same-row text in column 1) left-to-right.
+    merged: list[tuple[list[Word], InlineText, BBox]] = []
+    for words, inline, box in sorted(
+        raw_rows, key=lambda item: ((item[2][1] + item[2][3]) / 2.0, item[2][0])
+    ):
+        mid = (box[1] + box[3]) / 2.0
+        height = max(box[3] - box[1], 1.0)
+        if merged:
+            prev_words, prev_inline, prev_box = merged[-1]
+            prev_mid = (prev_box[1] + prev_box[3]) / 2.0
+            prev_height = max(prev_box[3] - prev_box[1], 1.0)
+            if abs(mid - prev_mid) <= 0.5 * min(height, prev_height):
+                combined_words = sorted(
+                    [*prev_words, *words], key=lambda word: word.bbox[0]
+                )
+                combined_inline = strip_inline(
+                    join_inline((word_inline(word) for word in combined_words), " ")
+                )
+                merged[-1] = (
+                    combined_words,
+                    combined_inline,
+                    bbox_union([prev_box, box]),
+                )
+                continue
+        merged.append((words, inline, box))
+
+    item_starts = list_item_starts(
+        {index: (inline.text, box) for index, (_, inline, box) in enumerate(merged)}
+    )
+    if not item_starts:
+        return False
+
+    extent = bbox_union([box for _, _, box in merged])
+    para_lines = vote_block_centred(
+        [word_paragraph_line(words, extent) for words, _, _ in merged]
+    )
+
+    def _emit_paragraph(
+        joined_text: str,
+        combined: InlineText | None,
+        prefix: str,
+        _pending: set[tuple[int, int]],
+    ) -> None:
+        body = joined_text.strip()
+        if body:
+            rendered = (
+                prefix + render_inline(combined).strip()
+                if combined is not None and combined.text == joined_text
+                else prefix + body
+            )
+            chunks.append(neutralize_marker_lookalikes(rendered))
+            text_chunks.append(prefix + body)
+
+    para = _ParagraphAccumulator(
+        fast=fast,
+        line_breaks=line_breaks,
+        emit=_emit_paragraph,
+    )
+    for index, (_, inline, box) in enumerate(merged):
+        para.push(
+            inline.text,
+            inline,
+            para_lines[index],
+            is_item_start=index in item_starts,
+            item_indent_x=box[0],
+        )
+    para.flush(reset_list=True)
+    return True

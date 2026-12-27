@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+from pypdftomd.glyphs import visible_length
+
 _CAPTION_PATTERN = re.compile(
     r"^(?i:Figure|Fig\.|Table)\s+(?:\d+|(?:[IVXLCDM]+|[A-Z]\.\d+)(?=$|[\s:.\-–—]))"
 )
@@ -166,7 +168,7 @@ def is_vetoed_heading(
 
     # 1. Length veto: > 15 words or > 120 characters
     words = stripped.split()
-    if len(words) > 15 or len(stripped) > 120:
+    if len(words) > 15 or visible_length(stripped) > 120:
         return True
 
     # 2. Terminal punctuation veto: ends with '.', ':', ';'

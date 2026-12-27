@@ -966,6 +966,7 @@ def _run_document(
                 "assessed_pages": format_page_ranges(assessed_pages),
                 "dense_vector_pages": assessment["dense_vector_pages"],
                 "dense_image_pages": assessment["dense_image_pages"],
+                "large_image_pages": assessment.get("large_image_pages", []),
                 "tabular_pages_needing_visual_verification": assessment[
                     "tabular_pages_needing_visual_verification"
                 ],

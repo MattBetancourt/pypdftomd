@@ -16,6 +16,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Final, Literal, overload
 
 from pypdftomd.geometry import intersection_area, valid_bbox
+from pypdftomd.line_breaks import NO_LINE_BREAK_EVIDENCE, LineBreakEvidence
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -72,6 +73,7 @@ class Char:
     bbox: BBox
     origin: tuple[float, float]
     span_id: int
+    struck_out: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +94,7 @@ class Span:
     bbox: BBox
     origin: tuple[float, float]
     axis_size: float = 0.0
+    form_widget_id: int | None = None
 
     def __post_init__(self) -> None:
         if self.axis_size <= 0.0:
@@ -310,6 +313,16 @@ class LinkAnnotation:
 
 
 @dataclass(frozen=True, slots=True)
+class PageAnnotation:
+    """One visible non-link, non-widget PDF annotation in unrotated page space."""
+
+    kind: Literal["comment", "strikeout", "freetext"]
+    bbox: BBox
+    text: str = ""
+    quads: tuple[BBox, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class InlineText:
     """Decoded visible runs and optional destinations, in actual display order."""
 
@@ -334,7 +347,8 @@ class PageGeometry:
 
     ``drawings_ok`` is False when drawing inspection failed; ``paths`` is then
     empty. ``unresolved_glyph_blocks`` counts structured-text blocks holding a
-    glyph that decoded to no text.
+    glyph that decoded to no text. ``has_shading`` records a painted gradient,
+    which is in neither ``paths`` nor ``images``.
 
     ``drawn_rules_cache`` memoizes the page's drawn rules
     (``vector_grid.page_drawn_rules``); ``None`` until first requested.
@@ -352,9 +366,12 @@ class PageGeometry:
     type3_unsafe: bool
     unresolved_glyph_blocks: int
     links: tuple[LinkAnnotation, ...] = ()
+    annotations: tuple[PageAnnotation, ...] = ()
     vector_figures: tuple[VectorFigureBlock, ...] = ()
     dense_vector_bypassed: bool = field(default=False, compare=False)
     dense_images_bypassed: bool = field(default=False, compare=False)
+    has_shading: bool = field(default=False, compare=False)
+    hidden_text_reasons: tuple[str, ...] = field(default=(), compare=False)
     invalid_char_ids: frozenset[int] = field(init=False, repr=False, compare=False)
     drawn_rules_cache: tuple[Rule, ...] | None = field(
         init=False, repr=False, compare=False
@@ -652,7 +669,9 @@ class DocumentFontStats:
     ``heading_base_size`` is the body size by the line-count mode over
     larger-axis sizes, for heading rules only; 0.0 means unset and reads as
     ``base_size``. ``sidebar_headings`` are the displaced-sidebar labels the
-    document's sidebar style supports as headings.
+    document's sidebar style supports as headings. ``line_breaks`` is the word
+    evidence for line-end hyphens, read from every page of the document even
+    when fewer are selected; empty in fast mode, which joins no words.
     """
 
     base_size: float
@@ -661,6 +680,7 @@ class DocumentFontStats:
     caption_paragraph_threshold: float | None = None
     heading_base_size: float = 0.0
     sidebar_headings: frozenset[SidebarHeading] = frozenset()
+    line_breaks: LineBreakEvidence = NO_LINE_BREAK_EVIDENCE
 
     def __post_init__(self) -> None:
         if self.heading_base_size <= 0.0:

@@ -18,10 +18,12 @@ from array import array
 from bisect import bisect_left, bisect_right
 from collections import Counter
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Protocol
+from typing import TYPE_CHECKING, Any, Final
 
+from pypdftomd.glyphs import strip_script_markup, visible_length
+from pypdftomd.line_breaks import ends_with_hyphen
 from pypdftomd.page_model import SequenceHeading, SidebarHeading
-from pypdftomd.text_lines import is_bold_font
+from pypdftomd.text_lines import decode_glyph_text, is_bold_font
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -174,7 +176,7 @@ def _is_digits(text: str) -> bool:
 
 
 def _weight(item: SequenceItem) -> int:
-    return max(len(item.text.strip()), 1)
+    return max(visible_length(item.text.strip()), 1)
 
 
 def dominant_font(items: Sequence[SequenceItem]) -> str:
@@ -218,7 +220,7 @@ def mostly_bold(items: Sequence[SequenceItem]) -> bool:
     """Return whether bold characters are at least half the line's characters."""
     total = bold = 0
     for item in items:
-        length = len(item.text.strip())
+        length = visible_length(item.text.strip())
         total += length
         if item.bold:
             bold += length
@@ -237,7 +239,9 @@ class _BodyFontWeights:
         weights = self._weights
         for item in line.items:
             if not item.bold:
-                weights[item.font] = weights.get(item.font, 0) + len(item.text.strip())
+                weights[item.font] = weights.get(item.font, 0) + visible_length(
+                    item.text.strip()
+                )
 
     def font(self) -> str | None:
         """The most common font of non-bold characters; ties go to the smaller name."""
@@ -257,7 +261,7 @@ class _BodyBucketWeights:
 
     def add_non_bold(self, line: SequenceLine) -> None:
         bucket = x_bucket(line.items)
-        self._weights[bucket] = self._weights.get(bucket, 0) + len(line.text)
+        self._weights[bucket] = self._weights.get(bucket, 0) + visible_length(line.text)
 
     def add_edge(self, x: float, characters: int) -> None:
         """Count ``characters`` of a non-bold line whose first span starts at ``x``.
@@ -433,7 +437,7 @@ def _title_like(text: str, *, numbered: bool, bold: bool) -> bool:
     words = text.split()
     if (
         not 1 <= len(words) <= 12
-        or not 4 <= len(text) <= 140
+        or not 4 <= visible_length(text) <= 140
         or not any(map(str.isalpha, text))
         or text.endswith((".", ",", ";"))
     ):
@@ -549,16 +553,23 @@ _Numbering = tuple[str, tuple[int, ...]]
 
 
 class HeadingSequenceAccumulator:
-    """Collect the evidence of :func:`find_heading_sequences` one line at a time.
+    """Collect heading-sequence evidence one line at a time.
+
+    Candidates are title-like lines of at least 0.72x the body size, grouped by
+    visual style (dominant font, 24 pt indent bucket, majority boldness); groups
+    larger than a fifth of document lines (at least four) are skipped. Within a
+    group, two numbered lines of one kind support each other when each is at
+    least 1.05x the body size or bold in a non-body font, one number is a proper
+    prefix of the other, and they sit on different pages or at least three lines
+    apart.
 
     Retains the numbered candidates in full (page, line index, size, style and
     number), the unnumbered ones as counts per style and size, the non-bold
     characters per font and the line total, but no line, text or span. Equal
     styles share one tuple, so each candidate holds a reference to it rather
     than a copy. The body size is needed only at :meth:`finish`, which applies
-    the size floor that :func:`find_heading_sequences` applies per candidate.
-    The caller sets ``failed`` when :meth:`add` raises; the result is then
-    unusable.
+    the 0.72x size floor per candidate. The caller sets ``failed`` when
+    :meth:`add` raises; the result is then unusable.
     """
 
     __slots__ = ("_fonts", "_lines", "_numbered", "_plain", "_styles", "failed")
@@ -650,43 +661,6 @@ def _require_bucket(style: _Style) -> None:
         raise ValueError("a candidate line's left edge is not a finite number")
 
 
-def find_heading_sequences(
-    lines: Sequence[SequenceLine], base_size: float
-) -> frozenset[SequenceHeading]:
-    """Return the numbered lines a numbering hierarchy supports as headings.
-
-    Candidates are title-like lines of at least 0.72x the body size, grouped
-    by visual style (dominant font, 24 pt indent bucket, majority boldness).
-    A group larger than a fifth of the document's lines (at least four) is
-    skipped. Within a group, two numbered lines of one kind support each
-    other when each is at least 1.05x the body size or bold in a non-body
-    font, one number is a proper prefix of the other, and they sit on
-    different pages or at least three lines apart. This is
-    :class:`HeadingSequenceAccumulator` over ``lines``.
-
-    Args:
-        lines: Text lines of the selected pages, in reading order.
-        base_size: Document body font size in points.
-
-    Returns:
-        The supported lines, identified by page, number and style.
-    """
-    accumulator = HeadingSequenceAccumulator()
-    for line in lines:
-        accumulator.add(line)
-    return accumulator.finish(base_size)
-
-
-class _TextLine(Protocol):
-    """A line with its spans and text, as :class:`SequenceLine` has them."""
-
-    @property
-    def items(self) -> Sequence[SequenceItem]: ...
-
-    @property
-    def text(self) -> str: ...
-
-
 class HeadingTiers:
     """Accumulate first-item font sizes to build document heading tiers.
 
@@ -757,36 +731,6 @@ class HeadingTiers:
         return level
 
 
-def heading_level_function(
-    lines: Sequence[_TextLine],
-    base_size: float,
-    size_of: Callable[[SequenceItem], float],
-) -> Callable[[_TextLine], int | None]:
-    """Return a heading-level lookup function from the document's size tiers.
-
-    The tiers are those of :class:`HeadingTiers` over ``lines``. ``size_of``
-    reads an item's size (its ``dict`` size or its larger-axis size); a line is
-    tier-less when its level is ``None``.
-    """
-    tiers = HeadingTiers()
-    for line in lines:
-        first = line.items[0]
-        tiers.add(
-            size_of(first),
-            bold=first.bold,
-            alpha=any(char.isalpha() for char in line.text),
-        )
-    level_of = tiers.level_function(base_size)
-
-    def level(line: _TextLine) -> int | None:
-        size = size_of(line.items[0])
-        # Boldness decides only between 1.05x and 1.2x the body size.
-        bold = 1.05 <= size / base_size < 1.2 and mostly_bold(line.items)
-        return level_of(size, bold)
-
-    return level
-
-
 def _continues_sidebar_label(head: SequenceLine, tail: SequenceLine) -> bool:
     """Whether ``tail`` reads as the next line of the all-bold label ``head``.
 
@@ -809,7 +753,8 @@ def _continues_sidebar_label(head: SequenceLine, tail: SequenceLine) -> bool:
     ):
         return False
     return (
-        tail.text[:1].islower() or head_words[-1].lower() in _SIDEBAR_CONTINUATION_WORDS
+        strip_script_markup(tail.text)[:1].islower()
+        or head_words[-1].lower() in _SIDEBAR_CONTINUATION_WORDS
     )
 
 
@@ -843,7 +788,7 @@ def _complete_sidebar_label(text: str) -> bool:
     """Return whether text is a complete, standalone sidebar label."""
     trimmed = text.strip()
     words = trimmed.split()
-    if trimmed.endswith("-") or (
+    if ends_with_hyphen(trimmed) or (
         words and words[-1].lower() in _SIDEBAR_CONTINUATION_WORDS
     ):
         return False
@@ -904,18 +849,29 @@ def _internal_span_gap(items: Sequence[SequenceItem]) -> bool:
 
 
 class SidebarPreCheck:
-    """Run :func:`may_have_sidebar_headings` one line at a time.
+    """Cheap size-free superset test for displaced-sidebar headings.
+
+    Runs over the trace-free (``dict`` sizes) stream one line at a time so
+    callers read larger-axis sizes only when a document passes. Keeps only the
+    size-free guards (bold, at least two members, one page, face other than the
+    body face, at least four buckets from the body anchor) and tries every line
+    alone and as the head of each prefix of its size-free continuation chain
+    (``_continues_sidebar_label``). Two accepted corners of the first premerge
+    branch remain outside the superset: a joined line whose style differs from
+    both parts and whose characters are mostly below 0.95x the body size, and a
+    join that moves the body anchor.
 
     A continuation chain runs over consecutive lines of one page number, so
     each line extends only the chains that end at the previous line (at most
     twenty, one per head, since every line adds a word); the units counted are
-    the same as for a list of lines, including a page read twice in a row. Per bold (face, indent) pair the count of units on each page is
-    kept until it reaches two, then the pair alone. The body face and anchor
-    are known only at the end, so :meth:`finish` applies them. ``add`` may
-    raise (a non-finite left edge of a non-bold line); the caller sets
-    ``failed`` then, and a failed check reads as passing. A bold title-like
-    line with such an edge does not raise: it is remembered, and :meth:`finish`
-    passes the check for it once there is a body anchor.
+    the same as for a list of lines, including a page read twice in a row. Per
+    bold (face, indent) pair the count of units on each page is kept until it
+    reaches two, then the pair alone. The body face and anchor are known only
+    at the end, so :meth:`finish` applies them. ``add`` may raise (a non-finite
+    left edge of a non-bold line); the caller sets ``failed`` then, and a failed
+    check reads as passing. A bold title-like line with such an edge does not
+    raise: it is remembered, and :meth:`finish` passes the check for it once
+    there is a body anchor.
     """
 
     __slots__ = (
@@ -987,53 +943,6 @@ class SidebarPreCheck:
             font != body_font and abs(bucket - body_bucket) >= _SIDEBAR_BODY_BUCKET_GAP
             for font, bucket in self._repeated
         )
-
-
-def may_have_sidebar_headings(lines: Sequence[SequenceLine]) -> bool:
-    """Cheap superset test: whether :func:`find_sidebar_headings` could select a label.
-
-    Runs on the trace-free stream (``dict`` sizes), so the caller reads the
-    larger-axis sizes only for a document that passes. Every document for which
-    :func:`find_sidebar_headings` selects a label, at any sizes and any base
-    size, passes here, bar the two corners of the first premerge branch
-    below. A group the full rule selects is bold, of two or more
-    members, one page and a face other than the body face, at least four
-    buckets from the body anchor. This test keeps exactly those guards and
-    drops every other one (size filters, spread and fixed-size test, density
-    and group caps, spacing, the paragraph exclusion), and removing a guard can
-    only add groups. The kept inputs read no size. The body face reads
-    non-bold items and the body anchor non-mostly-bold lines, and the
-    second premerge branch joins all-bold lines only, so neither depends on
-    that branch, sizes or the base size. A member's style (face, bucket,
-    boldness, title-likeness) reads spans and text, so it does not depend on
-    sizes either. The premerge does depend on sizes (the tier-less condition,
-    the same-tier test and the pitch bounds), so every line is tried alone and
-    as the head of each prefix of its size-free continuation chain
-    (:func:`_continues_sidebar_label`); the full rule's members from that
-    branch are among those units, and a unit counted twice only adds.
-
-    The first branch (same-tier heading lines) only joins lines at a heading
-    tier, whose first span is 1.05x the body size or more, while every member
-    of a selected group is below 0.95x. A join removes lines from the stream
-    and never a unit this test counts, since each line is also tried alone.
-    Two corners are not covered: a joined line whose style differs from both
-    its parts (a regular first line and a mostly bold second one) and whose
-    characters are mostly below 0.95x the body size, and a join that moves the
-    body anchor, which this test reads from the unmerged stream. Both need a
-    multi-line heading at a tier and are accepted as the cost of the cheap
-    test.
-
-    Args:
-        lines: Text lines of the selected pages in reading order, as for
-            :func:`find_sidebar_headings`.
-
-    Returns:
-        False only when no sidebar label can be selected at any size.
-    """
-    pre_check = SidebarPreCheck()
-    for line in lines:
-        pre_check.add(line)
-    return pre_check.finish()
 
 
 def find_sidebar_headings(
@@ -1126,7 +1035,7 @@ class _LineParts:
         self.size_error: type[ValueError] | type[OverflowError] | None = None
         sizes = self.sizes
         for item in items:
-            length = len(item.text.strip())
+            length = visible_length(item.text.strip())
             self.total += length
             if item.bold:
                 self.bold += length
@@ -1444,7 +1353,7 @@ class SidebarHeadingAccumulator:
             _unit_bold_flags(parts.all_bold, uniform, parts.total, parts.bold),
             parts,
         )
-        if text[:1].islower():
+        if strip_script_markup(text)[:1].islower():
             flags |= _LINE_FIRST_LOWER
         if any(char.isalpha() for char in text):
             flags |= _LINE_HAS_ALPHA
@@ -1545,7 +1454,7 @@ class SidebarHeadingAccumulator:
         # _title_like rejects any text outside 1-12 words or 4-140 characters.
         if (
             1 <= word_count <= 12
-            and 4 <= len(text) <= 140
+            and 4 <= visible_length(text) <= 140
             and _sidebar_title_like(text, bold)
         ):
             face = (dominant_font(items), bold)
@@ -1948,11 +1857,12 @@ def sequence_items(spans: Sequence[dict[str, Any]]) -> tuple[SequenceItem, ...]:
             present, gives each item's larger-axis size (else ``size``).
 
     Returns:
-        One item per span with non-blank text, in span order.
+        One item per span with non-blank text, in span order. Item text is the
+        decoded text the page's lines carry, so sidebar labels match it.
     """
     return tuple(
         SequenceItem(
-            span.get("text", ""),
+            decode_glyph_text(span.get("text", ""), span.get("font", "")),
             span.get("font", ""),
             float(span.get("size", 0.0)),
             is_bold_font(span.get("font", ""), span.get("flags", 0)),
@@ -1973,10 +1883,7 @@ __all__ = [
     "SidebarHeadingAccumulator",
     "SidebarPreCheck",
     "dominant_font",
-    "find_heading_sequences",
     "find_sidebar_headings",
-    "heading_level_function",
-    "may_have_sidebar_headings",
     "mostly_bold",
     "sequence_items",
     "sequence_numbering",

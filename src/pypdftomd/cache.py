@@ -96,6 +96,16 @@ _OCR_SHARED_MODULES: tuple[str, ...] = ("numpy", "PIL")
 # mutable and must refresh on every cache lookup.
 _EMBEDDED_FINGERPRINT_MEMO: str | None = None
 
+# Package source digest is computed once per process, on the first cache key,
+# and shared by both embedded and OCR implementation fingerprints. It is never
+# computed when caching is off.
+_SOURCE_DIGEST_MEMO: str | None = None
+
+# One entry per package ``.py`` file: (POSIX path relative to the package,
+# ``st_mtime_ns``, ``st_size``). The interpreter uses the same two fields to
+# decide whether a compiled module is stale.
+type _SourceSnapshot = tuple[tuple[str, int, int], ...]
+
 
 def _atomic_write(path: Path, key: str, data: bytes) -> None:
     """Publish complete bytes using a same-directory temporary file."""
@@ -114,18 +124,116 @@ def _atomic_write(path: Path, key: str, data: bytes) -> None:
             pass
 
 
+def _package_source_paths() -> list[str]:
+    """Return the POSIX paths, relative to the package, of its ``.py`` files, sorted."""
+    package_dir = os.path.dirname(os.path.abspath(__file__))
+    relative: list[str] = []
+    for directory, subdirectories, filenames in os.walk(package_dir):
+        subdirectories[:] = [name for name in subdirectories if name != "__pycache__"]
+        base = os.path.relpath(directory, package_dir)
+        prefix = "" if base == "." else base.replace(os.sep, "/") + "/"
+        relative.extend(f"{prefix}{name}" for name in filenames if name.endswith(".py"))
+    return sorted(relative)
+
+
+def _snapshot_package_sources() -> _SourceSnapshot | None:
+    """Return the path, modification time and size of every package ``.py`` file.
+
+    Only metadata is read (no file content), so this is cheap enough to run at
+    import and at every cache lookup. Entries are sorted by relative path.
+    Returns None when any file cannot be examined.
+    """
+    package_dir = os.path.dirname(os.path.abspath(__file__))
+    entries: list[tuple[str, int, int]] = []
+    try:
+        for relative in _package_source_paths():
+            info = os.stat(os.path.join(package_dir, relative))
+            entries.append((relative, info.st_mtime_ns, info.st_size))
+    except OSError:
+        return None
+    return tuple(entries)
+
+
+# Taken when this module is first imported, i.e. when the package's code is
+# loaded. Compared with a fresh snapshot to detect source files that changed
+# after the code this process runs was read.
+_IMPORT_SOURCE_SNAPSHOT: _SourceSnapshot | None = _snapshot_package_sources()
+
+
+def _sources_match_loaded_code() -> bool:
+    """Return whether the package's ``.py`` files are as they were at import.
+
+    False when a file was added, removed, edited (modification time or size
+    differs) or cannot be examined. Timestamps are only compared with their own
+    earlier values, never with the clock, so files dated in the future are fine.
+
+    Remaining window: an edit that keeps both a file's size and its
+    modification time (a same-size rewrite followed by restoring the timestamp,
+    or two writes inside one timestamp tick of a coarse-resolution file
+    system), an edit undone with its original timestamp between two checks
+    (workers may have run it), and an edit landing between the loading of an
+    earlier module in this package's import chain and the first import of this
+    module. Code that another process imported from an earlier state is not
+    visible here.
+    """
+    return (
+        _IMPORT_SOURCE_SNAPSHOT is not None
+        and _snapshot_package_sources() == _IMPORT_SOURCE_SNAPSHOT
+    )
+
+
+def _package_source_digest() -> str:
+    """Return a process-cached hash of the package's ``.py`` source files.
+
+    Files are sorted by POSIX relative path and hashed with line endings
+    normalized to LF so identical checkouts across platforms produce the
+    same cache key while any local source edit invalidates cached output
+    without requiring a version bump.
+
+    Raises:
+        OSError: If a source file cannot be read, or the files differ from
+            when the package was imported. Nothing is memoized then.
+    """
+    global _SOURCE_DIGEST_MEMO
+    if _SOURCE_DIGEST_MEMO is not None:
+        return _SOURCE_DIGEST_MEMO
+
+    package_dir = Path(os.path.abspath(__file__)).parent
+    hasher = hashlib.blake2b(digest_size=16)
+    for relative in _package_source_paths():
+        normalized = (
+            (package_dir / relative)
+            .read_bytes()
+            .replace(b"\r\n", b"\n")
+            .replace(b"\r", b"\n")
+        )
+        hasher.update(relative.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(normalized)
+        hasher.update(b"\0")
+    if not _sources_match_loaded_code():
+        raise OSError("package sources changed since import")
+    _SOURCE_DIGEST_MEMO = hasher.hexdigest()
+    return _SOURCE_DIGEST_MEMO
+
+
 def _implementation_fingerprint(ocr_engine: str | None = None) -> str:
     """Return a stable fingerprint of the extractor implementation and backends.
 
-    Combines the package version with the embedded backend (PyMuPDF) and,
-    for a selected OCR engine, that engine's own stack (the tesseract
-    binary for ``tesseract``; RapidOCR/ONNX Runtime/OpenCV for ``rapid``)
-    plus the shared image-preprocessing dependencies (NumPy, Pillow) that
-    feed its rendering path. The unselected engine's modules are never
-    imported and its binaries are never spawned, so a cache lookup for one
-    engine has no inactive-backend import or subprocess side effects.
-    Missing optional dependencies contribute a ``missing`` marker so the
-    fingerprint degrades gracefully.
+    Combines the package version, a normalized hash of the package's own
+    ``.py`` files, the embedded backend (PyMuPDF) and, for a selected OCR
+    engine, that engine's own stack (the tesseract binary for ``tesseract``;
+    RapidOCR/ONNX Runtime/OpenCV for ``rapid``) plus the shared
+    image-preprocessing dependencies (NumPy, Pillow) that feed its rendering
+    path. The unselected engine's modules are never imported and its binaries
+    are never spawned, so a cache lookup for one engine has no
+    inactive-backend import or subprocess side effects. Missing optional
+    dependencies contribute a ``missing`` marker so the fingerprint degrades
+    gracefully.
+
+    Raises:
+        ValueError: If ``ocr_engine`` is not ``"tesseract"`` or ``"rapid"``.
+        OSError: If a package source file cannot be read.
     """
     global _EMBEDDED_FINGERPRINT_MEMO
     if ocr_engine is None:
@@ -137,7 +245,8 @@ def _implementation_fingerprint(ocr_engine: str | None = None) -> str:
     import pypdftomd
 
     parts: list[str] = [
-        f"pypdftomd=={getattr(pypdftomd, '__version__', '0')}"
+        f"pypdftomd=={getattr(pypdftomd, '__version__', '0')}",
+        f"src=={_package_source_digest()}",
     ]
     try:
         import pymupdf
@@ -191,12 +300,15 @@ def compute_cache_key(
     fields, and the implementation/backend/model fingerprint.
 
     Returns:
-        str | None: The hex cache key, or None when the PDF content cannot
-        be hashed because opening or reading it raises ``OSError`` (for
-        example a byte-range lock, sharing violation, denied permission,
-        failed cloud-placeholder hydration, or a vanished file). PDF parsers
-        may still extract such a file, so a None key means the request must
-        neither read nor write the cache; no substitute identity is used.
+        str | None: The hex cache key, or None when the request cannot be
+        given a trustworthy identity: the PDF content cannot be hashed because
+        opening or reading it raises ``OSError`` (for example a byte-range
+        lock, sharing violation, denied permission, failed cloud-placeholder
+        hydration, or a vanished file); a package source file cannot be read;
+        or the package's ``.py`` files differ from when this process imported
+        the package, so the code it runs may not be the code on disk. PDF
+        parsers may still extract such a file, so a None key means the request
+        must neither read nor write the cache; no substitute identity is used.
 
     Raises:
         ValueError: If an OCR request (``ocr_fallback`` or ``force_ocr``)
@@ -235,9 +347,15 @@ def compute_cache_key(
         for k, v in sorted(raw_options_dict.items())
         if k not in _UNKEYED_OPTIONS
     ]
-    impl_fingerprint = _implementation_fingerprint(
-        options.ocr_engine if (options.ocr_fallback or options.force_ocr) else None
-    )
+    try:
+        impl_fingerprint = _implementation_fingerprint(
+            options.ocr_engine if (options.ocr_fallback or options.force_ocr) else None
+        )
+    except OSError:
+        return None
+    # After the digest is read, so the digest describes the code this process runs.
+    if not _sources_match_loaded_code():
+        return None
     option_parts = [
         content_digest,
         f"page_numbers={page_numbers}",
@@ -407,8 +525,10 @@ class ResultCache:
         Writes to a unique temporary file in the same directory, closes the
         handle, then atomically replaces the target. Prunes the cache to
         ``max_entries`` after writing. An entry larger than the read cap is not
-        written, since it could never be read back. Any error is swallowed so cache
-        failures never change extraction success.
+        written, since it could never be read back. Nothing is written when the
+        package's source files changed since this process imported them (the
+        result may come from newer code than the key names). Any error is
+        swallowed so cache failures never change extraction success.
 
         Args:
             key: The cache key hex string.
@@ -417,6 +537,9 @@ class ResultCache:
         if not self._enabled():
             return
         if not isinstance(key, str) or not _KEY_RE.fullmatch(key):
+            return
+        # Extraction may have started workers after the key was computed.
+        if not _sources_match_loaded_code():
             return
         if not self._ensure_dir():
             return

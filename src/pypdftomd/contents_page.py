@@ -25,6 +25,8 @@ from __future__ import annotations
 import math
 from typing import TYPE_CHECKING, Final
 
+from pypdftomd.glyphs import visible_length
+
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
@@ -52,6 +54,7 @@ _MIN_ARABIC_ALPHA: Final = 8
 _MIN_ROMAN_ALPHA: Final = 5
 _MAX_ARABIC_DIGITS: Final = 4
 _ROMAN_LENGTHS: Final = range(2, 7)
+_MIN_LEADER_DOTS: Final = 2
 # Minimum entry count, arabic-numbered entry count, and monotonic pair ratio.
 _MIN_ENTRY_LINES: Final = 4
 _MIN_NUMBERED_LINES: Final = 3
@@ -93,11 +96,13 @@ def _separator_start(chars: str, end: int) -> tuple[int, bool]:
     return start, saw_whitespace
 
 
-def toc_entry_arabic_number(text: str) -> int | None:
+def toc_entry_arabic_number(text: str, *, require_leader: bool = False) -> int | None:
     """Return the trailing arabic page number of a contents-shaped line, or None.
 
     Requires an alphabetic body, a separator containing whitespace (so decimals
-    such as ``94.2`` fail), and a trailing 1 to 4 digit arabic number.
+    such as ``94.2`` fail), and a trailing 1 to 4 digit arabic number. When
+    ``require_leader`` is true, the separator must also contain at least two
+    leader dots (``..`` or ``. .``).
     """
     stripped = text.strip()
     tail_start = len(stripped)
@@ -109,6 +114,8 @@ def toc_entry_arabic_number(text: str) -> int | None:
     body_end, saw_whitespace = _separator_start(stripped, tail_start)
     if not saw_whitespace:
         return None
+    if require_leader and stripped[body_end:tail_start].count(".") < _MIN_LEADER_DOTS:
+        return None
     body = stripped[:body_end]
     if sum(char.isalpha() for char in body) < _MIN_ARABIC_ALPHA:
         return None
@@ -118,9 +125,9 @@ def toc_entry_arabic_number(text: str) -> int | None:
     return int(stripped[tail_start:])
 
 
-def looks_like_toc_entry(text: str) -> bool:
+def looks_like_toc_entry(text: str, *, require_leader: bool = False) -> bool:
     """Return whether a line looks like a contents entry with an arabic or roman tail."""
-    if toc_entry_arabic_number(text) is not None:
+    if toc_entry_arabic_number(text, require_leader=require_leader) is not None:
         return True
     stripped = text.strip()
     tail_start = len(stripped)
@@ -130,6 +137,8 @@ def looks_like_toc_entry(text: str) -> bool:
         return False
     body_end, saw_whitespace = _separator_start(stripped, tail_start)
     if not saw_whitespace:
+        return False
+    if require_leader and stripped[body_end:tail_start].count(".") < _MIN_LEADER_DOTS:
         return False
     return sum(char.isalpha() for char in stripped[:body_end]) >= _MIN_ROMAN_ALPHA
 
@@ -176,12 +185,12 @@ def _has_contents_title(lines: Sequence[str]) -> bool:
             if is_toc_title(text):
                 saw_title = True
                 continue
-            if len(text) > _TITLE_SCAN_MAX_CHARS:
+            if visible_length(text) > _TITLE_SCAN_MAX_CHARS:
                 break
-        elif len(text) >= _BODY_LINE_MIN_CHARS:
+        elif visible_length(text) >= _BODY_LINE_MIN_CHARS:
             # Dot-leader fragments are layout, not body paragraphs.
             if (
-                sum(char.isalpha() for char in text) / len(text)
+                sum(char.isalpha() for char in text) / visible_length(text)
                 < _BODY_LINE_MIN_ALPHA_RATIO
             ):
                 continue

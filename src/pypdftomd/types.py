@@ -23,6 +23,10 @@ WarningKind = Literal[
     "unaligned_table",
     "embedded_extraction_failed",
     "table_detection_failed",
+    "no_text_layer",
+    "damaged_page",
+    "layout_fallback",
+    "hidden_text",
 ]
 
 ProgressPhase = Literal["fonts", "fonts_pass2", "extract", "ocr"]
