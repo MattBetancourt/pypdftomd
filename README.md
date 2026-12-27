@@ -152,7 +152,7 @@ If `pypdftomd` is not on your `PATH` after `uv tool install`, run `uv tool updat
 - From a source checkout, run `pip install .` (or `pip install ".[ocr-rapid]"` for RapidOCR).
 - The base package depends only on `PyMuPDF` and `Pillow` (no `pypdf`).
 - Tesseract support calls the system `tesseract` binary directly via subprocess with no extra Python packages (`[ocr-tesseract]` is kept as an empty compatibility extra). Make sure `tesseract` is on `PATH` or set `TESSERACT_CMD`.
-- Installing `pypdftomd[ocr-rapid]` pulls in `rapidocr` and `opencv-python-headless` (`onnxruntime` already comes with PyMuPDF) for detection-first PP-OCRv6, which works well on photo pages or sparse captions and is weaker on dense equations.
+- Installing `pypdftomd[ocr-rapid]` pulls in `rapidocr`, `onnxruntime`, and `opencv-python-headless` for detection-first PP-OCRv6, which works well on photo pages or sparse captions and is weaker on dense equations.
 
 </details>
 

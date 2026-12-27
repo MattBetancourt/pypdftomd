@@ -73,6 +73,7 @@ _FALLBACK_DESCENDER: Final[float] = -0.2
 _METRIC_SYMMETRY_TOLERANCE: Final[float] = 0.05
 _AXIS_ZERO_EPS: Final[float] = 1e-6
 _AXIS_MAJOR_MIN: Final[float] = 0.5
+_UNSET: Final[object] = object()
 
 
 def _bbox(value: Any) -> BBox:
@@ -378,6 +379,7 @@ def _detect_hidden_text_reasons(
     blocks: Sequence[dict[str, Any]],
     *,
     dense_vector_bypassed: bool,
+    raw_drawings: Any = _UNSET,
 ) -> tuple[str, ...]:
     """Detect invisible, white-on-white, same-color, or covered text on ``page``.
 
@@ -422,11 +424,14 @@ def _detect_hidden_text_reasons(
 
     opaque_shapes: list[tuple[int, BBox, tuple[float, float, float], bool]] = []
     if not dense_vector_bypassed and text_bboxes:
-        try:
-            raw_drawings = page.get_cdrawings() or ()
-        except Exception:
-            raw_drawings = ()
-        for drawing in raw_drawings:
+        if raw_drawings is _UNSET:
+            try:
+                drawings = page.get_cdrawings() or ()
+            except Exception:
+                drawings = ()
+        else:
+            drawings = () if raw_drawings is None else raw_drawings
+        for drawing in drawings:
             if not isinstance(drawing, dict):
                 continue
             if drawing.get("type") not in ("f", "fs"):
@@ -560,7 +565,11 @@ def _detect_hidden_text_reasons(
     return tuple(sorted(reasons))
 
 
-def read_drawn_paths(page: Any) -> tuple[DrawnPath, ...] | None:
+def read_drawn_paths(
+    page: Any,
+    *,
+    raw_drawings: Any = _UNSET,
+) -> tuple[DrawnPath, ...] | None:
     """Return the page's vector drawings as typed paths, or None on failure.
 
     The read is the raw ``get_cdrawings`` list; ``get_drawings`` only wraps it
@@ -572,7 +581,10 @@ def read_drawn_paths(page: Any) -> tuple[DrawnPath, ...] | None:
     while reading or converting drawings yields None.
     """
     try:
-        raw_drawings = page.get_cdrawings()
+        if raw_drawings is _UNSET:
+            raw_drawings = page.get_cdrawings()
+        elif raw_drawings is None:
+            return None
         if not raw_drawings:
             return ()
         paints = _PAINTS
@@ -894,8 +906,17 @@ def read_page_geometry(
     )
     annotations = read_page_annotations(page)
     strike_quads = strikeout_quads(annotations)
+    raw_drawings: Any = _UNSET
+    if not dense_vector_bypassed:
+        try:
+            raw_drawings = page.get_cdrawings() or ()
+        except Exception:
+            raw_drawings = None
     hidden_text_reasons = _detect_hidden_text_reasons(
-        page, blocks, dense_vector_bypassed=dense_vector_bypassed
+        page,
+        blocks,
+        dense_vector_bypassed=dense_vector_bypassed,
+        raw_drawings=raw_drawings,
     )
     # With small glyph heights on, raw boxes are ``size`` tall whatever the font
     # metrics say, so there is no oversized box to clamp.
@@ -1125,7 +1146,9 @@ def read_page_geometry(
 
     vector_figures: tuple[VectorFigureBlock, ...] = ()
     paths: tuple[DrawnPath, ...] | None = (
-        () if dense_vector_bypassed else read_drawn_paths(page)
+        ()
+        if dense_vector_bypassed
+        else read_drawn_paths(page, raw_drawings=raw_drawings)
     )
     if (dense_vector_bypassed or dense_images_bypassed) and collect_vector_figures:
         # bboxlog, text and image boxes share a zero-origin native frame.

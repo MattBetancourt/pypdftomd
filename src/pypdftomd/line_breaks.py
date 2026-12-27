@@ -27,7 +27,7 @@ _ADDRESS = re.compile(
     [a-z][a-z0-9+.-]*://            # URL with a scheme
     | \bwww\.
     | \w@\w                         # email address
-    | (?:[\w-]+\.)+[a-z]{2,}/       # host name with a path
+    | (?:[\w-]++\.)++[a-z]{2,}/       # host name with a path
     | \b10\.\d{4,9}/                # DOI
     | ^\W*?(?:~|\.{1,2}|\b[a-z]:)?[/\\]+\w  # rooted or relative path
     | /.*\.[a-z][a-z0-9]{0,4}\W*$   # path to a file with an extension

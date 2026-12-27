@@ -215,6 +215,8 @@ def without_overprint_rawdict_copies(
         if not origin or len(origin) < 2:
             return False
         ox, oy = float(origin[0]), float(origin[1])
+        if not (math.isfinite(ox) and math.isfinite(oy)):
+            return False
         font = str(span.get("font", ""))
         size = float(span.get("size", 0.0))
         key = (font, round(size, 2), text)
