@@ -19,6 +19,10 @@ from pypdftomd.code_blocks import (
 from pypdftomd.contents_page import looks_like_toc_entry
 from pypdftomd.geometry import BBox, bbox_union
 from pypdftomd.glyphs import (
+    SUB_CLOSE,
+    SUB_OPEN,
+    SUP_CLOSE,
+    SUP_OPEN,
     render_script_markup,
     replace_last_visible,
     strip_script_markup,
@@ -939,7 +943,12 @@ def _render_flow_page(
                             _flush_code()
                         active_code_group = code_group
                         code_entries.append(row_words)
-                    code_pending.update(owned)
+                        code_pending.update(
+                            (occurrence, word.id)
+                            for word in row_words
+                            if (occurrence, word.id) in owned
+                        )
+                    code_pending.update(owned - emitted)
                     atomic_emitted.add(occurrence)
                     continue
                 _flush(reset_list=True)
@@ -1325,6 +1334,58 @@ def _draws_without_text(geometry: PageGeometry) -> bool:
     )
 
 
+_SCRIPT_MARKER_PAIRS: dict[str, str] = {
+    SUP_OPEN: SUP_CLOSE,
+    SUB_OPEN: SUB_CLOSE,
+}
+_SCRIPT_CLOSE_TO_OPEN: dict[str, str] = {
+    SUP_CLOSE: SUP_OPEN,
+    SUB_CLOSE: SUB_OPEN,
+}
+_SCRIPT_MARKERS: frozenset[str] = frozenset(_SCRIPT_MARKER_PAIRS) | frozenset(
+    _SCRIPT_CLOSE_TO_OPEN
+)
+
+
+def _balance_script_bounds(text: str, start: int, end: int) -> tuple[int, int] | None:
+    """Adjust ``(start, end)`` so ``text[start:end]`` has no unbalanced script markers."""
+    stack: list[tuple[str, int]] = []
+    unmatched_closers: list[tuple[str, int]] = []
+    for idx in range(start, end):
+        ch = text[idx]
+        if ch in _SCRIPT_MARKER_PAIRS:
+            stack.append((ch, idx))
+        elif ch in _SCRIPT_CLOSE_TO_OPEN:
+            expected_open = _SCRIPT_CLOSE_TO_OPEN[ch]
+            if stack and stack[-1][0] == expected_open:
+                stack.pop()
+            else:
+                unmatched_closers.append((ch, idx))
+
+    if unmatched_closers:
+        closer, closer_idx = unmatched_closers[0]
+        opener = _SCRIPT_CLOSE_TO_OPEN[closer]
+        open_idx = text.rfind(opener, 0, start)
+        if open_idx != -1 and all(
+            ch in _SCRIPT_MARKERS for ch in text[open_idx + 1 : start]
+        ):
+            start = open_idx
+        else:
+            end = min(end, closer_idx)
+
+    for opener, open_idx in reversed(stack):
+        if open_idx >= end:
+            continue
+        closer = _SCRIPT_MARKER_PAIRS[opener]
+        close_idx = text.find(closer, end)
+        if close_idx != -1 and all(ch in _SCRIPT_MARKERS for ch in text[end:close_idx]):
+            end = close_idx + 1
+        else:
+            end = open_idx
+
+    return (start, end) if start < end else None
+
+
 def _word_struck_bounds(word: Word, geometry: PageGeometry) -> tuple[int, int] | None:
     """Return ``(start, end)`` slice of struck-out characters in ``word``, or ``None``."""
     flags = [
@@ -1348,10 +1409,15 @@ def _word_struck_bounds(word: Word, geometry: PageGeometry) -> tuple[int, int] |
     if total == 0 or struck * 2 < total:
         return None
     text = _word_text(word)
-    if len(flags) != len(text):
+    visible_indices = [i for i, ch in enumerate(text) if ch not in _SCRIPT_MARKERS]
+    if len(flags) != len(visible_indices):
         return (0, len(text))
-    start = next(i for i, f in enumerate(flags) if f)
-    end = len(flags) - next(i for i, f in enumerate(reversed(flags)) if f)
+    first_struck = next(i for i, f in enumerate(flags) if f)
+    last_struck = len(flags) - 1 - next(i for i, f in enumerate(reversed(flags)) if f)
+    start = visible_indices[first_struck]
+    end = visible_indices[last_struck] + 1
+    if len(visible_indices) != len(text):
+        return _balance_script_bounds(text, start, end)
     return (start, end) if start < end else None
 
 
@@ -1444,9 +1510,9 @@ def _apply_strikeout_markup(
                     join = line_join(prev_token, tail_token, line_breaks)
                     if join is LineJoin.DROP_HYPHEN:
                         head = replace_last_visible(prev_text, "")
-                    elif join is LineJoin.KEEP_HYPHEN and prev_text.endswith(
-                        SOFT_HYPHEN
-                    ):
+                    elif join is LineJoin.KEEP_HYPHEN and strip_script_markup(
+                        prev_text
+                    ).endswith(SOFT_HYPHEN):
                         head = replace_last_visible(prev_text, "-")
                     elif join is LineJoin.KEEP_HYPHEN:
                         head = prev_text
