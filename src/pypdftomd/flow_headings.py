@@ -761,7 +761,7 @@ def _is_run_in(text: str) -> bool:
         return False
     words = len(after.split())
     return (words >= _RUN_IN_MIN_HYPHEN_WORDS and ends_with_hyphen(stripped)) or (
-        words >= _RUN_IN_MIN_WORDS and len(stripped) > _RUN_IN_MIN_CHARS
+        words >= _RUN_IN_MIN_WORDS and visible_length(stripped) > _RUN_IN_MIN_CHARS
     )
 
 
@@ -1829,7 +1829,7 @@ def classify_flow_headings(
                 all_bold=entry.all_bold,
                 all_italic=entry.all_italic,
                 is_row_text=False,
-                word_ids=tuple(piece.word_id for piece in entry.pieces),
+                word_ids=tuple(dict.fromkeys(piece.word_id for piece in entry.pieces)),
                 tier=_match_tier(entry.heading_size, tiers),
                 line=lines[(leaf_no, position)],
                 members=tuple(

@@ -1474,7 +1474,7 @@ class SidebarHeadingAccumulator:
         return (
             min(word_count, _MAX_RECORDED_WORDS),
             flags,
-            len(text),
+            visible_length(text),
             dominant,
             face_id,
             slot,
