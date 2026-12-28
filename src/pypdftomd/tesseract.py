@@ -153,7 +153,6 @@ _TESSERACT_BINARY_MISSING_MESSAGE = (
     "If tesseract is installed but not on PATH, set TESSERACT_CMD to the full "
     "path of the tesseract executable."
 )
-_TESSERACT_NOT_FOUND_MESSAGE = _TESSERACT_BINARY_MISSING_MESSAGE
 _RAPID_BACKEND_MISSING_MESSAGE = (
     "Rapid OCR backend unavailable: rapidocr, onnxruntime, or opencv-python-headless is "
     "not installed.\n"

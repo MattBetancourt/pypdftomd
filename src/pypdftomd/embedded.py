@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -13,12 +13,19 @@ if TYPE_CHECKING:
     from pypdftomd.page_model import SequenceHeading, SidebarHeading, TableGrid
 
 from pypdftomd.concurrency import parallel_process_pages
+from pypdftomd.content_streams import ContentStreamCheck, MessageMark
 from pypdftomd.font_semantics import DocumentFontCache
-from pypdftomd.fontstats import (
-    extract_document_font_stats,
-    extract_document_statistics,
+from pypdftomd.fontstats import extract_document_statistics
+from pypdftomd.line_breaks import (
+    NO_LINE_BREAK_EVIDENCE,
+    LineBreakAccumulator,
+    LineBreakEvidence,
 )
-from pypdftomd.markers import EMBEDDED_EXTRACTION_FAILED_WARNING
+from pypdftomd.markers import (
+    DAMAGED_PAGE_WARNING,
+    EMBEDDED_EXTRACTION_FAILED_WARNING,
+    has_marker_line,
+)
 from pypdftomd.metadata import (
     format_pages,
     get_pdf_metadata,
@@ -37,6 +44,8 @@ from pypdftomd.types import PageResult, ProgressCallback
 
 logger = logging.getLogger(__name__)
 
+_DAMAGED_PAGE_PREFIX = DAMAGED_PAGE_WARNING[: DAMAGED_PAGE_WARNING.index("{")]
+
 
 @dataclass(eq=False)
 class _PageWithTables(PageResult):
@@ -47,6 +56,18 @@ class _PageWithTables(PageResult):
     """
 
     tables: tuple[TableGrid, ...] = ()
+
+
+def mark_damaged_page(page: PageResult) -> PageResult:
+    """Return ``page`` with the ``damaged_page`` marker first in its text, once."""
+    if has_marker_line(page.text, _DAMAGED_PAGE_PREFIX):
+        return page
+    marker = DAMAGED_PAGE_WARNING.format(page_number=page.page_number)
+    return replace(
+        page,
+        text=f"{marker}\n\n{page.text}" if page.text else marker,
+        warnings=page.warnings | {"damaged_page"},
+    )
 
 
 def process_embedded_chunk(
@@ -64,6 +85,7 @@ def process_embedded_chunk(
     sidebar_headings: frozenset[SidebarHeading] = frozenset(),
     furniture: FurnitureKeys | None = None,
     emit_unmapped_fallback: bool = True,
+    line_breaks: LineBreakEvidence | None = None,
 ) -> list[PageResult]:
     """Worker function to extract embedded text and images from a chunk of pages.
 
@@ -76,7 +98,8 @@ def process_embedded_chunk(
     displaced-sidebar labels. ``furniture`` is the extraction's running-header
     repetition map over all pages, built once by the caller and shared by
     every chunk; when omitted, this chunk reads it once from its own open
-    document.
+    document. ``line_breaks`` is the all-pages word evidence for line-end
+    hyphens, handled the same way; fast mode joins no words and reads none.
 
     A page whose structured-text read or render raises propagates only a
     per-page ``embedded_extraction_failed`` marker; surviving pages are still
@@ -94,8 +117,9 @@ def process_embedded_chunk(
     """
     import pymupdf as fitz  # pymupdf is canonical; fitz is the deprecated alias
 
+    font_stats: DocumentFontStats
     if fast or base_size is None or heading_tiers is None:
-        font_stats: DocumentFontStats = DocumentFontStats(10.0, ())
+        font_stats = DocumentFontStats(10.0, ())
     else:
         font_stats = DocumentFontStats(
             base_size,
@@ -110,8 +134,16 @@ def process_embedded_chunk(
     doc = fitz.open(str(pdf_path))
     with doc:
         font_cache = DocumentFontCache()
-        if furniture is None:
-            furniture = scan_document_furniture(doc)
+        damage = ContentStreamCheck(doc, pdf_path)
+        breaks = LineBreakAccumulator() if line_breaks is None and not fast else None
+        if furniture is None or breaks is not None:
+            scanned = scan_document_furniture(doc, breaks)
+            furniture = scanned if furniture is None else furniture
+        if breaks is not None:
+            line_breaks = NO_LINE_BREAK_EVIDENCE if breaks.failed else breaks.finish()
+        font_stats = replace(
+            font_stats, line_breaks=line_breaks or NO_LINE_BREAK_EVIDENCE
+        )
         selected_pages = page_numbers or list(range(1, len(doc) + 1))
         for page_number in selected_pages:
             page = None
@@ -119,6 +151,7 @@ def process_embedded_chunk(
             image_context = None
             page_tables: list[TableGrid] = []
             try:
+                mark = MessageMark()
                 page = doc[page_number - 1]
                 analysis = analyze_page(
                     page,
@@ -140,15 +173,18 @@ def process_embedded_chunk(
                     if images_output is not None
                     else None
                 )
-                pages.append(
-                    render_page(
-                        analysis,
-                        font_stats,
-                        fast=fast,
-                        image_context=image_context,
-                        tables=page_tables,
-                    )
+                result = render_page(
+                    analysis,
+                    font_stats,
+                    fast=fast,
+                    image_context=image_context,
+                    tables=page_tables,
                 )
+                # A syntax error always leaves a message, so a page that left
+                # none needs no second parse.
+                if damage.is_damaged(page, parse=bool(mark.new())):
+                    result = mark_damaged_page(result)
+                pages.append(result)
                 if tables is not None:
                     tables.extend((page_number, table) for table in page_tables)
             except Exception as exc:
@@ -210,38 +246,23 @@ def collected_tables(
     ]
 
 
-def document_font_stats(
-    pdf_path: Path, page_numbers: list[int]
-) -> tuple[float, list[list[float]]]:
-    """Return the selected pages' body size and heading tiers for rendering.
-
-    A failed pre-pass degrades to the default body font size with no tiers.
-    """
-    try:
-        import pymupdf as fitz
-
-        with fitz.open(str(pdf_path)) as d:
-            return extract_document_font_stats(d, page_numbers)
-    except Exception as exc:
-        emit_warning(
-            logger,
-            f"Document font statistics calculation failed for {pdf_path}; "
-            f"degrading to default body font size: {exc}",
-        )
-        return 10.0, []
-
-
-def document_furniture_keys(pdf_path: Path) -> FurnitureKeys:
+def document_furniture_keys(
+    pdf_path: Path, line_breaks: LineBreakAccumulator | None = None
+) -> FurnitureKeys:
     """Return the all-pages running-furniture map from one read of the file.
 
     A failed read degrades to an empty map: every line is kept.
+    ``line_breaks``, when given, collects the pages' words from the same read
+    and is marked ``failed`` when any page or the read fails.
     """
     try:
         import pymupdf as fitz
 
         with fitz.open(str(pdf_path)) as d:
-            return scan_document_furniture(d)
+            return scan_document_furniture(d, line_breaks)
     except Exception as exc:
+        if line_breaks is not None:
+            line_breaks.failed = True
         emit_warning(
             logger,
             f"Running-furniture scan failed for {pdf_path}; keeping all lines: {exc}",
@@ -254,17 +275,18 @@ def _document_statistics(
     page_numbers: list[int],
     *,
     on_progress: ProgressCallback | None = None,
-) -> tuple[DocumentFontStats, FurnitureKeys | None]:
-    """Return the selected pages' font statistics and, when free, furniture keys.
+) -> tuple[DocumentFontStats, FurnitureKeys | None, LineBreakEvidence | None]:
+    """Return the selected pages' font statistics and, when free, the all-pages evidence.
 
     The pre-pass reads larger-axis sizes (one ``get_texttrace`` per page) for
     the displaced-sidebar rule, only for a document whose trace-free stream
-    could yield a sidebar label (``may_have_sidebar_headings``). A failed pre-pass degrades to the default body
+    could yield a sidebar label (``SidebarPreCheck``). A failed pre-pass degrades to the default body
     font size with no tiers and no sequences.
 
     When the selection covers every page, the same read also yields the
-    running-furniture map. A selection of fewer pages cannot (the map scores
-    against all pages), so the map is ``None`` and the caller reads it once.
+    running-furniture map and the line-end hyphens' word evidence. A selection
+    of fewer pages cannot (both cover all pages), so they are ``None`` and the
+    caller reads them once.
     """
     try:
         import pymupdf as fitz
@@ -272,9 +294,10 @@ def _document_statistics(
         with fitz.open(str(pdf_path)) as d:
             accumulator = (
                 FurnitureAccumulator()
-                if sorted(set(page_numbers)) == list(range(1, len(d) + 1))
+                if list(page_numbers) == list(range(1, len(d) + 1))
                 else None
             )
+            breaks = LineBreakAccumulator() if accumulator is not None else None
             stats = extract_document_statistics(
                 d,
                 page_numbers,
@@ -282,6 +305,7 @@ def _document_statistics(
                 gate_axis_sizes=True,
                 on_progress=on_progress,
                 furniture=accumulator,
+                line_breaks=breaks,
             )
             keys: FurnitureKeys | None = None
             if accumulator is not None and not accumulator.failed:
@@ -293,14 +317,17 @@ def _document_statistics(
                         f"Running-furniture map failed for {pdf_path}; "
                         f"re-reading it: {exc}",
                     )
-            return stats, keys
+            evidence = (
+                breaks.finish() if breaks is not None and not breaks.failed else None
+            )
+            return stats, keys, evidence
     except Exception as exc:
         emit_warning(
             logger,
             f"Document font statistics calculation failed for {pdf_path}; "
             f"degrading to default body font size: {exc}",
         )
-        return DocumentFontStats(10.0, ()), None
+        return DocumentFontStats(10.0, ()), None, None
 
 
 def extract_embedded_pages(
@@ -365,8 +392,11 @@ def read_embedded_pages(
     sidebar_headings: frozenset[SidebarHeading] = frozenset()
     # Precompute document-wide font statistics once before dispatching chunks.
     furniture: FurnitureKeys | None = None
-    if not fast:
-        stats, furniture = _document_statistics(
+    line_breaks: LineBreakEvidence | None = None
+    if fast:
+        line_breaks = NO_LINE_BREAK_EVIDENCE
+    else:
+        stats, furniture, line_breaks = _document_statistics(
             pdf_path, page_numbers, on_progress=on_progress
         )
         base_size = stats.base_size
@@ -376,8 +406,12 @@ def read_embedded_pages(
         heading_base_size = stats.heading_base_size
         sidebar_headings = stats.sidebar_headings
 
-    if furniture is None:
-        furniture = document_furniture_keys(pdf_path)
+    if furniture is None or line_breaks is None:
+        breaks = LineBreakAccumulator() if line_breaks is None else None
+        keys = document_furniture_keys(pdf_path, breaks)
+        furniture = keys if furniture is None else furniture
+        if breaks is not None:
+            line_breaks = NO_LINE_BREAK_EVIDENCE if breaks.failed else breaks.finish()
 
     extract_progress = (
         (lambda done, total: on_progress("extract", done, total))
@@ -394,6 +428,7 @@ def read_embedded_pages(
         "heading_base_size": heading_base_size,
         "sidebar_headings": sidebar_headings,
         "furniture": furniture,
+        "line_breaks": line_breaks,
         "fast": fast,
         "emit_unmapped_fallback": emit_unmapped_fallback,
     }
@@ -444,8 +479,8 @@ def extract_embedded_text(
 
 __all__ = [
     "collected_tables",
-    "document_font_stats",
     "document_furniture_keys",
+    "mark_damaged_page",
     "process_embedded_chunk",
     "extract_embedded_pages",
     "extract_embedded_text",

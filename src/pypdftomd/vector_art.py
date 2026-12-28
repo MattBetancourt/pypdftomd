@@ -48,6 +48,7 @@ class DenseArtworkScan:
     dense_vector: bool
     dense_images: bool
     has_images: bool
+    has_shading: bool = False
 
 
 def is_dense_vector_page(page: Any, *, op_cap: int = DEFAULT_VECTOR_OP_CAP) -> bool:
@@ -214,10 +215,15 @@ def scan_dense_artwork(
             self.image_ops = 0
             self.vector_tripped = False
             self.image_tripped = False
+            self.shaded = False
             self.use_virtual_fill_path()
             self.use_virtual_stroke_path()
             self.use_virtual_fill_image()
             self.use_virtual_fill_image_mask()
+            self.use_virtual_fill_shade()
+
+        def fill_shade(self, *_args: Any) -> None:
+            self.shaded = True
 
         def fill_path(self, *_args: Any) -> None:
             self.vector_ops += 1
@@ -280,6 +286,7 @@ def scan_dense_artwork(
         dense_vector=dense_vector,
         dense_images=dense_images,
         has_images=has_images,
+        has_shading=device.shaded,
     )
 
 

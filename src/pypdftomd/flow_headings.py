@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Final
 
 from pypdftomd.fontstats import is_purely_numeric
 from pypdftomd.geometry import bbox_union
+from pypdftomd.glyphs import strip_script_markup, visible_length
 from pypdftomd.heading_sequences import (
     SequenceItem,
     dominant_font,
@@ -39,12 +40,18 @@ from pypdftomd.heading_veto import (
     is_structural_line,
     is_vetoed_heading,
 )
+from pypdftomd.line_breaks import (
+    LineBreakEvidence,
+    ends_with_hyphen,
+    ends_with_word_break,
+)
 from pypdftomd.links import (
     join_inline,
     joined_inline,
     strip_inline,
     word_inline,
 )
+from pypdftomd.list_items import confirmed_runs, ordered_marker
 from pypdftomd.page_model import (
     FlowAtomic,
     InlineText,
@@ -55,8 +62,8 @@ from pypdftomd.paragraphs import (
     SIZE_MISMATCH_PT,
     ParagraphLine,
     continues_paragraph,
-    leaf_extents,
-    visual_paragraph_line,
+    join_wrapped_lines,
+    paragraph_lines,
     word_paragraph_line,
 )
 from pypdftomd.row_text import (
@@ -192,9 +199,6 @@ _MONOSPACE_NAME_PARTS: Final = (
 )
 _LIST_BULLETS: Final = "•·◦▪▸▶●○■□\uf0b7-–—"
 _DECIMAL_LIST_RE: Final = re.compile(r"^[0-9]{1,3}[.)]\s+")
-_ORDERED_MARKER_RE: Final = re.compile(
-    r"^(?:\(([A-Za-z]+)\)|([A-Za-z]{1,7})[.)])\s+(\S.*)$", re.DOTALL
-)
 _BARE_CAPTION_ANCHOR_RE: Final = re.compile(
     r"^(?:figure|figures|fig\.?|diagram|table|tables|tab\.?|chart|plate|photo|scheme|listing|algorithm)"
     r"\s+(?:\d+[a-z]?|(?-i:[IVXLC]+))\.?$",
@@ -202,30 +206,6 @@ _BARE_CAPTION_ANCHOR_RE: Final = re.compile(
 )
 _CAPTION_CELL_MIN_EXTENT_PT: Final = 8.0
 _CAPTION_CELL_TOLERANCE_PT: Final = 2.0
-
-
-@dataclass(frozen=True, slots=True)
-class HeadingNomination:
-    """One actual pre-cap nomination and its original source-ID population."""
-
-    key: tuple[int, ...]
-    tier: int
-    source_line_ids: frozenset[int]
-    size: float
-    size_exempt: bool
-    kept: bool
-
-
-@dataclass(frozen=True, slots=True)
-class HeadingPopulations:
-    """Actual cap inputs before wrapped merging, recorded by the classifier."""
-
-    denominator: frozenset[int]
-    overall: frozenset[int]
-    per_tier: tuple[tuple[int, frozenset[int]], ...]
-    activated: bool
-    tripped: bool
-    nominations: tuple[HeadingNomination, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -249,7 +229,6 @@ class FlowHeadings:
     row_tiers: dict[tuple[int, int, int], int]
     word_ids: dict[tuple[int, int], frozenset[int]]
     lines: dict[tuple[int, int], ParagraphLine]
-    populations: HeadingPopulations | None = None
     row_bypasses: tuple[tuple[tuple[int, int, int], str], ...] = ()
     members: dict[tuple[int, int], frozenset[tuple[int, int]]] = field(
         default_factory=dict
@@ -369,6 +348,7 @@ def _caption_unit(
     threshold: float | None,
     *,
     allow_wrap: bool,
+    line_breaks: LineBreakEvidence,
 ) -> tuple[CaptionUnit, tuple[tuple[int, ...], ...]]:
     """Select a contiguous 2–3 line body-bold ``Diagram `` caption run.
 
@@ -416,7 +396,7 @@ def _caption_unit(
     text = candidates[chosen[0]].text.strip()
     inline = strip_inline(candidates[chosen[0]].inline)
     for key in chosen[1:]:
-        text = _join_texts(text, candidates[key].text.strip())
+        text = join_wrapped_lines(text, candidates[key].text.strip(), line_breaks)
         inline = joined_inline(inline, candidates[key].inline, text)
     return (
         CaptionUnit(
@@ -780,14 +760,9 @@ def _is_run_in(text: str) -> bool:
     if not (after[:1].isascii() and after[:1].isupper()):
         return False
     words = len(after.split())
-    return (words >= _RUN_IN_MIN_HYPHEN_WORDS and stripped.endswith("-")) or (
-        words >= _RUN_IN_MIN_WORDS and len(stripped) > _RUN_IN_MIN_CHARS
+    return (words >= _RUN_IN_MIN_HYPHEN_WORDS and ends_with_hyphen(stripped)) or (
+        words >= _RUN_IN_MIN_WORDS and visible_length(stripped) > _RUN_IN_MIN_CHARS
     )
-
-
-def _ends_hyphenated(text: str) -> bool:
-    tail = text.rstrip()
-    return tail.endswith("-") and len(tail) >= 2 and tail[-2].isalpha()
 
 
 def _ends_sentence_final(text: str) -> bool:
@@ -796,7 +771,7 @@ def _ends_sentence_final(text: str) -> bool:
 
 
 def _alpha_share(text: str) -> float:
-    body = re.sub(r"\s+", "", text)
+    body = re.sub(r"\s+", "", strip_script_markup(text))
     if not body:
         return 0.0
     return sum(1 for char in body if char.isalpha()) / len(body)
@@ -823,7 +798,6 @@ def _breaks(current: _Candidate, neighbour: _Candidate | None) -> bool:
 def _bold_candidate(
     index: FlowIndex,
     candidate: _Candidate,
-    previous: _Candidate | None,
     following: _Candidate | None,
     *,
     open_line: _Candidate | None,
@@ -842,7 +816,7 @@ def _bold_candidate(
     text = candidate.text.strip()
     if candidate.assembled_row and list_member:
         return False
-    if not text or len(text) > _BOLD_MAX_CHARS:
+    if not text or visible_length(text) > _BOLD_MAX_CHARS:
         return False
     if _is_caption(text) or _is_attribution(text):
         return False
@@ -853,7 +827,7 @@ def _bold_candidate(
         return False
     if _is_run_in(text):
         return False
-    if text[:1].islower():
+    if strip_script_markup(text)[:1].islower():
         return False
     if _alpha_share(text) < _ALPHA_SHARE:
         return False
@@ -1068,7 +1042,7 @@ def _joins_heading_run(
             )
             and _joins_sized_heading(head, tail, base_size, has_sized_tier, run)
             and (
-                tail.text.lstrip()[:1].islower()
+                strip_script_markup(tail.text).lstrip()[:1].islower()
                 or not _has_sub_gate_level(head, base_size, has_sized_tier)
             )
             and (_mergeable(head, tail, base_size, has_sized_tier, run))
@@ -1080,7 +1054,7 @@ def _joins_heading_run(
         return False
     if head.all_italic != tail.all_italic:
         return False
-    if not tail.text.lstrip()[:1].islower():
+    if not strip_script_markup(tail.text).lstrip()[:1].islower():
         return False
     if head.text.rstrip().endswith((".", ":", ";", "!", "?")):
         return False
@@ -1098,6 +1072,7 @@ def _absorb_continuations(
     nominated: dict[tuple[int, int], int],
     base_size: float,
     has_sized_tier: bool,
+    line_breaks: LineBreakEvidence,
 ) -> dict[tuple[int, int], int]:
     """Nominate lowercase bold continuations at their heading's tier.
 
@@ -1124,7 +1099,7 @@ def _absorb_continuations(
                 )
             )
             run = (
-                _join_texts(run, candidate.text.strip())
+                join_wrapped_lines(run, candidate.text.strip(), line_breaks)
                 if continues
                 else candidate.text.strip()
             )
@@ -1137,7 +1112,7 @@ def _absorb_continuations(
             sized=True,
         ):
             absorbed[key] = absorbed[above]
-            run = _join_texts(run, candidate.text.strip())
+            run = join_wrapped_lines(run, candidate.text.strip(), line_breaks)
     return absorbed
 
 
@@ -1209,54 +1184,6 @@ def _has_list_marker(text: str) -> bool:
     )
 
 
-def _roman_value(text: str) -> int | None:
-    """Parse a roman numeral (including permissive subtractive forms) to an integer."""
-    total = previous = 0
-    for char in reversed(text.lower()):
-        value = {
-            "i": 1,
-            "v": 5,
-            "x": 10,
-            "l": 50,
-            "c": 100,
-            "d": 500,
-            "m": 1000,
-        }.get(char)
-        if value is None:
-            return None
-        if value < previous:
-            total -= value
-        else:
-            total += value
-            previous = value
-    return total if total > 0 else None
-
-
-def _ordered_marker(text: str) -> list[tuple[str, int]]:
-    """Split a leading ordered-list marker into its candidate ``(kind, value)`` pairs."""
-    match = _ORDERED_MARKER_RE.match(text.lstrip())
-    if match is None:
-        return []
-    body = match[1] or match[2]
-    case = "lower" if body.islower() else "upper" if body.isupper() else "mixed"
-    interpretations: list[tuple[str, int]] = []
-    if len(body) == 1:
-        interpretations.append(("alpha-" + case, ord(body.lower()) - ord("a") + 1))
-    number = _roman_value(body) if case != "mixed" else None
-    if number is not None:
-        interpretations.append(("roman-" + case, number))
-    return interpretations
-
-
-@dataclass(slots=True)
-class _OrderedRun:
-    kind: str
-    next_value: int
-    indent: float
-    last: int
-    members: list[int]
-
-
 def _ordered_list_rows(rows: Sequence[_Candidate]) -> set[int]:
     """Identify ordered-list rows within one atomic row-text occurrence.
 
@@ -1264,32 +1191,16 @@ def _ordered_list_rows(rows: Sequence[_Candidate]) -> set[int]:
     differences of absolute x positions retain the exact 8pt tolerance.
     Bypasses retain the existing local barrier semantics.
     """
-    runs: list[_OrderedRun] = []
     confirmed: set[int] = set()
+    markers: list[tuple[int, float, list[tuple[str, int]]]] = []
     for position, row in enumerate(rows):
         if row.bypass_reason is not None:
-            confirmed.update(
-                i for run in runs if len(run.members) >= 2 for i in run.members
-            )
-            runs = []
+            confirmed |= confirmed_runs(markers)
+            markers = []
             continue
-        interpretations = _ordered_marker(row.text)
-        for run in reversed(runs):
-            if (
-                position - run.last <= 12
-                and abs(run.indent - row.bbox[0]) <= 8.0
-                and (run.kind, run.next_value) in interpretations
-            ):
-                run.members.append(row.row)
-                run.next_value += 1
-                run.last = position
-                break
-        else:
-            start = next((kind for kind, value in interpretations if value == 1), None)
-            if start is not None:
-                runs.append(_OrderedRun(start, 2, row.bbox[0], position, [row.row]))
-    confirmed.update(i for run in runs if len(run.members) >= 2 for i in run.members)
-    return confirmed
+        markers.append((position, row.bbox[0], ordered_marker(row.text)))
+    confirmed |= confirmed_runs(markers)
+    return {rows[position].row for position in confirmed}
 
 
 def _continues_list(previous: _Candidate, current: _Candidate) -> bool:
@@ -1326,6 +1237,8 @@ def _fragment_candidate(
     if not text:
         return None
     spans = _fragment_spans(index, words)
+    if any(span.form_widget_id is not None for span in spans):
+        eligible = False
     paragraph = _paragraph_line(index, words, extent)
     size = paragraph.size
     if spans:
@@ -1438,11 +1351,11 @@ def _peer_joins(line: Sequence[_PeerItem], item: _PeerItem) -> bool:
     gap = item.x - (last.x + last.width)
     if (
         gap > max(max(item.size, last.size) * _PEER_VOID_FACTOR, _PEER_VOID_MIN_PT)
-        and item.text[:1].isalpha()
+        and strip_script_markup(item.text)[:1].isalpha()
         and _peer_wordy(item.text, 3, 10)
         and _peer_wordy(" ".join(member.text for member in line), 2, 8)
         and (
-            item.text[:1].islower()
+            strip_script_markup(item.text)[:1].islower()
             or (all(member.bold for member in line) and not item.bold)
         )
     ):
@@ -1615,7 +1528,6 @@ def _sequence_items(index: FlowIndex, candidate: _Candidate) -> list[SequenceIte
 def _in_heading_sequence(
     index: FlowIndex,
     candidate: _Candidate,
-    previous: _Candidate | None,
     following: _Candidate | None,
     *,
     open_line: _Candidate | None,
@@ -1625,7 +1537,7 @@ def _in_heading_sequence(
 ) -> bool:
     """Whether a document numbering hierarchy supports this line as a heading.
 
-    Checks :func:`~pypdftomd.heading_sequences.find_heading_sequences`
+    Checks :class:`~pypdftomd.heading_sequences.HeadingSequenceAccumulator`
     alongside local vetoes and surrounding paragraph breaks. List members and
     chart-region rows are excluded from numbered-sequence promotion.
     """
@@ -1774,7 +1686,6 @@ def _nominate(
     if _bold_candidate(
         index,
         candidate,
-        previous,
         following,
         open_line=open_line,
         base_size=base_size,
@@ -1785,7 +1696,6 @@ def _nominate(
     if _in_heading_sequence(
         index,
         candidate,
-        previous,
         following,
         open_line=open_line,
         sequences=sequences,
@@ -1857,11 +1767,11 @@ def _keeps_size_level(candidate: _Candidate, open_line: _Candidate | None) -> bo
         return False
     if _continues_open_paragraph(candidate, open_line):
         return False
-    if len(text) > _HEADING_MAX_TEXT_CHARS:
+    if visible_length(text) > _HEADING_MAX_TEXT_CHARS:
         return False
     if _is_attribution(text):
         return False
-    return not ((". " in text or ": " in text) and text.endswith("-"))
+    return not ((". " in text or ": " in text) and ends_with_hyphen(text))
 
 
 def _continues_open_paragraph(
@@ -1870,8 +1780,8 @@ def _continues_open_paragraph(
     if open_line is None:
         return False
     text = candidate.text.strip()
-    starts_lower = text[:1].islower()
-    hyphen_wrap = _ends_hyphenated(open_line.text)
+    starts_lower = strip_script_markup(text)[:1].islower()
+    hyphen_wrap = ends_with_word_break(open_line.text)
     sentence_tail = (
         starts_lower
         and _ends_sentence_final(text)
@@ -1902,12 +1812,11 @@ def classify_flow_headings(
     tiers = [list(tier) for tier in font_stats.heading_tiers]
     index = build_flow_index(analysis)
     visual = visual if visual is not None else build_visual_layout(analysis, flow)
+    lines = paragraph_lines(analysis, flow, visual=visual)
     candidates: dict[tuple[int, int], _Candidate] = {}
-    for leaf_no, (leaf, extent) in enumerate(
-        zip(visual.leaves, leaf_extents(visual), strict=True)
-    ):
+    for leaf_no, leaf in enumerate(visual.leaves):
         for position, entry in enumerate(leaf.entries):
-            if not isinstance(entry, VisualLine):
+            if not isinstance(entry, VisualLine) or entry.all_monospace:
                 continue
             candidate = _Candidate(
                 leaf=leaf_no,
@@ -1920,16 +1829,15 @@ def classify_flow_headings(
                 all_bold=entry.all_bold,
                 all_italic=entry.all_italic,
                 is_row_text=False,
-                word_ids=tuple(piece.word_id for piece in entry.pieces),
+                word_ids=tuple(dict.fromkeys(piece.word_id for piece in entry.pieces)),
                 tier=_match_tier(entry.heading_size, tiers),
-                line=visual_paragraph_line(entry, extent),
+                line=lines[(leaf_no, position)],
                 members=tuple(
                     (piece.occurrence, piece.word_id) for piece in entry.pieces
                 ),
                 axis_size=entry.axis_size or entry.heading_size,
             )
             candidates[(leaf_no, position)] = candidate
-    lines = {key: candidate.line for key, candidate in candidates.items()}
     rows = _row_text_candidates(analysis, index, visual, tiers)
     by_entry: dict[tuple[int, int], list[int]] = {}
     for _, position_row in rows.items():
@@ -1978,6 +1886,7 @@ def classify_flow_headings(
             isolation,
             font_stats.caption_paragraph_threshold,
             allow_wrap=key not in attempted,
+            line_breaks=font_stats.line_breaks,
         )
         caption_units.append(unit)
         caption_keys.update(unit.keys)
@@ -2058,6 +1967,7 @@ def classify_flow_headings(
                 isolation,
                 font_stats.caption_paragraph_threshold,
                 allow_wrap=key not in attempted,
+                line_breaks=font_stats.line_breaks,
             )
             caption_units.append(unit)
             caption_keys.update(unit.keys)
@@ -2105,7 +2015,7 @@ def classify_flow_headings(
             list_lines.pop(group, None)
         else:
             list_lines[group] = candidate
-    kept, populations = _apply_density_caps(
+    kept = _apply_density_caps(
         every, nominated, frozenset(cap_exempt), font_stats.base_size
     )
     kept = _suppress_after_contents_marker(every, kept)
@@ -2125,21 +2035,24 @@ def classify_flow_headings(
         fragment_kept,
         font_stats.base_size,
         _size_tier_count(tiers, font_stats.base_size) > 0,
+        font_stats.line_breaks,
     )
     merged = _merge_wrapped(
         candidates,
         fragment_kept,
         font_stats.base_size,
         _size_tier_count(tiers, font_stats.base_size) > 0,
+        font_stats.line_breaks,
     )
-    texts, word_ids, members, inlines = _merged_text(candidates, fragment_kept, merged)
+    texts, word_ids, members, inlines = _merged_text(
+        candidates, fragment_kept, merged, font_stats.line_breaks
+    )
     return FlowHeadings(
         merged,
         texts,
         row_kept,
         word_ids,
         lines,
-        populations,
         tuple(
             (key, candidate.bypass_reason)
             for key, candidate in rows.items()
@@ -2156,7 +2069,7 @@ def _apply_density_caps(
     nominated: dict[tuple[int, ...], int],
     exempt: frozenset[tuple[int, ...]],
     base_size: float,
-) -> tuple[dict[tuple[int, ...], int], HeadingPopulations]:
+) -> dict[tuple[int, ...], int]:
     """Demote body-size nominations on a page whose heading share is too high.
 
     ``exempt`` holds bold-path and sidebar nominations, which are not
@@ -2187,25 +2100,7 @@ def _apply_density_caps(
         or base_size <= 0
         or candidates[key].size >= 1.2 * base_size
     }
-    evidence = HeadingPopulations(
-        denominator,
-        frozenset(headed),
-        tuple((tier, frozenset(ids)) for tier, ids in sorted(per_tier.items())),
-        activated,
-        tripped,
-        tuple(
-            HeadingNomination(
-                key,
-                tier,
-                candidates[key].source_line_ids,
-                candidates[key].size,
-                base_size > 0 and candidates[key].size >= 1.2 * base_size,
-                key in kept,
-            )
-            for key, tier in nominated.items()
-        ),
-    )
-    return kept, evidence
+    return kept
 
 
 def _merge_wrapped(
@@ -2213,6 +2108,7 @@ def _merge_wrapped(
     nominated: dict[tuple[int, int], int],
     base_size: float,
     has_sized_tier: bool,
+    line_breaks: LineBreakEvidence,
 ) -> dict[tuple[int, int], int]:
     by_leaf: dict[int, list[int]] = {}
     for leaf_no, position in nominated:
@@ -2243,7 +2139,9 @@ def _merge_wrapped(
                     previous, current, base_size, has_sized_tier, accumulated
                 ):
                     break
-                accumulated = _join_texts(accumulated, current.text.strip())
+                accumulated = join_wrapped_lines(
+                    accumulated, current.text.strip(), line_breaks
+                )
                 words += len(current.text.split())
                 previous = current
                 expected += 1
@@ -2314,20 +2212,11 @@ def _merges_number_lead_in(leader: _Candidate, anchor: _Candidate) -> bool:
     return 0 <= gap <= _LEAD_IN_TAB_STOP_FACTOR * leader.size
 
 
-def _join_texts(first: str, second: str) -> str:
-    head = first.rstrip()
-    tail = second.strip()
-    lead = next((char for char in tail if char.isalpha()), "")
-    # Dehyphenate wrapped heading joins only before a lowercase continuation.
-    if head.endswith("-") and len(head) >= 2 and head[-2].isalnum() and lead.islower():
-        return f"{head[:-1]}{tail}"
-    return f"{head} {tail}"
-
-
 def _merged_text(
     candidates: dict[tuple[int, int], _Candidate],
     nominated: dict[tuple[int, int], int],
     merged: dict[tuple[int, int], int],
+    line_breaks: LineBreakEvidence,
 ) -> tuple[
     dict[tuple[int, int], str],
     dict[tuple[int, int], frozenset[int]],
@@ -2361,7 +2250,7 @@ def _merged_text(
                 break
             if key not in candidates:
                 break
-            text = _join_texts(text, candidates[key].text.strip())
+            text = join_wrapped_lines(text, candidates[key].text.strip(), line_breaks)
             inline = joined_inline(inline, candidates[key].inline, text)
             ids.update(candidates[key].word_ids)
             member_ids.update(candidates[key].members)

@@ -16,6 +16,7 @@ module neither transfers ownership nor reconstructs Unicode bidirectional text.
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Final
 
@@ -23,7 +24,7 @@ from pypdftomd.geometry import bbox_union, valid_bbox
 from pypdftomd.links import join_inline, word_inline
 from pypdftomd.page_model import FlowAtomic, FlowFragment, InlineText
 from pypdftomd.reading_order import terminal_results
-from pypdftomd.text_lines import is_bold_font, is_italic_font
+from pypdftomd.text_lines import WORD_GAP_EM, is_bold_font, is_italic_font
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -125,6 +126,7 @@ class VisualLine:
     contributions: tuple[SpanContribution, ...]
     size_is_estimated: bool = False
     axis_size: float = 0.0
+    all_monospace: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -332,6 +334,33 @@ def _items(
     return items
 
 
+_MONOSPACE_NAME_PARTS: Final = (
+    "mono",
+    "courier",
+    "consolas",
+    "menlo",
+    "source code",
+    "sourcecode",
+    "inconsolata",
+    "fira code",
+    "firacode",
+)
+_HACK_FONT_RE: Final = re.compile(
+    r"(?:^|[^a-z])hack(?:$|[^a-z]|nerd|nf[mp]?(?:$|[^a-z])|(?:regular|bold|italic|oblique)+(?:$|[^a-z]))"
+)
+
+
+def is_monospace_font(font: str, flags: int) -> bool:
+    """Return whether a span uses a monospace font by fixed-pitch flag or name hint."""
+    if flags & 8:
+        return True
+    lowered = font.lower()
+    return (
+        any(name in lowered for name in _MONOSPACE_NAME_PARTS)
+        or _HACK_FONT_RE.search(lowered) is not None
+    )
+
+
 def _contributions(
     index: _Index,
     pieces: Sequence[VisualPiece],
@@ -346,19 +375,7 @@ def _contributions(
                 by_span.setdefault(char.span_id, []).append(char_id)
         for span_id, ids in by_span.items():
             span = index.spans[span_id]
-            mono = bool(span.flags & 8) or any(
-                name in span.font.lower()
-                for name in (
-                    "mono",
-                    "courier",
-                    "consolas",
-                    "menlo",
-                    "source code",
-                    "inconsolata",
-                    "hack",
-                    "fira code",
-                )
-            )
+            mono = is_monospace_font(span.font, span.flags)
             out.append(
                 SpanContribution(
                     piece.occurrence,
@@ -409,10 +426,10 @@ def _separated(pieces: Sequence[VisualPiece]) -> tuple[VisualPiece, ...]:
         if not out:
             out.append(replace(piece, display_separator=""))
         elif piece.word_id == out[-1].word_id:
-            # Separate source spans merged into one intake word stay separate
-            # staged pieces unless their edges truly touch: overlapping
-            # advances (bold overdraw) or a real gap keep the obligated
-            # display separator, while edge-touching runs are one token.
+            # Separate source spans merged into one intake word stay joined
+            # across normal kerning overlap and sub-word sidebearings; heavy
+            # overdraw (>50% overlap), vertical separation, or a word-sized
+            # gap keep the display separator.
             out.append(replace(piece, display_separator=_run_separator(out[-1], piece)))
         elif piece.source_whitespace_before == "" and _abuts(out[-1], piece):
             out.append(replace(piece, display_separator=""))
@@ -425,19 +442,25 @@ def _run_separator(first: VisualPiece, second: VisualPiece) -> str:
     """Separator between span runs merged into one intake word.
 
     Runs of different staged script (a raised or lowered run) are set against
-    the base text and join it whatever their advances overlap.
+    the base text and join it whatever their advances overlap. Same-script runs
+    of one intake word stay joined across normal kerning overlap and sub-word
+    sidebearings, keeping a space only when vertically disjoint, heavily
+    overdrawn (>50% horizontal overlap, matching ``_abuts``), or separated by a
+    real word-sized gap (>= ``WORD_GAP_EM`` times the shorter run height).
     """
     if first.script != second.script:
         return ""
     if not (valid_bbox(first.bbox) and valid_bbox(second.bbox)):
         return " "
-    gap = max(
-        second.bbox[0] - first.bbox[2],
-        first.bbox[0] - second.bbox[2],
-    )
-    if not -0.01 <= gap <= _ABUT_PT:
-        return " "
     if min(first.bbox[3], second.bbox[3]) - max(first.bbox[1], second.bbox[1]) <= 0:
+        return " "
+    overlap_x = min(first.bbox[2], second.bbox[2]) - max(first.bbox[0], second.bbox[0])
+    min_width = min(first.bbox[2] - first.bbox[0], second.bbox[2] - second.bbox[0])
+    if overlap_x > 0.5 * min_width:
+        return " "
+    gap = max(0.0, second.bbox[0] - first.bbox[2], first.bbox[0] - second.bbox[2])
+    min_height = min(first.bbox[3] - first.bbox[1], second.bbox[3] - second.bbox[1])
+    if gap >= WORD_GAP_EM * min_height:
         return " "
     return ""
 
@@ -529,6 +552,11 @@ def _line(
         axis_size = size
     styles = {(part.bold, part.italic, part.monospace) for part in contributions}
     style = next(iter(styles)) if len(styles) == 1 else None
+    non_ws_contributions = [
+        p
+        for p in contributions
+        if any(analysis.geometry.chars[i].text.strip() for i in p.char_ids)
+    ]
     return VisualLine(
         leaf,
         segment,
@@ -550,6 +578,7 @@ def _line(
         contributions,
         estimated,
         axis_size,
+        bool(non_ws_contributions) and all(p.monospace for p in non_ws_contributions),
     )
 
 

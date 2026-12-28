@@ -60,6 +60,7 @@ from pypdftomd.types import BlockType
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from pypdftomd.line_breaks import LineBreakAccumulator
     from pypdftomd.page_model import TextLine, Word
 
 logger = logging.getLogger(__name__)
@@ -370,15 +371,14 @@ def _decoded_span_text(line: Mapping[str, Any]) -> str | None:
 
 
 def observe_dict_line(
-    page_number: int, page_height: float, line: Mapping[str, Any], text: str
+    page_number: int, page_height: float, line: Mapping[str, Any]
 ) -> FurnitureLine | None:
     """Read one dict line's furniture observation; None when unreadable.
 
     ``page_height`` is the native page height (:func:`native_page_height`).
     A line inside the page margins carries its spans decoded through
     :func:`decode_runs`, the same decoder behind ``TextLine.text``, so keys
-    and removal compare in one text model; ``text`` is only the blankness
-    pre-check the callers already ran. A line outside the margins is not
+    and removal compare in one text model. A line outside the margins is not
     decoded: it carries only its extent. None when a margin line has no
     decoded counterpart.
     """
@@ -408,9 +408,16 @@ def native_page_height(page: Any) -> float:
 
 
 def observe_dict_page(
-    page: Any, page_number: int, *, flags: int | None
+    page: Any,
+    page_number: int,
+    *,
+    flags: int | None,
+    line_breaks: LineBreakAccumulator | None = None,
 ) -> list[FurnitureLine]:
-    """Read one page's non-blank dict lines as furniture observations."""
+    """Read one page's non-blank dict lines as furniture observations.
+
+    ``line_breaks``, when given, also receives each line's text.
+    """
     height = native_page_height(page)
     observations: list[FurnitureLine] = []
     for block in read_dict_blocks(page, flags):
@@ -423,7 +430,9 @@ def observe_dict_page(
             text = "".join(span.get("text", "") for span in spans).strip()
             if not text:
                 continue
-            observed = observe_dict_line(page_number, height, line, text)
+            if line_breaks is not None:
+                line_breaks.add((page_number, text))
+            observed = observe_dict_line(page_number, height, line)
             if observed is not None:
                 observations.append(observed)
     return observations
@@ -439,15 +448,20 @@ def _shrink_backend_store() -> None:
         return
 
 
-def scan_document_furniture(doc: Any) -> FurnitureKeys:
+def scan_document_furniture(
+    doc: Any, line_breaks: LineBreakAccumulator | None = None
+) -> FurnitureKeys:
     """Return the all-pages furniture map from one read of ``doc``.
 
     Each page keeps only its extent and margin lines; a page
     that fails to read is skipped, and any other failure keeps every line.
+    ``line_breaks``, when given, receives every line's text from the same read,
+    also for a document too short to have furniture. A page or a scan that
+    fails marks it ``failed``: its words are then partial.
     """
     try:
         page_count = len(doc)
-        if page_count < _MIN_PAGES:
+        if page_count < _MIN_PAGES and line_breaks is None:
             return _EMPTY_KEYS
         try:
             import pymupdf
@@ -461,10 +475,15 @@ def scan_document_furniture(doc: Any) -> FurnitureKeys:
                 _shrink_backend_store()
             try:
                 for observed in observe_dict_page(
-                    doc[page_number - 1], page_number, flags=flags
+                    doc[page_number - 1],
+                    page_number,
+                    flags=flags,
+                    line_breaks=line_breaks,
                 ):
                     accumulator.add(observed)
             except Exception:
+                if line_breaks is not None:
+                    line_breaks.failed = True
                 logger.debug(
                     "Skipping running-furniture scan for page %d",
                     page_number,
@@ -472,6 +491,8 @@ def scan_document_furniture(doc: Any) -> FurnitureKeys:
                 )
         return accumulator.finish(range(1, page_count + 1))
     except Exception:
+        if line_breaks is not None:
+            line_breaks.failed = True
         logger.debug("Running-furniture scan failed; keeping all lines", exc_info=True)
         return _EMPTY_KEYS
 

@@ -27,6 +27,7 @@ from pypdftomd.banded_tables import (
     BandedWord,
     split_span_at_gutters,
 )
+from pypdftomd.glyphs import visible_length
 from pypdftomd.track_runs import header_start, nearest_column, table_runs
 
 if TYPE_CHECKING:
@@ -552,7 +553,8 @@ def _recovered_header(cells: list[_Cell], tracks: Sequence[float]) -> list[_Cell
         return cells
     recovered = _recover_merged(cells, tracks)
     if recovered is not None and all(
-        sum(len(w.text) for w in words) + len(words) - 1 <= _HEADER_MAX_CELL_CHARS
+        sum(visible_length(w.text) for w in words) + len(words) - 1
+        <= _HEADER_MAX_CELL_CHARS
         for words, _x0, _x1 in recovered
     ):
         return recovered

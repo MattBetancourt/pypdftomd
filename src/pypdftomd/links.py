@@ -19,6 +19,15 @@ from bisect import bisect_left, bisect_right
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
+from pypdftomd.glyphs import (
+    last_visible_index,
+    reopen_script_run,
+    replace_last_visible,
+    strip_script_markup,
+    wrapped_line_break,
+    wrapped_line_space,
+)
+from pypdftomd.line_breaks import SOFT_HYPHEN, ends_with_hyphen
 from pypdftomd.page_model import InlineText, LinkAnnotation
 
 if TYPE_CHECKING:
@@ -292,13 +301,48 @@ def strip_inline(value: InlineText) -> InlineText:
     )
 
 
+def _with_hyphen(value: InlineText) -> InlineText:
+    """Return ``value`` with its final soft hyphen written as a hyphen."""
+    runs = list(value.runs)
+    for idx in range(len(runs) - 1, -1, -1):
+        text, target = runs[idx]
+        if last_visible_index(text) >= 0:
+            runs[idx] = (replace_last_visible(text, "-"), target)
+            return InlineText(tuple(runs))
+    return value
+
+
 def joined_inline(first: InlineText, second: InlineText, plain: str) -> InlineText:
-    """Apply an existing plain join's exact trim and hyphen deletion."""
+    """Apply an existing plain join's exact trim and hyphen decision."""
     head = slice_inline(first, 0, len(first.text.rstrip()))
     tail = strip_inline(second)
-    if head.text.endswith("-") and plain == head.text[:-1] + tail.text:
-        return join_inline((slice_inline(head, 0, len(head.text) - 1), tail))
-    return join_inline((head, tail), " ")
+    if ends_with_hyphen(head.text):
+        hyphen = last_visible_index(head.text)
+        if plain == replace_last_visible(head.text, "") + tail.text:
+            return join_inline(
+                (slice_inline(head, 0, hyphen), slice_inline(head, hyphen + 1), tail)
+            )
+        if plain == head.text + tail.text:
+            return join_inline((head, tail))
+        if (
+            strip_script_markup(head.text).endswith(SOFT_HYPHEN)
+            and plain == replace_last_visible(head.text, "-") + tail.text
+        ):
+            return join_inline((_with_hyphen(head), tail))
+    sep = wrapped_line_break(head.text, tail.text)
+    if plain == head.text + sep + tail.text:
+        if (
+            sep
+            and head.runs
+            and tail.runs
+            and head.runs[-1][1] is not None
+            and head.runs[-1][1] == tail.runs[0][1]
+        ):
+            return InlineText(
+                _coalesce_runs((*head.runs, (sep, head.runs[-1][1]), *tail.runs))
+            )
+        return join_inline((head, tail), sep)
+    return join_inline((head, tail), wrapped_line_space(head.text, tail.text))
 
 
 def _trailing_run_token(runs: list[tuple[str, str | None]]) -> str:
@@ -314,6 +358,27 @@ def _trailing_run_token(runs: list[tuple[str, str | None]]) -> str:
         chunks.append(text)
     chunks.reverse()
     return "".join(chunks)
+
+
+def _trailing_visible_run(runs: list[tuple[str, str | None]]) -> str:
+    """Return the trailing run, including preceding text if it holds only script markers."""
+    if strip_script_markup(runs[-1][0]):
+        return runs[-1][0]
+    chunks: list[str] = []
+    for text, _ in reversed(runs):
+        chunks.append(text)
+        if strip_script_markup(text):
+            break
+    chunks.reverse()
+    return "".join(chunks)
+
+
+def _trailing_visible_index(runs: list[tuple[str, str | None]]) -> int:
+    """Return the index of the last run containing non-marker text, or -1."""
+    for idx in range(len(runs) - 1, -1, -1):
+        if last_visible_index(runs[idx][0]) >= 0:
+            return idx
+    return -1
 
 
 def join_wrapped_inlines(
@@ -354,18 +419,47 @@ def join_wrapped_inlines(
                 break
             tail_runs.pop()
         tail_text = "".join(text for text, _ in tail_runs)
-        if runs and runs[-1][0].endswith("-"):
-            suffix = _trailing_run_token(runs)
-            if join_fn(suffix, tail_text) == suffix[:-1] + tail_text:
-                last_text, last_target = runs[-1]
-                if len(last_text) == 1:
-                    runs.pop()
-                else:
-                    runs[-1] = (last_text[:-1], last_target)
+        vis_idx = _trailing_visible_index(runs) if runs else -1
+        vis_text = runs[vis_idx][0] if vis_idx >= 0 else ""
+        has_hyphen = vis_idx >= 0 and ends_with_hyphen(vis_text)
+        if (
+            runs
+            and tail_runs
+            and (has_hyphen or not (runs[-1][0].isascii() or tail_runs[0][0].isascii()))
+        ):
+            suffix = (
+                _trailing_run_token(runs) if has_hyphen else _trailing_visible_run(runs)
+            )
+            joined = join_fn(suffix, tail_text)
+            sep = wrapped_line_break(runs[-1][0], tail_runs[0][0])
+            if joined == suffix + sep + tail_text:
+                if sep:
+                    sep_target = runs[-1][1] if runs[-1][1] == tail_runs[0][1] else None
+                    runs.append((sep, sep_target))
+                runs.extend(tail_runs)
+                continue
+            if joined == suffix + tail_text:
+                runs.extend(tail_runs)
+                continue
+            if joined == replace_last_visible(suffix, "-") + tail_text and (
+                strip_script_markup(suffix).endswith(SOFT_HYPHEN)
+            ):
+                if vis_idx >= 0:
+                    vis_target = runs[vis_idx][1]
+                    runs[vis_idx] = (replace_last_visible(vis_text, "-"), vis_target)
+                runs.extend(tail_runs)
+                continue
+            if joined == replace_last_visible(suffix, "") + tail_text:
+                if vis_idx >= 0:
+                    vis_target = runs[vis_idx][1]
+                    if remaining := replace_last_visible(vis_text, ""):
+                        runs[vis_idx] = (remaining, vis_target)
+                    else:
+                        runs.pop(vis_idx)
                 runs.extend(tail_runs)
                 continue
         if runs and tail_runs:
-            runs.append((" ", None))
+            runs.append((wrapped_line_space(runs[-1][0], tail_runs[0][0]), None))
         runs.extend(tail_runs)
     return InlineText(_coalesce_runs(runs))
 
@@ -437,6 +531,12 @@ def render_inline(value: InlineText, *, literal: bool = False) -> str:
             groups[-1] = (prior + text, target)
         else:
             groups.append((text, target))
+    # A raised or lowered run that crosses a label edge is closed and reopened
+    # there, so its tags nest inside the label or outside it.
+    carried = ""
+    for index, (text, target) in enumerate(groups):
+        text, carried = reopen_script_run(text, carried)
+        groups[index] = (text, target)
     output: list[str] = [prefix]
     for index, (text, target) in enumerate(groups):
         if target is None:

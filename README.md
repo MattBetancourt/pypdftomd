@@ -16,7 +16,7 @@ pypdftomd converts digital PDFs into structured Markdown on local CPU using dete
 
 - pypdftomd reconstructs multi-column reading order, headings, lists, and tables directly from embedded PDF geometry without external APIs, GPUs, or neural layout models.
 - Inline `<!-- extraction-warning: ... -->` HTML comments and CLI `stderr` summaries flag pages where Type3 fonts, unmapped glyphs, chart grids, unaligned numeric tables, or OCR failures make content unreliable.
-- External HTTP(S) PDF annotations carry over as Markdown links, baseline-shifted superscripts and subscripts decode to Unicode, and TeX/AMS math font families are handled natively.
+- External HTTP(S) PDF annotations carry over as Markdown links, baseline-shifted superscripts and subscripts decode to Unicode (digits and signs) or to `<sup>` and `<sub>` tags (runs with letters), and TeX/AMS math font families are handled natively.
 - The `--analyze` flag inspects page text quality and `--metadata` checks encryption and font risk up front, with selective whole-page OCR fallback via local Tesseract or RapidOCR.
 
 ## Quickstart
@@ -92,14 +92,14 @@ Each page runs through a region-first pipeline so tables, figures, equations, an
 | Headings | Document-wide font-tier clustering with bold/TeX-bold detection, numbered-sequence and sidebar promotion, and heading vetoes for captions, lists, TOC entries, and prose fragments. |
 | Multi-column reading order | Recursive layout cuts (`GUTTER_EM` gutters), column splitting with untouched-order preservation, and unified reading-order flow across regions. |
 | Tables | Stroked frames, painted fill/shading rules, booktabs rule bands, and aligned borderless runs; one page analysis feeds both inline GFM tables and CSV/bbox exports. |
-| Math and scripts | Detection of TeX/AMS/Symbol math fonts (`cmmi`, `cmsy`, `cmex`, `msam`, `msbm`, `texcm`, `math`, `symbol`, `standardsyml`), remapping of malformed `TeXCMMathsSymbols` operators, and conversion of baseline-shifted or flagged runs to Unicode superscripts/subscripts. |
+| Math and scripts | Detection of TeX/AMS/Symbol math fonts (Computer Modern and Latin Modern `cmmi`/`cmsy`/`cmex` and `lmmi`/`lmsy`/`lmex`, NewTX/TX and PX `txmi`/`txsy`/`txex` and `pxmi`/`pxsy`/`pxex`, AMS `msam`/`msbm`, Euler `eufm`/`eusm`, `rsfs`, `esint`, `texcm`, and fonts named `math`, `symbol` or `standardsyml`), recovery of glyph-named TeX math symbols and Adobe private-use extensible math pieces, remapping of malformed `TeXCMMathsSymbols` operators, and conversion of baseline-shifted or flagged runs to Unicode superscripts/subscripts when they hold digits and signs, or to `<sup>`/`<sub>` tags when they hold letters. |
 | Native links | External HTTP(S) PDF link annotations mapped onto decoded word spans as Markdown `[label](<url>)` links. |
 | Running furniture | Suppression of 3+-page repeating margin headers and footers at consistent vertical positions while preserving the first occurrence. |
 | Figures and vector art | Filtering of raster icons smaller than 30 units, bounded vector-path inspection so complex drawings do not stall text extraction, and cropped PNG exports for clustered dense vector figures when `--images-output` is set. |
 
 ## What the output looks like
 
-With `--include-summary`, line 1 records a machine-readable verdict alongside 1-indexed page markers, inline GFM tables, preserved links, Unicode scripts, and page warnings:
+With `--include-summary`, line 1 records a machine-readable verdict alongside 1-indexed page markers, inline GFM tables, preserved links, sub/superscripts, and page warnings:
 
 ```markdown
 <!-- extraction-summary: pages_with_warnings=[2] warning_counts={unmapped_glyphs:1} -->
@@ -124,7 +124,7 @@ Revenue rose 12 percent under the [Q4 filing](<https://example.com/q4>) with var
 Appendix notes with partial glyph decoding.
 ```
 
-See the [warning-key glossary](https://github.com/MattBetancourt/pypdftomd/blob/main/docs/behavior-and-limits.md#warning-keys-warning_counts) for all 11 `warning_counts` keys, inline sentinel formats, and `failed_pages` semantics.
+See the [warning-key glossary](https://github.com/MattBetancourt/pypdftomd/blob/main/docs/behavior-and-limits.md#warning-keys-warning_counts) for all 15 `warning_counts` keys, inline sentinel formats, and `failed_pages` semantics.
 
 ## Install
 
@@ -253,7 +253,7 @@ export PYPDFTOMD_CACHE_DIR=./.cache/pypdftomd
 ```
 
 - `--cache-dir` overrides `PYPDFTOMD_CACHE_DIR`, and `--no-cache` disables caching. Set the environment variable before the first process-wide cache use.
-- Entries use the `pypdftomd-` prefix, are capped at 128 entries, and key on document bytes, selected pages, extraction options (excluding `cache_dir`, `include_summary`, and `ocr_timeout`), and backend versions.
+- Entries use the `pypdftomd-` prefix, are capped at 128 entries, and key on document bytes, selected pages, extraction options (excluding `cache_dir`, `include_summary`, and `ocr_timeout`), the package version and source, and backend versions.
 - Requests that write side-effect files (`images_output`, `output_file`, or CLI `-o PATH` / `--output-dir DIR`) skip cache lookup and writes (`-o -` writes to stdout and remains cacheable); runs that execute OCR fallback or hit degraded, empty-OCR, low-confidence, or failed extraction skip writing to the cache. Cache I/O errors and corrupt entries never fail extraction.
 
 ## Limitations

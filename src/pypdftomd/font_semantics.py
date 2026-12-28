@@ -47,10 +47,15 @@ from __future__ import annotations
 
 import logging
 import re
+from array import array
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal
 
 from pypdftomd.glyph_list import glyphname2unicode
+from pypdftomd.glyphs import (
+    TEX_CM_SLOT_GLYPH_MAPS,
+    normalize_tex_cm_font_name,
+)
 from pypdftomd.structured_text import without_clipped_rawdict_copies
 
 if TYPE_CHECKING:
@@ -131,6 +136,43 @@ _AGL_SCALAR_NAME = re.compile(r"u[0-9A-F]{4,6}")
 # CMMI10 hook-arrow glyph names (codes 2C and 2D) not covered by the Adobe
 # Glyph List.
 _PEER_GLYPH_NAMES = {"arrowhookleft": "↪", "arrowhookright": "↩"}
+# Bounded TeX math glyph-name fallback tables (used only when AGL lookup yields
+# no text in _fallback_text). N-ary operators with display/text suffixes map to
+# n-ary Unicode operators rather than generic binary AGL names.
+_TEX_NARY_OPERATORS = {
+    "summation": "\u2211",
+    "product": "\u220f",
+    "coproduct": "\u2210",
+    "integral": "\u222b",
+    "contintegral": "\u222e",
+    "union": "\u22c3",
+    "intersection": "\u22c2",
+    "circleplus": "\u2a01",
+    "circlemultiply": "\u2a02",
+    "circledot": "\u2a00",
+    "unionmulti": "\u2a04",
+    "unionsq": "\u2a06",
+    "logicaland": "\u22c0",
+    "logicalor": "\u22c1",
+}
+_TEX_DELIMITER_SUFFIXES = ("Bigg", "bigg", "Big", "big")
+_TEX_DELIMITER_BASES = {
+    "angbracketleft": "\u27e8",
+    "angbracketright": "\u27e9",
+    "bardbl": "\u2016",
+}
+_TEX_WHOLE_SYMBOLS = {
+    "triangleright": "\u25b7",
+    "triangleleft": "\u25c1",
+    "greaterorequalslant": "\u2a7e",
+    "lessorequalslant": "\u2a7d",
+    "unionmulti": "\u228e",
+    "intersectionsq": "\u2293",
+    "unionsq": "\u2294",
+    "coproduct": "\u2210",
+    "simequal": "\u2245",
+    "nequal": "\u2260",
+}
 
 # A character origin rounded to 0.001pt; a glyph key adds its code point.
 OriginKey = tuple[float, float]
@@ -139,7 +181,7 @@ GlyphKey = tuple[float, float, int]
 _Candidate = tuple[Any, str | None]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Glyph:
     unicode: int
     cid: int
@@ -327,7 +369,11 @@ def _program_font_name(extension: str, program: bytes) -> str | None:
 
 
 def _rendered_glyphs(
-    page: Any, mupdf: Any, *, glyph_names: bool, op_cap: int | None = None
+    page: Any,
+    mupdf: Any,
+    *,
+    target_pointers: Collection[int] = (),
+    op_cap: int | None = None,
 ) -> tuple[list[_Glyph], str] | None:
     """Copy rendered glyphs and page ActualText, or None when evidence is incomplete.
 
@@ -378,6 +424,16 @@ def _rendered_glyphs(
             try:
                 actual_text = mupdf.FZ_METATEXT_ACTUALTEXT in self.metatext
                 first = len(self.glyphs)
+                # Hoist the CTM components (already IEEE-754 float32 from MuPDF)
+                # and replicate fz_transform_point op-by-op in float32 so
+                # _origin_key joins stay bit-exact with structured-text origins.
+                a = ctm.a
+                b = ctm.b
+                c = ctm.c
+                d = ctm.d
+                e = ctm.e
+                f = ctm.f
+                f32 = array("f", (0.0, 0.0))
                 raw_span = text.head
                 while raw_span:
                     span = mupdf.FzTextSpan(raw_span)
@@ -385,6 +441,7 @@ def _rendered_glyphs(
                     font_pointer = font.m_internal_value()
                     type3 = font.fz_font_t3_procs() is not None
                     font_name = font.fz_font_name()
+                    need_font_names = not type3 and font_pointer in target_pointers
                     for index in range(raw_span.len):
                         item = span.items(index)
                         if item.cid < 0 and item.gid < 0:
@@ -395,29 +452,41 @@ def _rendered_glyphs(
                                     glyph, sequence=(*glyph.sequence, item.ucs)
                                 )
                             continue
-                        point = mupdf.fz_transform_point(
-                            mupdf.FzPoint(item.x, item.y), mupdf.FzMatrix(ctm)
-                        )
+                        x = item.x
+                        y = item.y
+                        f32[0] = x * a
+                        f32[1] = y * c
+                        f32[0] = f32[0] + f32[1]
+                        f32[0] = f32[0] + e
+                        tx = f32[0]
+                        f32[0] = x * b
+                        f32[1] = y * d
+                        f32[0] = f32[0] + f32[1]
+                        f32[0] = f32[0] + f
+                        ty = f32[0]
+                        ucs = item.ucs
                         self.glyphs.append(
                             _Glyph(
-                                unicode=item.ucs,
+                                unicode=ucs,
                                 cid=item.cid,
                                 font_pointer=font_pointer,
                                 type3=type3,
                                 font_name=font_name,
-                                # A U+FFFD needs its name to show authorship.
-                                # Type3 glyph IDs have no name in the font.
+                                # Fetch glyph names lazily: only style/symbol
+                                # target fonts and suspect/U+FFFD scalars need
+                                # them. Type3 glyph IDs have no name in the font.
                                 glyph_name=(
                                     font.fz_get_glyph_name2(item.gid)
                                     if item.gid >= 0
                                     and not type3
                                     and (
-                                        glyph_names
-                                        or item.ucs == _REPLACEMENT_CHARACTER
+                                        need_font_names
+                                        or ucs == _REPLACEMENT_CHARACTER
+                                        or not _is_text_scalar(ucs)
                                     )
                                     else ""
                                 ),
-                                origin=(point.x, point.y),
+                                origin=(tx, ty),
                                 actual_text=actual_text,
                             )
                         )
@@ -570,6 +639,39 @@ def _is_unresolved(glyph: _Glyph, candidates: list[_Candidate], mupdf: Any) -> b
     return not _authors_replacement_character(glyph, candidates, mupdf)
 
 
+def _tex_math_glyph_name_text(glyph_name: str | None) -> str:
+    """Resolve bounded TeX math glyph names outside the Adobe Glyph List.
+
+    Normalizes a dot suffix first, maps n-ary operators carrying display/text
+    suffixes before delimiter size-suffix stripping (one suffix only), and
+    falls back to whole single-glyph TeX/AMS symbols. Multi-row extensible
+    pieces and composed stems remain unmapped.
+    """
+    if not glyph_name:
+        return ""
+    base = glyph_name.split(".", 1)[0]
+    if not base:
+        return ""
+    for suffix in ("display", "text"):
+        if base.endswith(suffix):
+            return _TEX_NARY_OPERATORS.get(base.removesuffix(suffix), "")
+    for suffix in _TEX_DELIMITER_SUFFIXES:
+        if base.endswith(suffix):
+            stem = base.removesuffix(suffix)
+            return glyphname2unicode.get(stem) or _TEX_DELIMITER_BASES.get(stem, "")
+    return _TEX_WHOLE_SYMBOLS.get(base) or _TEX_DELIMITER_BASES.get(base, "")
+
+
+def _tex_cm_slot_glyph_name_text(font_name: str, glyph_name: str | None) -> str:
+    if not glyph_name or not font_name:
+        return ""
+    table = TEX_CM_SLOT_GLYPH_MAPS.get(normalize_tex_cm_font_name(font_name))
+    if table is None:
+        return ""
+    base = glyph_name.split(".", 1)[0]
+    return table.get(base, "")
+
+
 def _fallback_text(
     glyph: _Glyph, candidates: list[_Candidate], mupdf: Any
 ) -> str | None:
@@ -590,8 +692,14 @@ def _fallback_text(
         )
         if _is_text_scalar(mapped) and mapped != _REPLACEMENT_CHARACTER:
             return None
-        text = _glyph_name_text(glyph_name)
-        if not text or any(_is_suspect_character(char) for char in text):
+        text = (
+            _glyph_name_text(glyph_name)
+            or _tex_math_glyph_name_text(glyph_name)
+            or _tex_cm_slot_glyph_name_text(glyph.font_name, glyph_name)
+        )
+        if not text or any(
+            _is_suspect_character(char) or _is_private_use(ord(char)) for char in text
+        ):
             return None
         values.add(text)
     return next(iter(values)) if len(values) == 1 else None
@@ -835,6 +943,7 @@ def _glyph_evidence(
     pdf = mupdf.PdfDocument(document.this)
     descriptors: dict[int, Any] = {}
     font_types: dict[int, str] = {}
+    font_names: dict[int, str] = {}
     type3_maps: dict[int, Any] = {}
     type3_names: dict[int, dict[int, str]] = {}
     try:
@@ -880,35 +989,48 @@ def _glyph_evidence(
                 continue
             descriptors[xref] = descriptor
             font_types[xref] = record[2]
+            font_names[xref] = record[3]
 
         resource_pointers: dict[int, list[_FontResource]] = {}
         for xref, descriptor in descriptors.items():
             family = None
             if style_families and font_types.get(xref) == "Type1":
-                if (
-                    font_cache is not None
-                    and xref > 0
-                    and xref in font_cache.type1_letter_families
+                candidate_family = _letter_family(font_names.get(xref))
+                # Pre-filter by candidate /BaseFont family and (for cmsy/msbm
+                # only, never cmmi) absent ToUnicode. Skipping extract_font
+                # when /BaseFont does not match a known family avoids
+                # unnecessary extraction overhead and false positives on
+                # unrelated faces, at the cost of not inspecting genuine Type1
+                # math fonts renamed to generic /BaseFont names (e.g., /F1).
+                # Never cache None for a skipped xref so later pages with wider
+                # style_families still inspect it.
+                if candidate_family in style_families and (
+                    candidate_family == "cmmi" or not descriptor.to_unicode
                 ):
-                    family = font_cache.type1_letter_families[xref]
-                else:
-                    try:
-                        _, extension, subtype, program = document.extract_font(xref)
-                    except _inspection_errors(mupdf):
-                        logger.warning(
-                            "Unable to inspect font letter identity %s",
-                            xref,
-                            exc_info=True,
-                        )
+                    if (
+                        font_cache is not None
+                        and xref > 0
+                        and xref in font_cache.type1_letter_families
+                    ):
+                        family = font_cache.type1_letter_families[xref]
                     else:
-                        if subtype == "Type1" and program:
-                            # PDF /BaseFont names can rename an unrelated embedded face.
-                            # Corroborate with the embedded program's own font name.
-                            family = _letter_family(
-                                _program_font_name(extension, program)
+                        try:
+                            _, extension, subtype, program = document.extract_font(xref)
+                        except _inspection_errors(mupdf):
+                            logger.warning(
+                                "Unable to inspect font letter identity %s",
+                                xref,
+                                exc_info=True,
                             )
-                        if font_cache is not None and xref > 0:
-                            font_cache.type1_letter_families[xref] = family
+                        else:
+                            if subtype == "Type1" and program:
+                                # PDF /BaseFont names can rename an unrelated embedded face.
+                                # Corroborate with the embedded program's own font name.
+                                family = _letter_family(
+                                    _program_font_name(extension, program)
+                                )
+                            if font_cache is not None and xref > 0:
+                                font_cache.type1_letter_families[xref] = family
             symbol = None
             if symbol_private_use:
                 if (
@@ -938,18 +1060,22 @@ def _glyph_evidence(
             )
         # CMMI digits check each code's own ToUnicode entry, so any map may need it.
         # Symbol private-use values come from a present ToUnicode map.
-        style = any(
-            resource.letter_family == "cmmi"
-            or resource.symbol
-            or (resource.letter_family and not resource.descriptor.to_unicode)
-            for resources in resource_pointers.values()
-            for resource in resources
+        target_pointers = frozenset(
+            pointer
+            for pointer, resources in resource_pointers.items()
+            if any(
+                resource.letter_family == "cmmi"
+                or resource.symbol
+                or (resource.letter_family and not resource.descriptor.to_unicode)
+                for resource in resources
+            )
         )
+        style = bool(target_pointers)
         if not style and not suspect:
             return _GlyphEvidence(replacements={}, unresolved=frozenset())
 
         rendering = _rendered_glyphs(
-            page, mupdf, glyph_names=style or suspect, op_cap=op_cap
+            page, mupdf, target_pointers=target_pointers, op_cap=op_cap
         )
         if rendering is None:
             return None

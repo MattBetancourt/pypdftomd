@@ -10,6 +10,7 @@ from pypdftomd.embedded import (
     collected_tables,
     read_embedded_pages,
 )
+from pypdftomd.glyphs import strip_script_markup
 from pypdftomd.metadata import (
     get_pdf_metadata,
     require_unlocked_pdf,
@@ -33,6 +34,8 @@ class DetectedTable(NamedTuple):
         page: 1-indexed page number where the table appears.
         bbox: Bounding box ``(x0, top, x1, bottom)`` in PDF points.
         rows: Rectangular 2D matrix of cell strings (empty cells are ``""``).
+            A raised or lowered run is plain text here, without the page text's
+            ``<sub>`` and ``<sup>`` tags.
         provenance: ``"vector-grid"`` for rule-backed tables, ``"borderless"``
             for alignment-inferred tables, or ``None`` if unspecified.
     """
@@ -102,7 +105,10 @@ def _detected_tables(rendered: list[tuple[int, TableGrid]]) -> list[DetectedTabl
         DetectedTable(
             page_number,
             table.bbox,
-            [["" if cell is None else cell for cell in row] for row in table.rows],
+            [
+                ["" if cell is None else strip_script_markup(cell) for cell in row]
+                for row in table.rows
+            ],
             table.provenance,
         )
         for page_number, table in rendered

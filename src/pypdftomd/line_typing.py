@@ -26,19 +26,40 @@ if TYPE_CHECKING:
         Word,
     )
 
-# Math font families (Computer Modern math, AMS math and TeX CM maths symbol
-# fonts), plus any font named for math.
+# Unambiguous math font subfamilies (Computer Modern, Latin Modern, NewTX/TX,
+# PX, AMS, Euler, Ralph Smith Formal Script, esint, and TeX CM maths symbols),
+# plus fonts explicitly named for math or symbols. STIX math (STIXTwoMath,
+# STIXMathJax, STIX-Math), MnSymbol, and txexs are covered via "math",
+# "symbol", and "txex". Bare family prefixes such as "cm", "lm", or "stix" are
+# intentionally excluded so prose text fonts (e.g. CMR10, LMRoman10,
+# STIXTwoText) never match.
 _MATH_FONT_PARTS: Final = (
     "cmmi",
     "cmsy",
     "cmex",
+    "lmmi",
+    "lmsy",
+    "lmex",
+    "txmi",
+    "txsy",
+    "txex",
+    "pxmi",
+    "pxsy",
+    "pxex",
     "msam",
     "msbm",
+    "eufm",
+    "eusm",
+    "rsfs",
+    "esint",
     "texcm",
     "math",
     "symbol",
     "standardsyml",
 )
+# Leading PDF 6-uppercase-letter subset tag (e.g. ``ABCDEF+``) stripped before
+# font-name matching so random tags cannot collide with math subfamily tokens.
+_SUBSET_TAG: Final = re.compile(r"^[A-Z]{6}\+")
 # Relations and big operators (definitional).
 _MATH_OPERATORS: Final = frozenset("=<>≤≥≠≈≡∼∝∈∉⊂⊆→⇒⇔∑∏∫√∂∇")
 # Exponent letters belong to a number only between its mantissa and exponent.
@@ -81,7 +102,8 @@ def math_font_words(text: PageText, geometry: PageGeometry) -> frozenset[int]:
     math_spans = {
         span.id
         for span in geometry.spans
-        if any(part in span.font.lower() for part in _MATH_FONT_PARTS)
+        if (font := _SUBSET_TAG.sub("", span.font).lower())
+        and any(part in font for part in _MATH_FONT_PARTS)
     }
     if not math_spans:
         return frozenset()
