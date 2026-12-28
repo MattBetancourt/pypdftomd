@@ -976,6 +976,7 @@ def _render_flow_page(
                     line_breaks=font_stats.line_breaks,
                     plain=plain,
                     contents_page=contents_page,
+                    chunk_members=chunk_members,
                 )
                 emitted.update(owned)
                 atomic_emitted.add(occurrence)
@@ -1155,6 +1156,7 @@ def _render_flow_page(
                 line_breaks=font_stats.line_breaks,
                 plain=plain,
                 contents_page=contents_page,
+                chunk_members=chunk_members,
             )
             emitted.update(owned)
             recovered.update(missing)
@@ -1625,6 +1627,18 @@ def _apply_strikeout_markup(
                 parts[i] = pattern.sub(_replace, parts[i])
         return "".join(parts)
 
+    def _advance_counters(
+        text: str,
+        pattern: re.Pattern[str],
+        counters: dict[str, int],
+    ) -> None:
+        for line in text.splitlines():
+            if line.lstrip().startswith("```"):
+                continue
+            for match in pattern.finditer(line):
+                matched = match.group(0)
+                counters[matched] = counters.get(matched, 0) + 1
+
     if chunk_members:
         words_by_id: dict[int, Word] = {w.id: w for w in analysis.text.words}
         claimed_word_ids: set[int] = set()
@@ -1648,16 +1662,19 @@ def _apply_strikeout_markup(
         unmapped_indices = [
             idx
             for idx, chunk in enumerate(chunks)
-            if idx not in chunk_members
-            and not isinstance(chunk, _ImageReference)
-            and not chunk.lstrip().startswith("```")
+            if idx not in chunk_members and not isinstance(chunk, _ImageReference)
         ]
-        if remaining_words and unmapped_indices:
+        if remaining_words and any(
+            not chunks[idx].lstrip().startswith("```") for idx in unmapped_indices
+        ):
             matcher = _build_strikeout_matcher(remaining_words)
             if matcher is not None:
                 pattern, targets = matcher
                 counters: dict[str, int] = {}
                 for idx in unmapped_indices:
+                    if chunks[idx].lstrip().startswith("```"):
+                        _advance_counters(chunks[idx], pattern, counters)
+                        continue
                     chunks[idx] = _apply_matcher(
                         chunks[idx], pattern, targets, counters
                     )
@@ -1669,7 +1686,10 @@ def _apply_strikeout_markup(
     pattern, targets = matcher
     counters = {}
     for idx, chunk in enumerate(chunks):
-        if isinstance(chunk, _ImageReference) or chunk.lstrip().startswith("```"):
+        if isinstance(chunk, _ImageReference):
+            continue
+        if chunk.lstrip().startswith("```"):
+            _advance_counters(chunk, pattern, counters)
             continue
         chunks[idx] = _apply_matcher(chunk, pattern, targets, counters)
 
@@ -1888,6 +1908,7 @@ def _render_flow_atomic(
     line_breaks: LineBreakEvidence = NO_LINE_BREAK_EVIDENCE,
     plain: bool = False,
     contents_page: bool = False,
+    chunk_members: dict[int, set[tuple[int, int]]] | None = None,
 ) -> None:
     if occurrence < 0 or occurrence >= len(leaves):
         return
@@ -1952,20 +1973,31 @@ def _render_flow_atomic(
         for row in result.text_rows
     ]
     rows = [value.text for value in row_inlines]
+    row_members_list: list[set[tuple[int, int]]] = [
+        {(occurrence, word_id) for word_id in row} for row in result.text_rows
+    ]
 
-    def _append_rows(values: Sequence[InlineText], prefixes: Sequence[str]) -> None:
+    def _append_rows(
+        values: Sequence[InlineText],
+        prefixes: Sequence[str],
+        members_list: Sequence[set[tuple[int, int]]],
+    ) -> None:
         if (
             contents_page
             and result.interpretation == "row_text"
             and result.region.kind != "chart"
         ):
-            for value, prefix in zip(values, prefixes, strict=True):
+            for value, prefix, members in zip(
+                values, prefixes, members_list, strict=True
+            ):
                 if not value.text:
                     continue
                 chunks.append(
                     neutralize_marker_lookalikes(prefix + render_inline(value))
                 )
                 text_chunks.append(prefix + value.text)
+                if chunk_members is not None and members:
+                    chunk_members[len(chunks) - 1] = set(members)
             return
         visible = "\n".join(
             prefix + value.text
@@ -1983,6 +2015,15 @@ def _render_flow_atomic(
                 )
             )
             text_chunks.append(visible)
+            if chunk_members is not None:
+                combined = {
+                    member
+                    for value, members in zip(values, members_list, strict=True)
+                    if value.text
+                    for member in members
+                }
+                if combined:
+                    chunk_members[len(chunks) - 1] = combined
 
     if (
         not plain
@@ -1997,6 +2038,7 @@ def _render_flow_atomic(
             chunks,
             text_chunks,
             occurrence=occurrence,
+            chunk_members=chunk_members,
         )
     ):
         return
@@ -2018,11 +2060,13 @@ def _render_flow_atomic(
             }
             runs: list[InlineText] = []
             prefixes: list[str] = []
+            run_members: list[set[tuple[int, int]]] = []
             for row_no, inline in enumerate(row_inlines):
                 if row_no in caption_anchors:
-                    _append_rows(runs, prefixes)
+                    _append_rows(runs, prefixes, run_members)
                     runs.clear()
                     prefixes.clear()
+                    run_members.clear()
                     unit = caption_anchors[row_no]
                     chunks.append(
                         neutralize_marker_lookalikes(
@@ -2032,11 +2076,14 @@ def _render_flow_atomic(
                         )
                     )
                     text_chunks.append(unit.text)
+                    if chunk_members is not None and unit.members:
+                        chunk_members[len(chunks) - 1] = set(unit.members)
                 elif row_no not in caption_rows and inline.text:
                     tier = headings.row_tiers.get((leaf_no, position, row_no))
                     runs.append(inline)
                     prefixes.append("#" * (tier + 1) + " " if tier is not None else "")
-            _append_rows(runs, prefixes)
+                    run_members.append(row_members_list[row_no])
+            _append_rows(runs, prefixes, run_members)
             return
     if result.region.kind == "list_like" and _render_list_like_rows(
         result,
@@ -2047,7 +2094,7 @@ def _render_flow_atomic(
         line_breaks=line_breaks,
     ):
         return
-    _append_rows(row_inlines, [""] * len(row_inlines))
+    _append_rows(row_inlines, [""] * len(row_inlines), row_members_list)
 
 
 def _is_code_safe_text(text: str) -> bool:
@@ -2160,6 +2207,7 @@ def _render_code_rows(
     text_chunks: list[str],
     *,
     occurrence: int = 0,
+    chunk_members: dict[int, set[tuple[int, int]]] | None = None,
 ) -> bool:
     """Render non-chart ``FlowAtomic`` regions with ``text_rows`` containing multi-line monospace code blocks."""
     analysis_rows = _analyze_atomic_code_rows(
@@ -2182,7 +2230,9 @@ def _render_code_rows(
     caption_rows = analysis_rows.caption_rows
     plain_runs: list[InlineText] = []
     plain_prefixes: list[str] = []
+    plain_members: set[tuple[int, int]] = set()
     code_buf: list[list[Word]] = []
+    code_members: set[tuple[int, int]] = set()
     active_group: int | None = None
 
     def _flush_plain() -> None:
@@ -2201,8 +2251,11 @@ def _render_code_rows(
         if visible_lines:
             chunks.append(neutralize_marker_lookalikes("\n".join(rendered_lines)))
             text_chunks.append("\n".join(visible_lines))
+            if chunk_members is not None and plain_members:
+                chunk_members[len(chunks) - 1] = set(plain_members)
         plain_runs.clear()
         plain_prefixes.clear()
+        plain_members.clear()
 
     def _flush_code_buf() -> None:
         nonlocal active_group
@@ -2210,7 +2263,10 @@ def _render_code_rows(
             block = format_code_rows(code_buf, geometry.chars)
             chunks.append(block)
             text_chunks.append(block)
+            if chunk_members is not None and code_members:
+                chunk_members[len(chunks) - 1] = set(code_members)
             code_buf.clear()
+            code_members.clear()
             active_group = None
 
     for idx, (words, inline) in enumerate(zip(rows_words, row_inlines, strict=True)):
@@ -2221,6 +2277,7 @@ def _render_code_rows(
                 _flush_code_buf()
             active_group = group_id
             code_buf.append(words)
+            code_members.update((occurrence, word.id) for word in words)
             continue
         _flush_code_buf()
         if idx in caption_anchors:
@@ -2234,6 +2291,8 @@ def _render_code_rows(
                 )
             )
             text_chunks.append(unit.text)
+            if chunk_members is not None and unit.members:
+                chunk_members[len(chunks) - 1] = set(unit.members)
             continue
         if idx in caption_rows:
             continue
@@ -2245,6 +2304,7 @@ def _render_code_rows(
             )
             plain_runs.append(inline)
             plain_prefixes.append("#" * (tier + 1) + " " if tier is not None else "")
+            plain_members.update((occurrence, word.id) for word in words)
     _flush_code_buf()
     _flush_plain()
     return True

@@ -346,7 +346,7 @@ _MONOSPACE_NAME_PARTS: Final = (
     "firacode",
 )
 _HACK_FONT_RE: Final = re.compile(
-    r"(?:^|[^a-z])hack(?:$|[^a-z]|nerd|nf[mp]?(?:$|[^a-z])|(?:regular|bold|italic|oblique)(?:$|[^a-z]))"
+    r"(?:^|[^a-z])hack(?:$|[^a-z]|nerd|nf[mp]?(?:$|[^a-z])|(?:regular|bold|italic|oblique)+(?:$|[^a-z]))"
 )
 
 
