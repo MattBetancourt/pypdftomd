@@ -24,6 +24,7 @@ FormWidgetKind = Literal[
 _WIDGET_CENTER_PADDING_PT: Final[float] = 1.5
 _HIDDEN_ANNOT_MASK: Final[int] = 2 | 32  # PDF_ANNOT_IS_HIDDEN | PDF_ANNOT_IS_NO_VIEW
 _PASSWORD_FIELD_FLAG: Final[int] = 1 << 13  # PDF_TX_FIELD_IS_PASSWORD
+_MAX_XREF_HOPS: Final[int] = 4
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,17 +44,64 @@ class FormWidget:
     is_password: bool = False
 
 
-def _widget_annot_flags(document: Any, xref: int) -> int:
-    """Return the PDF annotation ``/F`` bitmask for ``xref``, or 0 when unavailable."""
+def _resolve_widget_xref_key(
+    document: Any, xref: int, key: str
+) -> tuple[str, str] | None:
+    """Read ``key`` from ``xref``, dereferencing indirect PDF object chains."""
     if document is None or xref <= 0:
-        return 0
+        return None
     xref_get_key = getattr(document, "xref_get_key", None)
     if xref_get_key is None:
-        return 0
+        return None
     try:
-        key_type, raw = xref_get_key(xref, "F")
+        key_type, raw = xref_get_key(xref, key)
     except Exception:
+        return None
+    if key_type != "xref":
+        return (str(key_type), str(raw)) if isinstance(raw, str) else None
+    xref_object = getattr(document, "xref_object", None)
+    if xref_object is None or not isinstance(raw, str):
+        return None
+    current = raw.strip()
+    for _ in range(_MAX_XREF_HOPS):
+        parts = current.split()
+        if len(parts) != 3 or parts[2] != "R":
+            break
+        try:
+            target_xref = int(parts[0])
+        except ValueError:
+            return None
+        if target_xref <= 0:
+            return None
+        try:
+            resolved = xref_object(target_xref, compressed=False)
+        except TypeError:
+            try:
+                resolved = xref_object(target_xref)
+            except Exception:
+                return None
+        except Exception:
+            return None
+        if not isinstance(resolved, str):
+            return None
+        current = resolved.strip()
+    if not current:
+        return None
+    if current.startswith("/"):
+        return ("name", current)
+    try:
+        int(current)
+    except ValueError:
+        return None
+    return ("int", current)
+
+
+def _widget_annot_flags(document: Any, xref: int) -> int:
+    """Return the PDF annotation ``/F`` bitmask for ``xref``, or 0 when unavailable."""
+    resolved = _resolve_widget_xref_key(document, xref, "F")
+    if resolved is None:
         return 0
+    key_type, raw = resolved
     if key_type == "int":
         try:
             return int(raw)
@@ -64,15 +112,10 @@ def _widget_annot_flags(document: Any, xref: int) -> int:
 
 def _widget_appearance_state(document: Any, xref: int) -> str | None:
     """Return the widget's PDF ``/AS`` name without a leading slash, or ``None``."""
-    if document is None or xref <= 0:
+    resolved = _resolve_widget_xref_key(document, xref, "AS")
+    if resolved is None:
         return None
-    xref_get_key = getattr(document, "xref_get_key", None)
-    if xref_get_key is None:
-        return None
-    try:
-        key_type, raw = xref_get_key(xref, "AS")
-    except Exception:
-        return None
+    key_type, raw = resolved
     if key_type == "name" and isinstance(raw, str):
         return raw.lstrip("/")
     return None

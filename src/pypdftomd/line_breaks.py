@@ -204,7 +204,7 @@ def line_join(
     if _ADDRESS.search(f"{token}{following}"[-_MAX_ADDRESS_CHARS:]):
         return LineJoin.KEEP_HYPHEN
     if head[-1] != "-":
-        if head[-2].isdigit() or tail[0].isdigit():
+        if head[-2].isnumeric() or tail[0].isnumeric():
             return LineJoin.KEEP_HYPHEN
         return LineJoin.DROP_HYPHEN
     if not (before.isalnum() and _WORD.findall(following)[0].isalnum()):
@@ -214,7 +214,7 @@ def line_join(
         return LineJoin.DROP_HYPHEN
     if _SUSPENDING_WORD.fullmatch(following):
         return LineJoin.SPACE
-    if head[-2].isdigit() or tail[0].isdigit():
+    if head[-2].isnumeric() or tail[0].isnumeric():
         return LineJoin.KEEP_HYPHEN
     if pair in evidence.hyphenated or (head[-2].islower() and tail[0].isupper()):
         return LineJoin.KEEP_HYPHEN

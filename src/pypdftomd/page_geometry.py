@@ -56,7 +56,7 @@ from pypdftomd.vector_art import (
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
     from pypdftomd.font_semantics import DocumentFontCache, GlyphKey
     from pypdftomd.geometry import BBox
@@ -74,6 +74,15 @@ _METRIC_SYMMETRY_TOLERANCE: Final[float] = 0.05
 _AXIS_ZERO_EPS: Final[float] = 1e-6
 _AXIS_MAJOR_MIN: Final[float] = 0.5
 _UNSET: Final[object] = object()
+_Y_BAND_PT: Final[float] = 32.0
+_MAX_INDEXED_BANDS: Final[int] = 16
+
+_OpaqueShape = tuple[
+    int, tuple[float, float, float, float], tuple[float, float, float], bool
+]
+_IndexedShape = tuple[
+    int, int, tuple[float, float, float, float], tuple[float, float, float], bool
+]
 
 
 def _bbox(value: Any) -> BBox:
@@ -325,13 +334,45 @@ def _overlap_ratio(inner: BBox, outer: BBox) -> float:
 
 
 def _is_solid_rect_drawing(drawing: dict[str, Any]) -> bool:
-    """Return True when a drawing's items form a single solid rect/quad/4-edge box."""
+    """Return True when a drawing's items form a single solid axis-aligned box."""
     items = drawing.get("items") or ()
     if len(items) == 1:
         return items[0][0] in ("re", "qu")
-    if len(items) == 4:
-        return all(item[0] == "l" for item in items)
-    return False
+    if len(items) != 4 or not all(item[0] == "l" and len(item) >= 3 for item in items):
+        return False
+    rect = drawing.get("rect")
+    if rect is None:
+        return False
+    x0, y0, x1, y1 = float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3])
+    if x1 <= x0 or y1 <= y0:
+        return False
+    tol = 0.5
+    h_ys: list[float] = []
+    v_xs: list[float] = []
+    for item in items:
+        p0, p1 = item[1], item[2]
+        ax, ay = float(p0[0]), float(p0[1])
+        bx, by = float(p1[0]), float(p1[1])
+        if abs(ay - by) <= tol and abs(ax - bx) > tol:
+            if abs(min(ax, bx) - x0) > tol or abs(max(ax, bx) - x1) > tol:
+                return False
+            h_ys.append(0.5 * (ay + by))
+        elif abs(ax - bx) <= tol and abs(ay - by) > tol:
+            if abs(min(ay, by) - y0) > tol or abs(max(ay, by) - y1) > tol:
+                return False
+            v_xs.append(0.5 * (ax + bx))
+        else:
+            return False
+    if len(h_ys) != 2 or len(v_xs) != 2:
+        return False
+    h_ys.sort()
+    v_xs.sort()
+    return (
+        abs(h_ys[0] - y0) <= tol
+        and abs(h_ys[1] - y1) <= tol
+        and abs(v_xs[0] - x0) <= tol
+        and abs(v_xs[1] - x1) <= tol
+    )
 
 
 def _filled_drawing_bboxes(drawing: dict[str, Any]) -> list[tuple[BBox, bool]]:
@@ -372,6 +413,113 @@ def _filled_drawing_bboxes(drawing: dict[str, Any]) -> list[tuple[BBox, bool]]:
         return []
     rbbox = (float(rect[0]), float(rect[1]), float(rect[2]), float(rect[3]))
     return [(rbbox, False)] if rbbox[2] > rbbox[0] and rbbox[3] > rbbox[1] else []
+
+
+def _y_band_range(bbox: BBox) -> tuple[int, int] | None:
+    """Return inclusive vertical band indices for ``bbox``, or None if non-finite."""
+    y0, y1 = bbox[1], bbox[3]
+    if not (math.isfinite(y0) and math.isfinite(y1)):
+        return None
+    return (math.floor(y0 / _Y_BAND_PT), math.floor(y1 / _Y_BAND_PT))
+
+
+def _index_text_bboxes(
+    text_bboxes: Sequence[BBox],
+) -> tuple[dict[int, list[BBox]], list[BBox]]:
+    """Bucket text bounding boxes into vertical bands plus a tall-box overflow list."""
+    bands: dict[int, list[BBox]] = {}
+    tall: list[BBox] = []
+    for bbox in text_bboxes:
+        band_range = _y_band_range(bbox)
+        if band_range is None or band_range[1] - band_range[0] > _MAX_INDEXED_BANDS:
+            tall.append(bbox)
+            continue
+        for band in range(band_range[0], band_range[1] + 1):
+            bands.setdefault(band, []).append(bbox)
+    return bands, tall
+
+
+def _overlaps_any_text(
+    rbbox: BBox, text_bands: dict[int, list[BBox]], tall_text: Sequence[BBox]
+) -> bool:
+    """Return whether ``rbbox`` overlaps at least one indexed text bounding box."""
+    rx0, ry0, rx1, ry1 = rbbox
+    for tb in tall_text:
+        if min(tb[2], rx1) > max(tb[0], rx0) and min(tb[3], ry1) > max(tb[1], ry0):
+            return True
+    band_range = _y_band_range(rbbox)
+    if band_range is None:
+        return False
+    b0, b1 = band_range
+    if b1 - b0 > _MAX_INDEXED_BANDS:
+        for band_key, band_boxes in text_bands.items():
+            if b0 <= band_key <= b1:
+                for tb in band_boxes:
+                    if min(tb[2], rx1) > max(tb[0], rx0) and min(tb[3], ry1) > max(
+                        tb[1], ry0
+                    ):
+                        return True
+        return False
+    for band_key in range(b0, b1 + 1):
+        band_boxes = text_bands.get(band_key)
+        if not band_boxes:
+            continue
+        for tb in band_boxes:
+            if min(tb[2], rx1) > max(tb[0], rx0) and min(tb[3], ry1) > max(tb[1], ry0):
+                return True
+    return False
+
+
+def _index_opaque_shapes(
+    opaque_shapes: Sequence[_OpaqueShape],
+) -> tuple[dict[int, list[_IndexedShape]], list[_IndexedShape]]:
+    """Bucket opaque drawing shapes into vertical bands plus a tall-shape list."""
+    bands: dict[int, list[_IndexedShape]] = {}
+    tall: list[_IndexedShape] = []
+    for idx, (dseq, rbbox, fill_rgb, is_solid_rect) in enumerate(opaque_shapes):
+        entry: _IndexedShape = (idx, dseq, rbbox, fill_rgb, is_solid_rect)
+        band_range = _y_band_range(rbbox)
+        if band_range is None or band_range[1] - band_range[0] > _MAX_INDEXED_BANDS:
+            tall.append(entry)
+            continue
+        for band in range(band_range[0], band_range[1] + 1):
+            bands.setdefault(band, []).append(entry)
+    return bands, tall
+
+
+def _iter_candidate_shapes(
+    bbox: BBox,
+    shape_bands: dict[int, list[_IndexedShape]],
+    tall_shapes: Sequence[_IndexedShape],
+) -> Iterator[_OpaqueShape]:
+    """Yield unique opaque shapes whose vertical bands intersect ``bbox``."""
+    for _, dseq, rbbox, fill_rgb, is_solid_rect in tall_shapes:
+        yield (dseq, rbbox, fill_rgb, is_solid_rect)
+    band_range = _y_band_range(bbox)
+    if band_range is None:
+        return
+    b0, b1 = band_range
+    if b0 == b1:
+        for _, dseq, rbbox, fill_rgb, is_solid_rect in shape_bands.get(b0, ()):
+            yield (dseq, rbbox, fill_rgb, is_solid_rect)
+        return
+    seen: set[int] = set()
+    if b1 - b0 > _MAX_INDEXED_BANDS:
+        for band_key, entries in shape_bands.items():
+            if b0 <= band_key <= b1:
+                for idx, dseq, rbbox, fill_rgb, is_solid_rect in entries:
+                    if idx not in seen:
+                        seen.add(idx)
+                        yield (dseq, rbbox, fill_rgb, is_solid_rect)
+        return
+    for band_key in range(b0, b1 + 1):
+        entries = shape_bands.get(band_key)
+        if not entries:
+            continue
+        for idx, dseq, rbbox, fill_rgb, is_solid_rect in entries:
+            if idx not in seen:
+                seen.add(idx)
+                yield (dseq, rbbox, fill_rgb, is_solid_rect)
 
 
 def _detect_hidden_text_reasons(
@@ -424,6 +572,7 @@ def _detect_hidden_text_reasons(
 
     opaque_shapes: list[tuple[int, BBox, tuple[float, float, float], bool]] = []
     if not dense_vector_bypassed and text_bboxes:
+        text_bands, tall_text = _index_text_bboxes(text_bboxes)
         if raw_drawings is _UNSET:
             try:
                 drawings = page.get_cdrawings() or ()
@@ -444,16 +593,13 @@ def _detect_hidden_text_reasons(
                 continue
             dseq = int(drawing.get("seqno", -1))
             for rbbox, is_solid_rect in _filled_drawing_bboxes(drawing):
-                if any(
-                    min(tb[2], rbbox[2]) > max(tb[0], rbbox[0])
-                    and min(tb[3], rbbox[3]) > max(tb[1], rbbox[1])
-                    for tb in text_bboxes
-                ):
+                if _overlaps_any_text(rbbox, text_bands, tall_text):
                     opaque_shapes.append((dseq, rbbox, fill_rgb, is_solid_rect))
 
     has_solid_rect = any(shape[3] for shape in opaque_shapes)
     reasons: set[str] = set()
     if invisible_count > 0 or has_white_span or has_solid_rect:
+        shape_bands, tall_shapes = _index_opaque_shapes(opaque_shapes)
         if has_white_span:
             try:
                 raw_images = page.get_image_info(hashes=False) or ()
@@ -511,7 +657,9 @@ def _detect_hidden_text_reasons(
                 continue
             covered = False
             behind_shapes: list[tuple[int, tuple[float, float, float], bool]] = []
-            for dseq, rbbox, fill_rgb, is_solid_rect in opaque_shapes:
+            for dseq, rbbox, fill_rgb, is_solid_rect in _iter_candidate_shapes(
+                tbbox, shape_bands, tall_shapes
+            ):
                 if _overlap_ratio(tbbox, rbbox) < _COVER_RATIO_MIN:
                     continue
                 if dseq > tseq:
@@ -550,7 +698,9 @@ def _detect_hidden_text_reasons(
                         dseq < tseq
                         and _overlap_ratio(cbbox, rbbox) >= _COVER_RATIO_MIN
                         and _color_distance(trgb, fill_rgb) > _SAME_COLOR_DISTANCE_MAX
-                        for dseq, rbbox, fill_rgb, _ in opaque_shapes
+                        for dseq, rbbox, fill_rgb, _ in _iter_candidate_shapes(
+                            cbbox, shape_bands, tall_shapes
+                        )
                     )
                     and not any(
                         _overlap_ratio(cbbox, ib) >= _COVER_RATIO_MIN
