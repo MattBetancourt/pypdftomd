@@ -1674,6 +1674,17 @@ def _apply_strikeout_markup(
         chunks[idx] = _apply_matcher(chunk, pattern, targets, counters)
 
 
+def _freetext_present_in_text(needle: str, haystack: str) -> bool:
+    """Return True when ``needle`` appears in ``haystack`` at word boundaries."""
+    parts = [re.escape(part) for part in needle.split()]
+    if not parts or not haystack:
+        return False
+    body = r"\s+".join(parts)
+    prefix = r"(?<!\w)" if needle[0].isalnum() else ""
+    suffix = r"(?!\w)" if needle[-1].isalnum() else ""
+    return re.search(f"{prefix}{body}{suffix}", haystack) is not None
+
+
 def _annotation_comment_blocks(geometry: PageGeometry, existing_text: str) -> list[str]:
     """Return Markdown comment blocks for visible annotations not already in page text."""
     if not geometry.annotations:
@@ -1684,7 +1695,7 @@ def _annotation_comment_blocks(geometry: PageGeometry, existing_text: str) -> li
         text = annot.text.strip()
         if not text:
             continue
-        if annot.kind == "freetext" and text in existing_text:
+        if annot.kind == "freetext" and _freetext_present_in_text(text, existing_text):
             continue
         if text in seen_texts:
             continue

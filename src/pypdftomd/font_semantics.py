@@ -997,9 +997,13 @@ def _glyph_evidence(
             if style_families and font_types.get(xref) == "Type1":
                 candidate_family = _letter_family(font_names.get(xref))
                 # Pre-filter by candidate /BaseFont family and (for cmsy/msbm
-                # only, never cmmi) absent ToUnicode. Never cache None for a
-                # skipped xref so later pages with wider style_families still
-                # inspect it.
+                # only, never cmmi) absent ToUnicode. Skipping extract_font
+                # when /BaseFont does not match a known family avoids
+                # unnecessary extraction overhead and false positives on
+                # unrelated faces, at the cost of not inspecting genuine Type1
+                # math fonts renamed to generic /BaseFont names (e.g., /F1).
+                # Never cache None for a skipped xref so later pages with wider
+                # style_families still inspect it.
                 if candidate_family in style_families and (
                     candidate_family == "cmmi" or not descriptor.to_unicode
                 ):

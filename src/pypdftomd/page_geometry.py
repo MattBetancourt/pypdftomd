@@ -571,6 +571,7 @@ def _detect_hidden_text_reasons(
         return ()
 
     opaque_shapes: list[tuple[int, BBox, tuple[float, float, float], bool]] = []
+    drawings_inspected = False
     if not dense_vector_bypassed and text_bboxes:
         text_bands, tall_text = _index_text_bboxes(text_bboxes)
         if raw_drawings is _UNSET:
@@ -578,8 +579,13 @@ def _detect_hidden_text_reasons(
                 drawings = page.get_cdrawings() or ()
             except Exception:
                 drawings = ()
+            else:
+                drawings_inspected = True
+        elif raw_drawings is not None:
+            drawings = raw_drawings
+            drawings_inspected = True
         else:
-            drawings = () if raw_drawings is None else raw_drawings
+            drawings = ()
         for drawing in drawings:
             if not isinstance(drawing, dict):
                 continue
@@ -624,7 +630,7 @@ def _detect_hidden_text_reasons(
             for font_entry in page_fonts:
                 if len(font_entry) >= 4 and font_entry[2] == "Type3":
                     type3_fonts.add(str(font_entry[3]))
-        if not traces and has_white_span and not opaque_shapes:
+        if drawings_inspected and not traces and has_white_span and not opaque_shapes:
             if any(
                 not any(
                     _overlap_ratio(wb, ib) >= _COVER_RATIO_MIN for ib in image_bboxes
@@ -679,7 +685,7 @@ def _detect_hidden_text_reasons(
                     and _color_distance(trgb, top_fill) <= _SAME_COLOR_DISTANCE_MAX
                 ):
                     reasons.add("same_color")
-            elif _luminance(trgb) >= _WHITE_LUMINANCE_MIN:
+            elif drawings_inspected and _luminance(trgb) >= _WHITE_LUMINANCE_MIN:
                 if any(
                     _overlap_ratio(tbbox, ib) >= _COVER_RATIO_MIN for ib in image_bboxes
                 ):
@@ -1245,7 +1251,7 @@ def read_page_geometry(
                         ),
                     )
                 )
-                if matched_widget is not None:
+                if matched_widget is not None and first_ink is not None:
                     matched_widget_ids.add(matched_widget.id)
             if len(spans) == line_span_start:
                 continue
