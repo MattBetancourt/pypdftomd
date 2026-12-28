@@ -30,10 +30,10 @@ def _rect_bbox(rect: Any) -> BBox | None:
     return (x0, y0, x1, y1)
 
 
-def _quad_bboxes(vertices: Any, fallback_rect: BBox) -> tuple[BBox, ...]:
+def _quad_bboxes(vertices: Any, fallback_rect: BBox | None = None) -> tuple[BBox, ...]:
     """Convert MuPDF quad ``vertices`` (groups of 4 points) into axis-aligned bboxes."""
     if not vertices or len(vertices) < 4:
-        return (fallback_rect,)
+        return (fallback_rect,) if fallback_rect is not None else ()
     quads: list[BBox] = []
     for index in range(0, len(vertices) - 3, 4):
         group = vertices[index : index + 4]
@@ -46,7 +46,9 @@ def _quad_bboxes(vertices: Any, fallback_rect: BBox) -> tuple[BBox, ...]:
         y0, y1 = min(ys), max(ys)
         if x1 > x0 and y1 > y0:
             quads.append((x0, y0, x1, y1))
-    return tuple(quads) if quads else (fallback_rect,)
+    if quads:
+        return tuple(quads)
+    return (fallback_rect,) if fallback_rect is not None else ()
 
 
 def read_page_annotations(page: Any) -> tuple[PageAnnotation, ...]:
@@ -76,14 +78,23 @@ def read_page_annotations(page: Any) -> tuple[PageAnnotation, ...]:
             if not isinstance(annot_type, tuple) or len(annot_type) < 2:
                 continue
             type_name = str(annot_type[1])
-            bbox = _rect_bbox(getattr(annot, "rect", None))
-            if bbox is None:
-                continue
             info = getattr(annot, "info", None)
             raw_content = info.get("content", "") if isinstance(info, dict) else ""
             content = str(raw_content).strip() if raw_content else ""
             if type_name == "StrikeOut":
-                quads = _quad_bboxes(getattr(annot, "vertices", None), bbox)
+                quads = _quad_bboxes(getattr(annot, "vertices", None))
+                if quads:
+                    bbox: BBox | None = (
+                        min(q[0] for q in quads),
+                        min(q[1] for q in quads),
+                        max(q[2] for q in quads),
+                        max(q[3] for q in quads),
+                    )
+                else:
+                    bbox = _rect_bbox(getattr(annot, "rect", None))
+                    if bbox is None:
+                        continue
+                    quads = (bbox,)
                 result.append(
                     PageAnnotation(
                         kind="strikeout",
@@ -92,13 +103,19 @@ def read_page_annotations(page: Any) -> tuple[PageAnnotation, ...]:
                         quads=quads,
                     )
                 )
-            elif type_name == "FreeText":
-                if content:
+            else:
+                bbox = _rect_bbox(getattr(annot, "rect", None))
+                if bbox is None:
+                    continue
+                if type_name == "FreeText":
+                    if content:
+                        result.append(
+                            PageAnnotation(kind="freetext", bbox=bbox, text=content)
+                        )
+                elif type_name in _COMMENT_TYPES and content:
                     result.append(
-                        PageAnnotation(kind="freetext", bbox=bbox, text=content)
+                        PageAnnotation(kind="comment", bbox=bbox, text=content)
                     )
-            elif type_name in _COMMENT_TYPES and content:
-                result.append(PageAnnotation(kind="comment", bbox=bbox, text=content))
         except Exception:
             continue
     return tuple(result)

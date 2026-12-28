@@ -743,7 +743,27 @@ def _read_document_lines(
                             continue
                         if len(filtered_spans) != len(spans):
                             spans = filtered_spans
-                            filtered_line = {**line, "spans": spans}
+                            span_boxes = [
+                                s["bbox"]
+                                for s in spans
+                                if isinstance(s.get("bbox"), (list, tuple))
+                                and len(s["bbox"]) == 4
+                            ]
+                            filtered_bbox = (
+                                (
+                                    min(float(b[0]) for b in span_boxes),
+                                    min(float(b[1]) for b in span_boxes),
+                                    max(float(b[2]) for b in span_boxes),
+                                    max(float(b[3]) for b in span_boxes),
+                                )
+                                if span_boxes
+                                else line.get("bbox")
+                            )
+                            filtered_line = {
+                                **line,
+                                "spans": spans,
+                                "bbox": filtered_bbox,
+                            }
                     text = "".join(s.get("text", "") for s in spans).strip()
                     if not text:
                         continue

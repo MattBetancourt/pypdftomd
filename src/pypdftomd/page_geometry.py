@@ -622,7 +622,7 @@ def _detect_hidden_text_reasons(
         except Exception:
             traces = ()
         type3_fonts: set[str] = set()
-        if invisible_count > 0:
+        if any(int(trace.get("type", 0)) == 3 for trace in traces):
             try:
                 page_fonts = page.get_fonts() or ()
             except Exception:
