@@ -1371,7 +1371,19 @@ def _balance_script_bounds(text: str, start: int, end: int) -> tuple[int, int] |
         ):
             start = open_idx
         else:
-            end = min(end, closer_idx)
+            left = _balance_script_bounds(text, start, closer_idx)
+            right = _balance_script_bounds(text, closer_idx + 1, end)
+            if left is None:
+                return right
+            if right is None:
+                return left
+            left_vis = sum(
+                1 for ch in text[left[0] : left[1]] if ch not in _SCRIPT_MARKERS
+            )
+            right_vis = sum(
+                1 for ch in text[right[0] : right[1]] if ch not in _SCRIPT_MARKERS
+            )
+            return right if right_vis > left_vis else left
 
     for opener, open_idx in reversed(stack):
         if open_idx >= end:
@@ -1472,23 +1484,53 @@ def _apply_strikeout_markup(
                 j = i + 1
                 while j < len(line_words) and bounds[j] is not None:
                     j += 1
-                parts = list(tokens[i:j])
                 first_b = bounds[i]
                 last_b = bounds[j - 1]
+                first_start = first_b[0] if first_b is not None else 0
+                last_end = last_b[1] if last_b is not None else len(tokens[j - 1])
+                if (
+                    j - i > 1
+                    and first_b is not None
+                    and first_b != (0, len(tokens[i]))
+                    and any(ch in _SCRIPT_MARKERS for ch in tokens[i])
+                ):
+                    open_b = _balance_script_bounds(
+                        tokens[i], first_b[0], len(tokens[i])
+                    )
+                    if open_b is not None and open_b[1] == len(tokens[i]):
+                        first_start = open_b[0]
+                    else:
+                        j = i + 1
+                        last_b = first_b
+                        last_end = first_b[1]
+                while (
+                    j - i > 1
+                    and last_b is not None
+                    and last_b != (0, len(tokens[j - 1]))
+                    and any(ch in _SCRIPT_MARKERS for ch in tokens[j - 1])
+                ):
+                    close_b = _balance_script_bounds(tokens[j - 1], 0, last_b[1])
+                    if close_b is not None and close_b[0] == 0:
+                        last_end = close_b[1]
+                        break
+                    j -= 1
+                    last_b = bounds[j - 1]
+                    last_end = last_b[1] if last_b is not None else len(tokens[j - 1])
+                    if i == j - 1 and first_b is not None:
+                        first_start = first_b[0]
+                parts = list(tokens[i:j])
                 if i == j - 1 and first_b is not None:
                     parts[0] = parts[0][first_b[0] : first_b[1]]
                 else:
                     if first_b is not None:
-                        parts[0] = parts[0][first_b[0] :]
+                        parts[0] = parts[0][first_start:]
                     if last_b is not None:
-                        parts[-1] = parts[-1][: last_b[1]]
+                        parts[-1] = parts[-1][:last_end]
                 phrase = " ".join(parts).strip()
                 if phrase:
                     phrase_set.add(phrase)
-                s_start = offsets[i] + (first_b[0] if first_b is not None else 0)
-                s_end = offsets[j - 1] + (
-                    last_b[1] if last_b is not None else len(tokens[j - 1])
-                )
+                s_start = offsets[i] + first_start
+                s_end = offsets[j - 1] + last_end
                 struck_spans.append((s_start, s_end))
                 i = j
             line_data.append((" ".join(tokens), struck_spans))
