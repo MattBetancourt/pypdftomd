@@ -9,20 +9,12 @@ documents, or third-party PDFs. -->
 
 <!-- Focused summary of the change; call out any user-visible CLI, flag, API,
 or skill behavior changes. When helpful (skip for trivial editorial edits),
-lead with the smallest visual that makes the change clear:
-- Logic/flow change: pseudocode, call tree, or `diff` sketch
-- File/layout change: shallow file tree or `diff`
-- Multi-step interaction: Mermaid diagram
-- Output/CLI change: before/after Markdown or command output -->
-
-## Before / After
-
-<!-- Remove for purely editorial docs PRs. Show concrete before/after output,
-behavior, or failing-to-passing check using synthetic or public-safe examples
-only. -->
-
-- **Before:**
-- **After:**
+lead with the smallest structural visual that makes the change clear (put
+concrete before/after command or Markdown output in `Before / After` below
+rather than repeating it here):
+- Docs, skill, or file-layout change: shallow file tree or `diff`
+- Packaging, CI, or multi-step workflow: Mermaid diagram
+- Maintainer runtime/flow port: call tree or pseudocode `diff` -->
 
 ## Scope
 
@@ -33,12 +25,24 @@ runtime changes start in issues (see CONTRIBUTING.md). -->
 - [ ] Packaging or CI (`pyproject.toml`, workflows, release tooling)
 - [ ] Maintainer release / runtime (`src/pypdftomd/`)
 
+## Before / After
+
+<!-- Remove for purely editorial docs PRs. Show concrete before/after CLI,
+Markdown, skill, or test output using synthetic or public-safe examples only. -->
+
+- **Before:**
+- **After:**
+
 ## Risk & blast radius
 
-<!-- Remove for trivial editorial PRs. -->
+<!-- Remove for trivial editorial PRs.
+Reversibility: two-way (cheap to revert) or one-way (hard to reverse, e.g.
+public CLI/API contract or published release artifact).
+Blast radius: e.g. docs/skill, packaging/CI, CLI/API/output — plus any likely
+regressions to watch for. -->
 
-- **Door:** <!-- two-way (easy to revert) | one-way (CLI/API/release impact) -->
-- **Blast radius:** <!-- e.g. docs/skill, packaging/CI, CLI/API/output -->
+- **Reversibility:** <!-- two-way | one-way -->
+- **Blast radius:** <!-- one-line scope + potential ramifications -->
 
 ## Verification
 
